@@ -252,12 +252,13 @@ var reviewedByteStateMachineAllowlist = map[allowKey]stateMachineAllowEntry{
 var bannedGitPlumbingSubcommands = []string{"cat-file", "ls-tree", "ls-files"}
 
 type formatSpec struct {
-	name          string
-	nameTokens    []string
-	vettedImports []string
-	parseFuncs    []string
-	constructors  []string
-	parseMethods  []string
+	name           string
+	nameTokens     []string
+	vettedImports  []string
+	parseFuncs     []string
+	constructors   []string
+	builderMethods []string
+	parseMethods   []string
 }
 
 var standardFormatSpecs = []formatSpec{
@@ -270,11 +271,11 @@ var standardFormatSpecs = []formatSpec{
 	{name: "UnifiedDiff", nameTokens: []string{"unifieddiff", "gitdiff", "diffgit", "diffhunk"}, vettedImports: []string{"github.com/bluekeyes/go-gitdiff/gitdiff"}, parseFuncs: []string{"Parse"}},
 	{name: "Markdown", nameTokens: []string{"markdown", "frontmatter"}, vettedImports: []string{"github.com/yuin/goldmark"}, parseFuncs: []string{"Convert"}, constructors: []string{"New", "DefaultParser"}, parseMethods: []string{"Parse", "Convert"}},
 	{name: "Shell", nameTokens: []string{"shell", "dotenv"}, vettedImports: []string{"mvdan.cc/sh/v3/syntax", "github.com/google/shlex"}, parseFuncs: []string{"Split"}, constructors: []string{"NewParser"}, parseMethods: []string{"Parse"}},
-	{name: "JWT", nameTokens: []string{"jwt", "jws"}, vettedImports: []string{"github.com/go-jose/go-jose/v4", "github.com/golang-jwt/jwt"}, parseFuncs: []string{"ParseSigned", "Parse", "ParseWithClaims"}, constructors: []string{"NewParser"}, parseMethods: []string{"Parse", "ParseWithClaims", "Verify"}},
+	{name: "JWT", nameTokens: []string{"jwt", "jws"}, vettedImports: []string{"github.com/go-jose/go-jose/v4/jwt", "github.com/go-jose/go-jose/v4", "github.com/golang-jwt/jwt/v5", "github.com/golang-jwt/jwt/v4", "github.com/golang-jwt/jwt"}, parseFuncs: []string{"ParseSigned", "ParseSignedClaims", "ParseEncrypted", "Parse", "ParseWithClaims"}, constructors: []string{"NewParser"}, parseMethods: []string{"Parse", "ParseWithClaims", "Verify"}},
 	{name: "GitConfig", nameTokens: []string{"gitconfig", "iniconfig"}, vettedImports: []string{"github.com/go-git/go-git/v5"}, constructors: []string{"PlainOpen", "Open"}, parseMethods: []string{"Config", "CommitObject", "TreeObject", "BlobObject"}},
 	{name: "TOML", nameTokens: []string{"toml"}, vettedImports: []string{"github.com/BurntSushi/toml", "github.com/pelletier/go-toml"}, parseFuncs: []string{"Decode", "DecodeFile", "Unmarshal"}, constructors: []string{"NewDecoder"}, parseMethods: []string{"Decode"}},
-	{name: "XML", nameTokens: []string{"xml"}, vettedImports: []string{"encoding/xml"}, parseFuncs: []string{"Unmarshal"}, constructors: []string{"NewDecoder", "NewTokenDecoder"}, parseMethods: []string{"Decode", "Token"}},
-	{name: "HTML", nameTokens: []string{"html"}, vettedImports: []string{"golang.org/x/net/html", "html/template"}, parseFuncs: []string{"Parse", "ParseFragment", "ParseFiles", "ParseGlob", "ParseFS"}, constructors: []string{"NewTokenizer", "New"}, parseMethods: []string{"Next", "Token", "Parse", "ParseFiles", "ParseGlob", "ParseFS"}},
+	{name: "XML", nameTokens: []string{"xml"}, vettedImports: []string{"encoding/xml"}, parseFuncs: []string{"Unmarshal"}, constructors: []string{"NewDecoder", "NewTokenDecoder"}, parseMethods: []string{"Decode", "DecodeElement", "Token", "RawToken"}},
+	{name: "HTML", nameTokens: []string{"html"}, vettedImports: []string{"golang.org/x/net/html", "html/template"}, parseFuncs: []string{"Parse", "ParseFragment", "ParseFiles", "ParseGlob", "ParseFS"}, constructors: []string{"NewTokenizer", "New"}, builderMethods: []string{"Funcs", "Option", "Delims"}, parseMethods: []string{"Next", "Token", "Parse", "ParseFiles", "ParseGlob", "ParseFS"}},
 }
 
 var parserVerbs = []string{
@@ -539,7 +540,14 @@ func evalPureStringLiteral(expr ast.Expr) (string, bool) {
 }
 
 func matchBannedGitPlumbing(val string) []string {
-	fields := strings.Fields(strings.ToLower(val))
+	fields := strings.FieldsFunc(strings.ToLower(val), func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', ';', '|', '&', '(', ')', '`':
+			return true
+		default:
+			return false
+		}
+	})
 	if len(fields) == 0 {
 		return nil
 	}
@@ -551,12 +559,13 @@ func matchBannedGitPlumbing(val string) []string {
 			matched = append(matched, subcmd)
 		}
 	}
-	if containsString(bannedGitPlumbingSubcommands, fields[0]) {
-		record(fields[0])
+	first := strings.Trim(fields[0], `"'[]{},`)
+	if containsString(bannedGitPlumbingSubcommands, first) {
+		record(first)
 	}
 	seenGit := false
 	for _, tok := range fields {
-		clean := strings.Trim(tok, `"'()[]{};,|&`)
+		clean := strings.Trim(tok, `"'[]{},`)
 		if clean == "git" || strings.HasSuffix(clean, "/git") || strings.HasSuffix(clean, `\git`) || clean == "git.exe" {
 			seenGit = true
 			continue
@@ -605,7 +614,7 @@ func checkOversizedStateMachine(fset *token.FileSet, slashPath, funcName string,
 
 func isByteScanIndexFunc(name string) bool {
 	switch name {
-	case "Index", "IndexByte", "IndexAny", "LastIndex", "LastIndexByte", "LastIndexAny":
+	case "Index", "IndexByte", "IndexAny", "IndexRune", "IndexFunc", "LastIndex", "LastIndexByte", "LastIndexAny", "LastIndexFunc":
 		return true
 	default:
 		return false
@@ -685,8 +694,8 @@ func isIOWriterMethod(fn *ast.FuncDecl) bool {
 var manualStringParseFuncs = map[string]bool{
 	"Split": true, "SplitN": true, "SplitAfter": true, "SplitAfterN": true,
 	"Cut": true, "CutPrefix": true, "CutSuffix": true,
-	"Index": true, "IndexByte": true, "IndexAny": true,
-	"LastIndex": true, "LastIndexByte": true, "LastIndexAny": true,
+	"Index": true, "IndexByte": true, "IndexAny": true, "IndexRune": true, "IndexFunc": true,
+	"LastIndex": true, "LastIndexByte": true, "LastIndexAny": true, "LastIndexFunc": true,
 	"TrimPrefix": true, "TrimSuffix": true, "Fields": true, "FieldsFunc": true,
 }
 
@@ -874,7 +883,8 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 		}
 	}
 
-	isVettedConstructorCall := func(expr ast.Expr) bool {
+	var isVettedConstructorCall func(expr ast.Expr) bool
+	isVettedConstructorCall = func(expr ast.Expr) bool {
 		call, ok := expr.(*ast.CallExpr)
 		if !ok {
 			return false
@@ -883,15 +893,83 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 		if !ok {
 			return false
 		}
-		id, ok := sel.X.(*ast.Ident)
-		return ok && vettedAliases[id.Name] && containsString(spec.constructors, sel.Sel.Name)
+		if id, ok := sel.X.(*ast.Ident); ok {
+			return vettedAliases[id.Name] && containsString(spec.constructors, sel.Sel.Name)
+		}
+		if len(spec.builderMethods) > 0 && containsString(spec.builderMethods, sel.Sel.Name) {
+			return isVettedConstructorCall(sel.X)
+		}
+		return false
 	}
 
-	// Collect identifiers known to hold a vetted library receiver:
+	// Pass 1: Collect all locally declared/assigned names first and scrub shadowed
+	// package aliases BEFORE evaluating any vetted types or constructor calls.
+	//Why: Fail-closed conservative tainting avoids hand-rolling a Go lexical-scope
+	// interpreter while preventing shadowed package aliases (e.g. `func(json fakeParser)`)
+	// from seeding vettedIdents via `dec := json.NewDecoder(...)`.
+	shadowedNames := make(map[string]bool)
+	addFieldNames := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			for _, name := range field.Names {
+				if name.Name != "_" {
+					shadowedNames[name.Name] = true
+				}
+			}
+		}
+	}
+	addFieldNames(recv)
+	if fnType != nil {
+		addFieldNames(fnType.TypeParams)
+		addFieldNames(fnType.Params)
+		addFieldNames(fnType.Results)
+	}
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch stmt := n.(type) {
+		case *ast.AssignStmt:
+			for _, lhs := range stmt.Lhs {
+				if id, ok := lhs.(*ast.Ident); ok && id.Name != "_" {
+					shadowedNames[id.Name] = true
+				}
+			}
+		case *ast.ValueSpec:
+			for _, name := range stmt.Names {
+				if name.Name != "_" {
+					shadowedNames[name.Name] = true
+				}
+			}
+		case *ast.RangeStmt:
+			for _, expr := range []ast.Expr{stmt.Key, stmt.Value} {
+				if id, ok := expr.(*ast.Ident); ok && id.Name != "_" {
+					shadowedNames[id.Name] = true
+				}
+			}
+		case *ast.FuncLit:
+			if stmt.Type != nil {
+				addFieldNames(stmt.Type.Params)
+				addFieldNames(stmt.Type.Results)
+			}
+		case *ast.TypeSpec:
+			if stmt.Name != nil && stmt.Name.Name != "_" {
+				shadowedNames[stmt.Name.Name] = true
+			}
+		}
+		return true
+	})
+	for name := range shadowedNames {
+		delete(vettedAliases, name)
+	}
+	if len(vettedAliases) == 0 {
+		return false
+	}
+
+	// Pass 2: Collect identifiers known to hold a vetted library receiver using
+	// the scrubbed vettedAliases map:
 	// (a) function receiver or parameters typed from a vetted import (e.g. *yaml.Node, *git.Repository),
 	// (b) local variables initialized directly from a vetted constructor and never reassigned to another value.
 	vettedIdents := make(map[string]bool)
-	shadowedNames := make(map[string]bool)
 	taintedIdents := make(map[string]bool)
 	addTypedFields := func(fl *ast.FieldList) {
 		if fl == nil {
@@ -903,7 +981,6 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 				if name.Name == "_" {
 					continue
 				}
-				shadowedNames[name.Name] = true
 				if isVetted {
 					vettedIdents[name.Name] = true
 				} else {
@@ -918,11 +995,6 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 		addTypedFields(fnType.Params)
 		addTypedFields(fnType.Results)
 	}
-
-	//Why: Fail-closed conservative tainting avoids hand-rolling a Go lexical-scope
-	// interpreter: any local declaration/assignment to a name shadows package aliases
-	// of the same name (`json := fakeParser{}`), and any non-vetted declaration
-	// (including zero-value `var dec fakeDecoder`) disqualifies that receiver name.
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch stmt := n.(type) {
 		case *ast.AssignStmt:
@@ -931,7 +1003,6 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 				if !ok || id.Name == "_" {
 					continue
 				}
-				shadowedNames[id.Name] = true
 				var rhs ast.Expr
 				if i < len(stmt.Rhs) {
 					rhs = stmt.Rhs[i]
@@ -949,7 +1020,6 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 				if name.Name == "_" {
 					continue
 				}
-				shadowedNames[name.Name] = true
 				if stmt.Type != nil && isVettedTypeExpr(stmt.Type) && len(stmt.Values) == 0 {
 					vettedIdents[name.Name] = true
 					continue
@@ -963,7 +1033,6 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 		case *ast.RangeStmt:
 			for _, expr := range []ast.Expr{stmt.Key, stmt.Value} {
 				if id, ok := expr.(*ast.Ident); ok && id.Name != "_" {
-					shadowedNames[id.Name] = true
 					taintedIdents[id.Name] = true
 				}
 			}
@@ -974,7 +1043,6 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 			}
 		case *ast.TypeSpec:
 			if stmt.Name != nil && stmt.Name.Name != "_" {
-				shadowedNames[stmt.Name.Name] = true
 				taintedIdents[stmt.Name.Name] = true
 			}
 		}
@@ -982,9 +1050,6 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 	})
 	for name := range taintedIdents {
 		delete(vettedIdents, name)
-	}
-	for name := range shadowedNames {
-		delete(vettedAliases, name)
 	}
 
 	found := false

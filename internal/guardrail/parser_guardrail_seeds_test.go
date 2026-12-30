@@ -584,7 +584,8 @@ import (
 	"strings"
 )
 func parseHTMLTemplate(raw string) (*template.Template, error) {
-	return template.New("t").Parse(strings.TrimSpace(raw))
+	clean := strings.TrimPrefix(raw, "\ufeff")
+	return template.New("t").Parse(clean)
 }
 `
 	assertViolations(t, "internal/sample/html_tmpl.go", greenHTMLTemplate, emptyOpts)
@@ -612,4 +613,97 @@ func parseXMLTokens(tr xml.TokenReader, raw string) (xml.Token, error) {
 }
 `
 	assertViolations(t, "internal/sample/xml_tokdec.go", greenXMLTokenDecoder, emptyOpts)
+}
+
+func TestSeedsRev3594_ShadowOrderSeparatorsGoJoseChainsAndIndexFunc(t *testing.T) {
+	emptyOpts := scanOptions{}
+
+	// Medium #1: shadowed package alias before constructor call must not fail open.
+	redShadowConstructor := `package sample
+import (
+	"encoding/json"
+	"strings"
+)
+type fakeParser struct{}
+func (fakeParser) NewDecoder(string) fakeParser { return fakeParser{} }
+func (fakeParser) Decode(any) error { return nil }
+func useRealJSON(b []byte, v any) error { return json.Unmarshal(b, v) }
+func parseJSONShadowCtor(json fakeParser, raw string) []string {
+	dec := json.NewDecoder(raw)
+	_ = dec.Decode(nil)
+	return strings.Split(raw, ",")
+}
+`
+	assertViolations(t, "internal/sample/json_shadow_ctor.go", redShadowConstructor, emptyOpts, ruleUnannotatedHandRolled)
+
+	// Medium #2: no-space shell separators and quoted first token in Rule 1B.
+	redNoSpaceGit := `package sample
+func runNoSpace(sh func(string)) {
+	sh("cd /repo&&git cat-file --batch")
+	sh("'ls-tree' -r HEAD")
+}
+`
+	assertViolations(t, "internal/sample/git_nospace.go", redNoSpaceGit, emptyOpts, ruleGitPlumbingCLI)
+
+	// Medium #3: real repo go-jose/v4/jwt subpackage with a manual primitive in the body.
+	greenGoJoseJWT := `package sample
+import (
+	"github.com/go-jose/go-jose/v4/jwt"
+	"strings"
+)
+func parseJWTGoJose(raw string) (any, error) {
+	tok := strings.TrimPrefix(raw, "Bearer ")
+	return jwt.ParseSigned(tok, nil)
+}
+`
+	assertViolations(t, "internal/sample/jwt_gojose.go", greenGoJoseJWT, emptyOpts)
+
+	// Medium #4: html/template builder chain (New -> Funcs -> Option -> Parse) with manual primitive.
+	greenHTMLChain := `package sample
+import (
+	"html/template"
+	"strings"
+)
+func parseHTMLTemplateChain(raw string) (*template.Template, error) {
+	clean := strings.TrimPrefix(raw, "\ufeff")
+	return template.New("t").Funcs(nil).Option("missingkey=zero").Parse(clean)
+}
+`
+	assertViolations(t, "internal/sample/html_chain.go", greenHTMLChain, emptyOpts)
+
+	// Medium #5: encoding/xml RawToken and DecodeElement entrypoints.
+	greenXMLRawToken := `package sample
+import (
+	"encoding/xml"
+	"strings"
+)
+func parseXMLRaw(r *xml.Decoder, raw string) (xml.Token, error) {
+	_ = strings.TrimPrefix(raw, "<")
+	return r.RawToken()
+}
+`
+	assertViolations(t, "internal/sample/xml_rawtoken.go", greenXMLRawToken, emptyOpts)
+
+	greenXMLDecodeElement := `package sample
+import (
+	"encoding/xml"
+	"strings"
+)
+func parseXMLElement(r *xml.Decoder, start *xml.StartElement, raw string) error {
+	_ = strings.TrimPrefix(raw, "<")
+	var out any
+	return r.DecodeElement(&out, start)
+}
+`
+	assertViolations(t, "internal/sample/xml_decode_elem.go", greenXMLDecodeElement, emptyOpts)
+
+	// Medium #6: bytes.IndexFunc / strings.IndexRune in an oversized scanner (Rule 2).
+	var idxFuncSB strings.Builder
+	idxFuncSB.WriteString("package sample\nimport \"bytes\"\nfunc scanWithIndexFunc(b []byte) int {\n")
+	idxFuncSB.WriteString("\ti := bytes.IndexFunc(b, func(r rune) bool { return r == '\\n' })\n")
+	for i := 0; i < 58; i++ {
+		fmt.Fprintf(&idxFuncSB, "\t_ = i + %d\n", i)
+	}
+	idxFuncSB.WriteString("\treturn i\n}\n")
+	assertViolations(t, "internal/sample/sm_indexfunc.go", idxFuncSB.String(), emptyOpts, ruleOversizedByteStateMachine)
 }
