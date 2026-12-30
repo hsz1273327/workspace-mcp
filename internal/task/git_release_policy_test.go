@@ -1200,9 +1200,23 @@ func TestRunGitWorkflow_TagCreatePinsValidatedOIDAndDisabledPath(t *testing.T) {
 	defer mgr.Shutdown()
 	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
 	initReleasePolicyRepo(t, repoDir)
+
+	realGit, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatalf("resolve real git: %v", err)
+	}
+	logFile := filepath.Join(t.TempDir(), "git-argv.log")
+	binDir := t.TempDir()
+	wrapper := filepath.Join(binDir, "git")
+	wrapperScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '" + logFile + "'\nexec '" + realGit + "' \"$@\"\n"
+	if err := os.WriteFile(wrapper, []byte(wrapperScript), 0o755); err != nil {
+		t.Fatalf("write git wrapper: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
 	revParse := func(ref string) string {
 		t.Helper()
-		cmd := exec.Command("git", "rev-parse", ref)
+		cmd := exec.Command(realGit, "rev-parse", ref)
 		cmd.Dir = repoDir
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -1210,9 +1224,23 @@ func TestRunGitWorkflow_TagCreatePinsValidatedOIDAndDisabledPath(t *testing.T) {
 		}
 		return strings.TrimSpace(string(out))
 	}
+	lastTagArgv := func() string {
+		t.Helper()
+		raw, err := os.ReadFile(logFile)
+		if err != nil {
+			t.Fatalf("read git argv log: %v", err)
+		}
+		var last string
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if strings.Contains(line, " tag ") {
+				last = line
+			}
+		}
+		return last
+	}
 	expectedOID := revParse("HEAD")
 
-	// 1. Enabled policy: tag_create pins the validated commit OID and creates the tag on it.
+	// 1a. Enabled policy (annotated tag + explicit Ref "HEAD"): executed git tag argv must pin expectedOID, not "HEAD".
 	mgr.controlPolicy.gitCommitPolicy = GitCommitPolicy{Enabled: true}
 	res, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
 		Project: proj,
@@ -1228,8 +1256,28 @@ func TestRunGitWorkflow_TagCreatePinsValidatedOIDAndDisabledPath(t *testing.T) {
 	if gotOID := revParse("v0.6.0-pinned^{commit}"); gotOID != expectedOID {
 		t.Fatalf("pinned tag points to %s, want %s", gotOID, expectedOID)
 	}
+	if argv := lastTagArgv(); !strings.HasSuffix(argv, " "+expectedOID) || strings.HasSuffix(argv, " HEAD") {
+		t.Fatalf("enabled annotated tag_create did not pin validated OID in git argv: %q", argv)
+	}
 
-	// 2. Disabled policy: tag_create succeeds even when docs/design/*.md is present.
+	// 1b. Enabled policy (lightweight tag + implicit Ref ""): executed git tag argv must still append expectedOID.
+	res1b, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+		Project: proj,
+		WorkDir: proj,
+		Action:  "tag_create",
+		Tag:     "v0.6.0-pinned-implicit",
+	})
+	if err != nil || res1b.ExitCode != 0 {
+		t.Fatalf("enabled implicit-ref tag_create failed: res=%+v err=%v", res1b, err)
+	}
+	if gotOID := revParse("v0.6.0-pinned-implicit^{commit}"); gotOID != expectedOID {
+		t.Fatalf("implicit-ref pinned tag points to %s, want %s", gotOID, expectedOID)
+	}
+	if argv := lastTagArgv(); !strings.HasSuffix(argv, " "+expectedOID) {
+		t.Fatalf("enabled implicit-ref tag_create did not pin validated OID in git argv: %q", argv)
+	}
+
+	// 2. Disabled policy: tag_create passes caller Ref "HEAD" through unpinned even when docs/design/*.md is present.
 	mustWriteRepoFile(t, repoDir, "docs/design/draft.md", []byte("# Draft\n"))
 	mustStageGit(t, repoDir, "add", "docs/design/draft.md")
 	mustStageGit(t, repoDir, "commit", "-m", "add draft design doc")
@@ -1248,5 +1296,8 @@ func TestRunGitWorkflow_TagCreatePinsValidatedOIDAndDisabledPath(t *testing.T) {
 	}
 	if gotOID2 := revParse("v0.6.0-disabled^{commit}"); gotOID2 != draftOID {
 		t.Fatalf("disabled-policy tag points to %s, want %s", gotOID2, draftOID)
+	}
+	if argv := lastTagArgv(); !strings.HasSuffix(argv, " HEAD") {
+		t.Fatalf("disabled tag_create expected raw caller ref HEAD in git argv, got: %q", argv)
 	}
 }

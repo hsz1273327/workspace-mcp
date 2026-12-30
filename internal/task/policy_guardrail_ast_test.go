@@ -22,26 +22,15 @@ type localGitConfigViolation struct {
 
 func (v localGitConfigViolation) String() string {
 	return fmt.Sprintf(
-		"%s:%d (%s): %s without `--local`; pass `--local` (or route via security.ExtractRepoRemoteURLs) to prevent global/system git config leakage",
+		"%s:%d (%s): %s without explicit `--local` or `--file`/`-f`; pass `--local` (or route via security.ExtractRepoRemoteURLs) to prevent global/system git config leakage",
 		v.File, v.Line, v.FuncName, v.Reason,
 	)
 }
 
-var gitConfigReadFlags = map[string]bool{
-	"--get":           true,
-	"--get-all":       true,
-	"--get-regexp":    true,
-	"--get-urlmatch":  true,
-	"--get-color":     true,
-	"--get-colorbool": true,
-	"--list":          true,
-	"-l":              true,
-}
-
-// reviewedGitConfigReadAllowlist lists the only reviewed production functions permitted to
-// read git config without `--local` (keyed by `<repo-relative-slash-path>:<funcName>`).
+// reviewedGitConfigAllowlist lists the only reviewed production functions permitted to
+// invoke `git config` without `--local` or `--file`/`-f` (keyed by `<repo-relative-slash-path>:<funcName>`).
 // Every entry is asserted to remain live so stale exemptions fail closed.
-var reviewedGitConfigReadAllowlist = map[string]string{
+var reviewedGitConfigAllowlist = map[string]string{
 	"internal/task/git_commit_msg.go:resolveGitCommentPrefix": "mirrors `git commit` effective core.commentString/core.commentChar stripping (non-security)",
 }
 
@@ -54,95 +43,150 @@ func scanBareGitConfigReadSource(relFile string, src any, allowlist map[string]s
 	matchedAllow := make(map[string]bool)
 	var violations []localGitConfigViolation
 
-	checkBlock := func(funcName string, body ast.Node) {
+	// Blanket per-invocation allowlist rule: every `git config` invocation in production
+	// code (regardless of flags, subcommands, or key literals) must explicitly carry
+	// `--local`, `--file`, `--file=`, or `-f` after `"config"` within that same invocation,
+	// or belong to reviewedGitConfigAllowlist.
+	var checkFunc func(funcName string, body *ast.BlockStmt)
+	checkFunc = func(funcName string, body *ast.BlockStmt) {
 		if body == nil {
 			return
 		}
-		var (
-			configPos      token.Pos
-			readFlag       string
-			hasScopedFlag  bool
-			hasGitExecHint bool
-			implicitKey    string
-		)
-		// Inspect every string literal (including flattened nested slices/appends/binary '+'
-		// constant expressions) inside the function scope so split argv assembly such as
-		// `args := []string{"config"}; args = append(args, "--get", key)` or non-literal
-		// `exec.Command(gitBin, ...)` cannot bypass detection.
-		ast.Inspect(body, func(n ast.Node) bool {
-			switch node := n.(type) {
-			case *ast.CallExpr:
-				if isGitExecOrArgCall(node) {
-					hasGitExecHint = true
-				}
-				// Check for implicit `git config <dotted.key>` read without explicit --get* flag
-				// (e.g., `exec.Command(gitBin, "config", "remote.origin.url")`).
-				lits := collectArgStringLiterals(node.Args)
-				if key := findImplicitGitConfigReadKey(lits); key != "" && implicitKey == "" {
-					implicitKey = key
-					if !configPos.IsValid() {
-						configPos = node.Pos()
-					}
-				}
-			case *ast.CompositeLit:
-				lits := collectArgStringLiterals(node.Elts)
-				if key := findImplicitGitConfigReadKey(lits); key != "" && implicitKey == "" {
-					implicitKey = key
-					if !configPos.IsValid() {
-						configPos = node.Pos()
-					}
-				}
-			case *ast.BasicLit:
-				if node.Kind != token.STRING {
-					return true
-				}
-				val, err := strconv.Unquote(node.Value)
-				if err != nil {
-					return true
-				}
-				switch {
-				case val == "config":
-					if !configPos.IsValid() {
-						configPos = node.Pos()
-					}
-				case gitConfigReadFlags[val]:
-					if readFlag == "" {
-						readFlag = val
-					}
-				case val == "git":
-					hasGitExecHint = true
-				case val == "--local" || val == "--file" || val == "-f" || strings.HasPrefix(val, "--file="):
-					hasScopedFlag = true
+		key := filepath.ToSlash(relFile) + ":" + funcName
+		varTokens := make(map[string][]string)
+		var walkExpr func(e ast.Expr)
+		var walkStmt func(s ast.Stmt)
+
+		checkCall := func(call *ast.CallExpr) {
+			tokens := evalArgTokensList(call.Args, varTokens)
+			cfgIdx := -1
+			for i, tok := range tokens {
+				if tok == "config" {
+					cfgIdx = i
+					break
 				}
 			}
-			return true
-		})
-
-		if !configPos.IsValid() || hasScopedFlag {
-			return
-		}
-		var reason string
-		switch {
-		case readFlag != "":
-			reason = fmt.Sprintf("bare `git config %s`", readFlag)
-		case implicitKey != "" && hasGitExecHint:
-			reason = fmt.Sprintf("bare implicit `git config %s` read", implicitKey)
-		default:
-			return
-		}
-		key := filepath.ToSlash(relFile) + ":" + funcName
-		if allowlist != nil {
-			if _, ok := allowlist[key]; ok {
-				matchedAllow[key] = true
+			if cfgIdx < 0 {
 				return
 			}
+			if hasConfigScopeFlag(tokens[cfgIdx+1:]) {
+				return
+			}
+			if allowlist != nil {
+				if _, ok := allowlist[key]; ok {
+					matchedAllow[key] = true
+					return
+				}
+			}
+			violations = append(violations, localGitConfigViolation{
+				File:     filepath.ToSlash(relFile),
+				Line:     fset.Position(call.Pos()).Line,
+				FuncName: funcName,
+				Reason:   "unscoped `git config` invocation",
+			})
 		}
-		violations = append(violations, localGitConfigViolation{
-			File:     filepath.ToSlash(relFile),
-			Line:     fset.Position(configPos).Line,
-			FuncName: funcName,
-			Reason:   reason,
-		})
+
+		walkExpr = func(e ast.Expr) {
+			if e == nil {
+				return
+			}
+			ast.Inspect(e, func(n ast.Node) bool {
+				switch node := n.(type) {
+				case *ast.FuncLit:
+					checkFunc(funcName, node.Body)
+					return false
+				case *ast.CallExpr:
+					if isGitInvocationCall(node) {
+						checkCall(node)
+						// Outer invocation already flattened nested helpers (e.g. gitBaseArgs).
+						return false
+					}
+				}
+				return true
+			})
+		}
+
+		walkStmt = func(s ast.Stmt) {
+			if s == nil {
+				return
+			}
+			switch stmt := s.(type) {
+			case *ast.BlockStmt:
+				for _, sub := range stmt.List {
+					walkStmt(sub)
+				}
+			case *ast.AssignStmt:
+				for _, rhs := range stmt.Rhs {
+					walkExpr(rhs)
+				}
+				if len(stmt.Lhs) == len(stmt.Rhs) {
+					for i, lhs := range stmt.Lhs {
+						if ident, ok := lhs.(*ast.Ident); ok && ident.Name != "_" {
+							varTokens[ident.Name] = evalArgTokens(stmt.Rhs[i], varTokens)
+						}
+					}
+				}
+			case *ast.DeclStmt:
+				if gen, ok := stmt.Decl.(*ast.GenDecl); ok {
+					for _, spec := range gen.Specs {
+						if vs, ok := spec.(*ast.ValueSpec); ok {
+							for i, val := range vs.Values {
+								walkExpr(val)
+								if i < len(vs.Names) && vs.Names[i].Name != "_" {
+									varTokens[vs.Names[i].Name] = evalArgTokens(val, varTokens)
+								}
+							}
+						}
+					}
+				}
+			case *ast.ExprStmt:
+				walkExpr(stmt.X)
+			case *ast.ReturnStmt:
+				for _, r := range stmt.Results {
+					walkExpr(r)
+				}
+			case *ast.DeferStmt:
+				walkExpr(stmt.Call)
+			case *ast.GoStmt:
+				walkExpr(stmt.Call)
+			case *ast.IfStmt:
+				walkStmt(stmt.Init)
+				walkExpr(stmt.Cond)
+				walkStmt(stmt.Body)
+				walkStmt(stmt.Else)
+			case *ast.ForStmt:
+				walkStmt(stmt.Init)
+				walkExpr(stmt.Cond)
+				walkStmt(stmt.Post)
+				walkStmt(stmt.Body)
+			case *ast.RangeStmt:
+				walkExpr(stmt.X)
+				walkStmt(stmt.Body)
+			case *ast.SwitchStmt:
+				walkStmt(stmt.Init)
+				walkExpr(stmt.Tag)
+				walkStmt(stmt.Body)
+			case *ast.TypeSwitchStmt:
+				walkStmt(stmt.Init)
+				walkStmt(stmt.Assign)
+				walkStmt(stmt.Body)
+			case *ast.CaseClause:
+				for _, sub := range stmt.Body {
+					walkStmt(sub)
+				}
+			case *ast.SelectStmt:
+				walkStmt(stmt.Body)
+			case *ast.CommClause:
+				walkStmt(stmt.Comm)
+				for _, sub := range stmt.Body {
+					walkStmt(sub)
+				}
+			case *ast.LabeledStmt:
+				walkStmt(stmt.Stmt)
+			}
+		}
+
+		walkStmt(body)
 	}
 
 	for _, decl := range file.Decls {
@@ -150,60 +194,78 @@ func scanBareGitConfigReadSource(relFile string, src any, allowlist map[string]s
 		if !ok || fn.Body == nil {
 			continue
 		}
-		checkBlock(fn.Name.Name, fn.Body)
+		checkFunc(fn.Name.Name, fn.Body)
 	}
 	return violations, matchedAllow, nil
 }
 
-func isGitExecOrArgCall(call *ast.CallExpr) bool {
-	if call == nil {
-		return false
-	}
-	switch fn := call.Fun.(type) {
-	case *ast.Ident:
-		return fn.Name == "gitBaseArgs"
-	case *ast.SelectorExpr:
-		switch fn.Sel.Name {
-		case "Command", "CommandContext", "gitBaseArgs":
+func hasConfigScopeFlag(afterConfig []string) bool {
+	for _, tok := range afterConfig {
+		if tok == "--local" || tok == "--file" || tok == "-f" || strings.HasPrefix(tok, "--file=") {
 			return true
 		}
 	}
 	return false
 }
 
-func collectArgStringLiterals(exprs []ast.Expr) []string {
-	var out []string
-	var walk func(e ast.Expr)
-	walk = func(e ast.Expr) {
-		switch x := e.(type) {
-		case *ast.BasicLit:
-			if x.Kind == token.STRING {
-				if val, err := strconv.Unquote(x.Value); err == nil {
-					out = append(out, val)
-				}
-			}
-		case *ast.BinaryExpr:
-			if x.Op == token.ADD {
-				if s, ok := evalStringConcat(x); ok {
-					out = append(out, s)
-				}
-			}
-		case *ast.CompositeLit:
-			for _, elt := range x.Elts {
-				walk(elt)
-			}
-		case *ast.CallExpr:
-			if ident, ok := x.Fun.(*ast.Ident); ok && ident.Name == "append" {
-				for _, a := range x.Args {
-					walk(a)
-				}
-			}
+func isGitInvocationCall(call *ast.CallExpr) bool {
+	if call == nil {
+		return false
+	}
+	switch fn := call.Fun.(type) {
+	case *ast.Ident:
+		switch fn.Name {
+		case "gitBaseArgs", "execControlCLI":
+			return true
+		}
+	case *ast.SelectorExpr:
+		switch fn.Sel.Name {
+		case "Command", "CommandContext", "gitBaseArgs", "execControlCLI":
+			return true
 		}
 	}
+	return false
+}
+
+func evalArgTokensList(exprs []ast.Expr, varTokens map[string][]string) []string {
+	var out []string
 	for _, e := range exprs {
-		walk(e)
+		out = append(out, evalArgTokens(e, varTokens)...)
 	}
 	return out
+}
+
+func evalArgTokens(expr ast.Expr, varTokens map[string][]string) []string {
+	switch x := expr.(type) {
+	case *ast.BasicLit:
+		if x.Kind == token.STRING {
+			if val, err := strconv.Unquote(x.Value); err == nil {
+				return []string{val}
+			}
+		}
+	case *ast.BinaryExpr:
+		if x.Op == token.ADD {
+			if s, ok := evalStringConcat(x); ok {
+				return []string{s}
+			}
+		}
+	case *ast.Ident:
+		if toks, ok := varTokens[x.Name]; ok {
+			cp := make([]string, len(toks))
+			copy(cp, toks)
+			return cp
+		}
+	case *ast.CompositeLit:
+		return evalArgTokensList(x.Elts, varTokens)
+	case *ast.CallExpr:
+		if ident, ok := x.Fun.(*ast.Ident); ok && ident.Name == "append" {
+			return evalArgTokensList(x.Args, varTokens)
+		}
+		if isGitInvocationCall(x) {
+			return evalArgTokensList(x.Args, varTokens)
+		}
+	}
+	return nil
 }
 
 func evalStringConcat(expr ast.Expr) (string, bool) {
@@ -227,26 +289,6 @@ func evalStringConcat(expr ast.Expr) (string, bool) {
 	default:
 		return "", false
 	}
-}
-
-// findImplicitGitConfigReadKey detects `"config"` followed immediately by a single dotted
-// git config key literal (e.g. `remote.origin.url`, `core.bare`) with no value argument
-// after it (distinguishing `git config key` reads from `git config key value` writes).
-func findImplicitGitConfigReadKey(lits []string) string {
-	for i := 0; i+1 < len(lits); i++ {
-		if lits[i] != "config" {
-			continue
-		}
-		next := lits[i+1]
-		if strings.HasPrefix(next, "-") || !strings.Contains(next, ".") {
-			continue
-		}
-		// Only treat as an implicit read when no extra value literal immediately follows.
-		if i+2 == len(lits) {
-			return next
-		}
-	}
-	return ""
 }
 
 func TestPolicyGuardrail_LocalGitConfigAST_RepoScan(t *testing.T) {
@@ -282,7 +324,7 @@ func TestPolicyGuardrail_LocalGitConfigAST_RepoScan(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			vs, matched, err := scanBareGitConfigReadSource(rel, raw, reviewedGitConfigReadAllowlist)
+			vs, matched, err := scanBareGitConfigReadSource(rel, raw, reviewedGitConfigAllowlist)
 			if err != nil {
 				return fmt.Errorf("parse %s: %w", rel, err)
 			}
@@ -301,11 +343,11 @@ func TestPolicyGuardrail_LocalGitConfigAST_RepoScan(t *testing.T) {
 		for _, v := range all {
 			lines = append(lines, v.String())
 		}
-		t.Fatalf("found bare git config read without --local across cmd/internal:\n%s", strings.Join(lines, "\n"))
+		t.Fatalf("found unscoped git config invocation across cmd/internal:\n%s", strings.Join(lines, "\n"))
 	}
-	for k := range reviewedGitConfigReadAllowlist {
+	for k := range reviewedGitConfigAllowlist {
 		if !matchedAllow[k] {
-			t.Fatalf("stale reviewedGitConfigReadAllowlist entry %q no longer matches any bare git config read; remove it", k)
+			t.Fatalf("stale reviewedGitConfigAllowlist entry %q no longer matches any unscoped git config invocation; remove it", k)
 		}
 	}
 }
@@ -325,34 +367,36 @@ func bad() {
 `,
 		},
 		{
-			name: "non-literal binary exec.Command(gitBin, config, --get)",
+			name: "non-literal binary and variable key exec.Command(gitBin, config, key)",
+			src: `package sample
+import "os/exec"
+func bad(gitBin, key string) {
+	_ = exec.Command(gitBin, "config", key)
+}
+`,
+		},
+		{
+			name: "split assembly implicit key read",
 			src: `package sample
 import "os/exec"
 func bad(gitBin string) {
-	_ = exec.Command(gitBin, "config", "--get", "remote.origin.url")
-}
-`,
-		},
-		{
-			name: "nested append([]string{config}, --get, key)",
-			src: `package sample
-func bad(key string) []string {
-	return append([]string{"config"}, "--get", key)
-}
-`,
-		},
-		{
-			name: "split assembly across statements",
-			src: `package sample
-func bad(key string) []string {
 	args := []string{"config"}
-	args = append(args, "--get-all", key)
-	return args
+	args = append(args, "remote.origin.url")
+	_ = exec.Command(gitBin, args...)
 }
 `,
 		},
 		{
-			name: "bare git config --list",
+			name: "intervening option before key",
+			src: `package sample
+import "os/exec"
+func bad() {
+	_ = exec.Command("git", "config", "--type=bool", "core.bare")
+}
+`,
+		},
+		{
+			name: "bare git config --list via gitBaseArgs",
 			src: `package sample
 func bad(src interface{ gitBaseArgs(...string) []string }) {
 	_ = src.gitBaseArgs("config", "--list")
@@ -360,19 +404,22 @@ func bad(src interface{ gitBaseArgs(...string) []string }) {
 `,
 		},
 		{
-			name: "bare git config --get-colorbool",
+			name: "co-located --local and git push -f do not exempt bare config call",
 			src: `package sample
-func bad(args []string) []string {
-	return append(args, "config", "--get-colorbool", "color.ui")
+import "os/exec"
+func bad() {
+	_ = exec.Command("git", "config", "--local", "--get", "remote.origin.url")
+	_ = exec.Command("git", "push", "-f", "origin", "HEAD")
+	_ = exec.Command("git", "config", "--get", "user.email")
 }
 `,
 		},
 		{
-			name: "implicit git config dotted key read",
+			name: "git config subcommand syntax without --local",
 			src: `package sample
 import "os/exec"
 func bad() {
-	_ = exec.Command("git", "config", "remote.origin.url")
+	_ = exec.Command("git", "config", "get", "remote.origin.url")
 }
 `,
 		},
@@ -409,18 +456,30 @@ func good() {
 		{
 			name: "split assembly with --local",
 			src: `package sample
-func good(key string) []string {
+import "os/exec"
+func good(key string) {
 	args := []string{"config", "--local"}
 	args = append(args, "--get", key)
-	return args
+	_ = exec.Command("git", args...)
+}
+`,
+		},
+		{
+			name: "exec.CommandContext with --file",
+			src: `package sample
+import ("context"; "os/exec")
+func good(ctx context.Context) {
+	_ = exec.CommandContext(ctx, "git", "config", "--no-includes", "--file", "-", "--list", "-z")
 }
 `,
 		},
 		{
 			name: "explicitly reviewed allowlist entry",
 			src: `package sample
-func resolveGitCommentPrefix(args []string, key string) []string {
-	return append(args, "config", "--get", key)
+import "os/exec"
+func resolveGitCommentPrefix(args []string, key string) {
+	args = append(args, "config", "--get", key)
+	_ = exec.Command("git", args...)
 }
 `,
 			allowlist: map[string]string{
