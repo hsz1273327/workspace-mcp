@@ -148,10 +148,14 @@ type gitIndexDocSource struct {
 }
 
 func (s *gitIndexDocSource) objectSpec(relPath string) string {
+	slashed := filepath.ToSlash(relPath)
 	if s.refPrefix != "" {
-		return s.refPrefix + ":" + relPath
+		return s.refPrefix + ":" + slashed
 	}
-	return ":" + relPath
+	//Why: Always specify explicit stage 0 (":0:<path>") instead of ":<path>" so root-level
+	// filenames starting with "<0-3>:" (e.g., "0:foo.md") or ":/" are treated literally
+	// rather than parsed as Git index stage/search syntax.
+	return ":0:" + slashed
 }
 
 func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
@@ -212,6 +216,11 @@ func (s *gitIndexDocSource) statObject(relPath string) (int64, bool, error) {
 	objType, sizeStr, ok := strings.Cut(line, "\t")
 	if !ok || objType == "" {
 		return 0, false, fmt.Errorf("unexpected git cat-file --batch-check %q output %q", relPath, line)
+	}
+	//Why: Only blob objects represent document files; reject trees (directories) and
+	// commits (gitlinks/submodules) to match rootDocSource(RegularOnly) and gitTreeDocSource.
+	if objType != "blob" {
+		return 0, false, nil
 	}
 	n, parseErr := strconv.ParseInt(sizeStr, 10, 64)
 	if parseErr != nil {

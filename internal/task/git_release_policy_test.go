@@ -573,6 +573,27 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if err := checkBilingualDocsWithSource(globIdxSrc, []string{"docs/[ab]/guide.md"}, map[string]struct{}{"docs/[ab]/guide.md": {}}, eff); err == nil || !strings.Contains(err.Error(), "docs/[ab]/guide.zh-CN.md") {
 			t.Fatalf("expected index parity check to match literal docs/[ab]/guide.zh-CN.md, got %v", err)
 		}
+
+		// Stage-0 index spec disambiguation: root-level "0:foo.md" must NOT alias "foo.md".
+		mustWriteRepoFile(t, repoDir, "foo.md", []byte("# foo\n"))
+		mustStageGit(t, repoDir, "add", "foo.md")
+		idxSrc := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir}
+		if exists, err := idxSrc.Exists("0:foo.md"); err != nil || exists {
+			t.Fatalf("expected missing root 0:foo.md not to alias foo.md, got (%v, %v)", exists, err)
+		}
+
+		// Non-blob objects (directories named like *.md) must NOT be treated as existing doc siblings or link targets.
+		mustWriteRepoFile(t, repoDir, "docs/dir_as_md.zh-CN.md/nested.txt", []byte("nested\n"))
+		mustWriteRepoFile(t, repoDir, "docs/dir_as_md.md", []byte("# Regular file\n"))
+		mustStageGit(t, repoDir, "add", "docs/dir_as_md.zh-CN.md/nested.txt", "docs/dir_as_md.md")
+		mustStageGit(t, repoDir, "commit", "-m", "add directory named like markdown sibling")
+		headDirSrc := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir, refPrefix: "HEAD"}
+		if exists, err := headDirSrc.Exists("docs/dir_as_md.zh-CN.md"); err != nil || exists {
+			t.Fatalf("expected directory tree docs/dir_as_md.zh-CN.md to return exists=false, got (%v, %v)", exists, err)
+		}
+		if err := checkBilingualDocsOnRef(context.Background(), repoDir, repoDir, nil, "HEAD", []string{"docs/dir_as_md.md"}, enabledPolicy, "github.com/org/mixed-case-parity"); err != nil {
+			t.Fatalf("expected directory named docs/dir_as_md.zh-CN.md not to trigger false parity failure, got %v", err)
+		}
 	})
 
 	t.Run("commit-policy rejects case-colliding sibling bypass and symlink parent dir", func(t *testing.T) {
