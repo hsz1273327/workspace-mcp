@@ -291,6 +291,83 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		); err != nil {
 			t.Fatalf("expected synced peeled remote tag to pass, got %v", err)
 		}
+
+		// 4. Explicit target branch with new tag: aligned remote branch passes and pins OID.
+		headOID, ok, err := resolveLocalCommitOIDStrict(context.Background(), repoDir, repoDir, env, "master")
+		if err != nil || !ok {
+			t.Fatalf("resolve master: ok=%v err=%v", ok, err)
+		}
+		disabledDocs := false
+		docsDisabledPolicy := GitCommitPolicy{
+			Enabled: true,
+			Projects: map[string]GitCommitProjectPolicy{
+				"github.com/org/tag-ref": {
+					BlockReleaseWithDesignDocs: &disabledDocs,
+					RequireBilingualParity:     &disabledDocs,
+					CheckBilingualLinks:        &disabledDocs,
+				},
+			},
+		}
+		alignedBranchRemote := func(_ context.Context, _ ...string) (map[string]string, error) {
+			return map[string]string{"refs/heads/master": headOID}, nil
+		}
+		pinnedOID, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"master", "v0.7.0", env, docsDisabledPolicy, alignedBranchRemote,
+		)
+		if err != nil || pinnedOID != headOID {
+			t.Fatalf("expected aligned explicit target branch to pass and pin OID %s, got oid=%q err=%v", headOID, pinnedOID, err)
+		}
+
+		// 5. Explicit target branch with new tag: diverged remote branch blocks release.
+		divergedBranchRemote := func(_ context.Context, _ ...string) (map[string]string, error) {
+			return map[string]string{"refs/heads/master": cleanOID}, nil
+		}
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"master", "v0.7.0", env, docsDisabledPolicy, divergedBranchRemote,
+		); err == nil || !strings.Contains(err.Error(), "remote branch \"refs/heads/master\" on origin") {
+			t.Fatalf("expected remote branch divergence error, got %v", err)
+		}
+
+		// 6. Origin configured but remote ref verifier nil -> fail closed.
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"master", "v0.7.0", env, docsDisabledPolicy, nil,
+		); err == nil || !strings.Contains(err.Error(), "remote ref verifier unavailable for origin") {
+			t.Fatalf("expected missing remote verifier error, got %v", err)
+		}
+	})
+
+	t.Run("ignores global remote.origin.url and enforces remote alignment even when doc flags are false", func(t *testing.T) {
+		repoDir := filepath.Join(t.TempDir(), "github.com", "org", "global-origin")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		initReleasePolicyRepo(t, repoDir)
+
+		globalCfg := filepath.Join(t.TempDir(), "global.gitconfig")
+		if err := os.WriteFile(globalCfg, []byte("[remote \"origin\"]\n\turl = https://github.com/other/repo.git\n"), 0o600); err != nil {
+			t.Fatalf("write global gitconfig: %v", err)
+		}
+		envWithGlobal := append(append([]string{}, env...), "GIT_CONFIG_GLOBAL="+globalCfg)
+		disabledDocs := false
+		docsDisabledPolicy := GitCommitPolicy{
+			Enabled: true,
+			Projects: map[string]GitCommitProjectPolicy{
+				"github.com/org/global-origin": {
+					BlockReleaseWithDesignDocs: &disabledDocs,
+					RequireBilingualParity:     &disabledDocs,
+					CheckBilingualLinks:        &disabledDocs,
+				},
+			},
+		}
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/global-origin",
+			"master", "v0.7.0", envWithGlobal, docsDisabledPolicy, nil,
+		); err == nil || !strings.Contains(err.Error(), "origin remote is not configured") {
+			t.Fatalf("expected fail-closed missing local origin error despite GIT_CONFIG_GLOBAL and disabled doc flags, got %v", err)
+		}
 	})
 
 	t.Run("rejects subtree revspecs and metacharacter targets fail-closed", func(t *testing.T) {

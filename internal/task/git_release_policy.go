@@ -55,9 +55,6 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 	if !eff.enabled {
 		return "", nil
 	}
-	if !eff.blockReleaseWithDesignDocs && !eff.requireBilingualParity && !eff.checkBilingualLinks {
-		return "", nil
-	}
 
 	//Why: Guard against nested-repository work_dir bypass where resolvedDir points to a
 	// subdirectory with its own .git while repoRoot is the outer repository.
@@ -70,36 +67,41 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 		return "", err
 	}
 
-	treeFiles, err := listGitTreeFiles(ctx, repoRoot, resolvedDir, cmdEnv, commitOID)
-	if err != nil {
-		return "", fmt.Errorf("git release policy gate: inspect target tree %q (%s): %w", displayRef, commitOID, err)
-	}
+	//Why: Even when all three document-specific flags are disabled via per-project override,
+	// still resolve and pin the immutable commit OID and enforce remote alignment for
+	// create_release so the control-plane release gate never fails open.
+	if eff.blockReleaseWithDesignDocs || eff.requireBilingualParity || eff.checkBilingualLinks {
+		treeFiles, err := listGitTreeFiles(ctx, repoRoot, resolvedDir, cmdEnv, commitOID)
+		if err != nil {
+			return "", fmt.Errorf("git release policy gate: inspect target tree %q (%s): %w", displayRef, commitOID, err)
+		}
 
-	// 1. Retired docs/design/*.md cleanup gate at tag/release time.
-	//Why: Active feature/fix/design branches legitimately hold in-progress milestone
-	// contracts under docs/design/*.md, so enforcement is deferred until tag_create /
-	// create_release rather than blocking normal development commits.
-	if eff.blockReleaseWithDesignDocs {
-		var leftover []string
-		for _, f := range treeFiles {
-			if isDesignDocPath(f) {
-				leftover = append(leftover, f)
+		// 1. Retired docs/design/*.md cleanup gate at tag/release time.
+		//Why: Active feature/fix/design branches legitimately hold in-progress milestone
+		// contracts under docs/design/*.md, so enforcement is deferred until tag_create /
+		// create_release rather than blocking normal development commits.
+		if eff.blockReleaseWithDesignDocs {
+			var leftover []string
+			for _, f := range treeFiles {
+				if isDesignDocPath(f) {
+					leftover = append(leftover, f)
+				}
+			}
+			if len(leftover) > 0 {
+				sort.Strings(leftover)
+				return "", fmt.Errorf(
+					"git release policy gate blocked release/tag for ref %q: retired design docs still present (%s); archive and remove docs/design/*.md during review/ closure before tagging or releasing",
+					displayRef,
+					strings.Join(leftover, ", "),
+				)
 			}
 		}
-		if len(leftover) > 0 {
-			sort.Strings(leftover)
-			return "", fmt.Errorf(
-				"git release policy gate blocked release/tag for ref %q: retired design docs still present (%s); archive and remove docs/design/*.md during review/ closure before tagging or releasing",
-				displayRef,
-				strings.Join(leftover, ", "),
-			)
-		}
-	}
 
-	// 2. Full-tree bilingual documentation parity and top-of-file switcher link gate.
-	if eff.requireBilingualParity || eff.checkBilingualLinks {
-		if err := checkReleaseBilingualDocs(ctx, repoRoot, resolvedDir, cmdEnv, displayRef, commitOID, treeFiles, eff); err != nil {
-			return "", err
+		// 2. Full-tree bilingual documentation parity and top-of-file switcher link gate.
+		if eff.requireBilingualParity || eff.checkBilingualLinks {
+			if err := checkReleaseBilingualDocs(ctx, repoRoot, resolvedDir, cmdEnv, displayRef, commitOID, treeFiles, eff); err != nil {
+				return "", err
+			}
 		}
 	}
 
@@ -206,7 +208,10 @@ func resolveReleaseCommitOID(ctx context.Context, repoRoot, resolvedDir string, 
 
 func hasOriginRemote(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string) (bool, error) {
 	src := &gitIndexDocSource{ctx: ctx, repoRoot: repoRoot, resolvedDir: resolvedDir, cmdEnv: cmdEnv}
-	cmd := exec.Command("git", src.gitBaseArgs("config", "--get", "remote.origin.url")...)
+	//Why: Restrict lookup to repo-local .git/config (--local) to match the local remote boundary
+	// enforced by validateRepoRemotesMatchProject so global/system remote.origin.url entries
+	// cannot bypass the fail-closed origin gate.
+	cmd := exec.Command("git", src.gitBaseArgs("config", "--local", "--get", "remote.origin.url")...)
 	cmd.Dir = repoRoot
 	cmd.Env = gitCLocaleEnv(cmdEnv)
 	out, err := procutil.OutputWithContext(ctx, cmd)
