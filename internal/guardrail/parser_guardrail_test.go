@@ -376,6 +376,11 @@ func evalStaticStrings(expr ast.Expr, bindings stringEnv, depth int) []string {
 		return evalStaticStrings(e.X, bindings, depth+1)
 	case *ast.Ident:
 		return bindings[e.Name]
+	case *ast.SelectorExpr:
+		if key := selectorEnvKey(e); key != "" {
+			return bindings[key]
+		}
+		return nil
 	case *ast.BinaryExpr:
 		if e.Op != token.ADD {
 			return nil
@@ -417,15 +422,125 @@ func evalStaticStrings(expr ast.Expr, bindings stringEnv, depth int) []string {
 					return out
 				}
 			case "Sprintf":
-				if len(e.Args) == 1 {
-					return evalStaticStrings(e.Args[0], bindings, depth+1)
-				}
+				return evalStaticSprintf(e.Args, bindings, depth)
 			}
 		}
 		return nil
 	default:
 		return nil
 	}
+}
+
+func selectorEnvKey(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name
+	case *ast.SelectorExpr:
+		base := selectorEnvKey(e.X)
+		if base == "" {
+			return ""
+		}
+		return base + "." + e.Sel.Name
+	default:
+		return ""
+	}
+}
+
+//Why: Evaluate static fmt.Sprintf calls with %s/%q/%v/%% verbs so formatting wrappers
+// like fmt.Sprintf("%s-%s", "cat", "file") cannot bypass Rule 1 git plumbing detection.
+func evalStaticSprintf(args []ast.Expr, bindings stringEnv, depth int) []string {
+	if len(args) == 0 {
+		return nil
+	}
+	fmts := evalStaticStrings(args[0], bindings, depth+1)
+	if len(fmts) == 0 {
+		return nil
+	}
+	if len(args) == 1 {
+		out := make([]string, 0, len(fmts))
+		for _, f := range fmts {
+			out = mergeStringSet(out, []string{strings.ReplaceAll(f, "%%", "%")})
+		}
+		return out
+	}
+	argSets := make([][]string, len(args)-1)
+	for i, arg := range args[1:] {
+		vals := evalStaticStrings(arg, bindings, depth+1)
+		if len(vals) == 0 {
+			return nil
+		}
+		argSets[i] = vals
+	}
+	combos := expandStringProduct(argSets, 16)
+	var out []string
+	for _, f := range fmts {
+		for _, combo := range combos {
+			if len(out) >= 16 {
+				return out
+			}
+			if formatted, ok := formatStaticSprintf(f, combo); ok {
+				out = mergeStringSet(out, []string{formatted})
+			}
+		}
+	}
+	return out
+}
+
+func formatStaticSprintf(format string, args []string) (string, bool) {
+	var sb strings.Builder
+	argIdx := 0
+	for i := 0; i < len(format); i++ {
+		if format[i] != '%' {
+			sb.WriteByte(format[i])
+			continue
+		}
+		if i+1 >= len(format) {
+			return "", false
+		}
+		i++
+		switch format[i] {
+		case '%':
+			sb.WriteByte('%')
+		case 's', 'v':
+			if argIdx >= len(args) {
+				return "", false
+			}
+			sb.WriteString(args[argIdx])
+			argIdx++
+		case 'q':
+			if argIdx >= len(args) {
+				return "", false
+			}
+			sb.WriteString(strconv.Quote(args[argIdx]))
+			argIdx++
+		default:
+			return "", false
+		}
+	}
+	if argIdx != len(args) {
+		return "", false
+	}
+	return sb.String(), true
+}
+
+func expandStringProduct(sets [][]string, limit int) [][]string {
+	acc := [][]string{{}}
+	for _, set := range sets {
+		var next [][]string
+		for _, prefix := range acc {
+			for _, item := range set {
+				if len(next) >= limit {
+					return next
+				}
+				row := make([]string, len(prefix)+1)
+				copy(row, prefix)
+				row[len(prefix)] = item
+				next = append(next, row)
+			}
+		}
+		acc = next
+	}
+	return acc
 }
 
 func checkPackageDecls(
@@ -529,19 +644,23 @@ func checkFuncLitsInExpr(
 		}
 		checkNestedFuncLitsInBlock(fset, file, e.Body, slashPath, keyFunc, imports, opts, res)
 	case *ast.CompositeLit:
+		eltPrevEndLine := fset.Position(e.Lbrace).Line
 		for _, elt := range e.Elts {
 			if kv, ok := elt.(*ast.KeyValueExpr); ok {
 				keyHint := compositeKeyHint(kv.Key)
 				combined := combineNameHint(enclosingName, keyHint)
-				checkFuncLitsInExpr(fset, file, kv.Value, slashPath, outerScope, combined, nil, kv.Pos(), fset.Position(kv.Pos()).Line-1, imports, opts, res)
+				checkFuncLitsInExpr(fset, file, kv.Value, slashPath, outerScope, combined, nil, kv.Pos(), eltPrevEndLine, imports, opts, res)
 			} else {
-				checkFuncLitsInExpr(fset, file, elt, slashPath, outerScope, enclosingName, nil, elt.Pos(), fset.Position(elt.Pos()).Line-1, imports, opts, res)
+				checkFuncLitsInExpr(fset, file, elt, slashPath, outerScope, enclosingName, nil, elt.Pos(), eltPrevEndLine, imports, opts, res)
 			}
+			eltPrevEndLine = fset.Position(elt.End()).Line
 		}
 	case *ast.CallExpr:
 		checkFuncLitsInExpr(fset, file, e.Fun, slashPath, outerScope, enclosingName, nil, token.NoPos, prevEndLine, imports, opts, res)
+		argPrevEndLine := fset.Position(e.Lparen).Line
 		for _, arg := range e.Args {
-			checkFuncLitsInExpr(fset, file, arg, slashPath, outerScope, enclosingName, nil, arg.Pos(), fset.Position(arg.Pos()).Line-1, imports, opts, res)
+			checkFuncLitsInExpr(fset, file, arg, slashPath, outerScope, enclosingName, nil, arg.Pos(), argPrevEndLine, imports, opts, res)
+			argPrevEndLine = fset.Position(arg.End()).Line
 		}
 	case *ast.ParenExpr:
 		checkFuncLitsInExpr(fset, file, e.X, slashPath, outerScope, enclosingName, doc, declStartPos, prevEndLine, imports, opts, res)
@@ -740,7 +859,8 @@ func (s *gitPlumbingScanner) checkExprValue(expr ast.Expr, env stringEnv) {
 // or initialized from a non-static call (so it had no prior key in parent).
 func propagateOuterMutations(parent, child stringEnv, declaredInChild map[string]bool) {
 	for k, vals := range child {
-		if declaredInChild[k] || len(vals) == 0 {
+		root, _, _ := strings.Cut(k, ".")
+		if declaredInChild[k] || declaredInChild[root] || len(vals) == 0 {
 			continue
 		}
 		parent[k] = mergeStringSet(parent[k], vals)
@@ -783,37 +903,50 @@ func (s *gitPlumbingScanner) walkStmt(stmt ast.Stmt, env stringEnv, declared map
 			}
 		}
 	case *ast.AssignStmt:
-		for _, rhs := range st.Rhs {
+		//Why: Evaluate all RHS expressions against pre-assignment env before mutating
+		// any LHS binding, matching Go's parallel assignment evaluation semantics.
+		rhsValSets := make([][]string, len(st.Rhs))
+		for i, rhs := range st.Rhs {
 			s.walkExpr(rhs, env)
+			rhsValSets[i] = evalStaticStrings(rhs, env, 0)
+		}
+		applyBinding := func(key string, rhsVals []string) {
+			if st.Tok == token.ADD_ASSIGN {
+				prevVals := env[key]
+				if len(prevVals) > 0 && len(rhsVals) > 0 {
+					var combined []string
+					for _, p := range prevVals {
+						for _, r := range rhsVals {
+							combined = mergeStringSet(combined, []string{p + r})
+						}
+					}
+					env[key] = combined
+				} else {
+					env[key] = nil
+				}
+			} else if len(rhsVals) > 0 {
+				env[key] = rhsVals
+			} else {
+				env[key] = nil
+			}
 		}
 		for i, lhs := range st.Lhs {
 			if i >= len(st.Rhs) {
 				break
 			}
 			rhs := st.Rhs[i]
+			rhsVals := rhsValSets[i]
 			switch target := lhs.(type) {
 			case *ast.Ident:
 				if st.Tok == token.DEFINE {
 					declared[target.Name] = true
 				}
-				rhsVals := evalStaticStrings(rhs, env, 0)
-				if st.Tok == token.ADD_ASSIGN {
-					prevVals := env[target.Name]
-					if len(prevVals) > 0 && len(rhsVals) > 0 {
-						var combined []string
-						for _, p := range prevVals {
-							for _, r := range rhsVals {
-								combined = mergeStringSet(combined, []string{p + r})
-							}
-						}
-						env[target.Name] = combined
-					} else {
-						env[target.Name] = nil
-					}
-				} else if len(rhsVals) > 0 {
-					env[target.Name] = rhsVals
+				applyBinding(target.Name, rhsVals)
+			case *ast.SelectorExpr:
+				if key := selectorEnvKey(target); key != "" {
+					applyBinding(key, rhsVals)
 				} else {
-					env[target.Name] = nil
+					s.checkExprValue(rhs, env)
 				}
 			case *ast.IndexExpr:
 				s.checkExprValue(rhs, env)

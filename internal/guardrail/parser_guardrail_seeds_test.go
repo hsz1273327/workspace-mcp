@@ -821,3 +821,113 @@ func registerParsers(parsers map[string]func([]byte) bool, h *holder) {
 		t.Fatalf("expected 2 %s violations for index and selector assigned parser closures, got %v", ruleUnannotatedHandRolled, res.violations)
 	}
 }
+
+func TestSprintfSelectorAndParallelAssignRule1(t *testing.T) {
+	// Red 1: fmt.Sprintf with format verbs constructing a banned git plumbing subcommand.
+	sprintfRed := `package sample
+
+import (
+	"fmt"
+	"os/exec"
+)
+
+func runSprintf() {
+	sub1 := fmt.Sprintf("%s-%s", "cat", "file")
+	_ = exec.Command("git", sub1)
+	sub2 := fmt.Sprintf("%s-%s", "ls", "tree")
+	_ = exec.Command("git", sub2)
+}
+`
+	res, err := scanSource("internal/sample/sprintf_red.go", []byte(sprintfRed), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan sprintf red source: %v", err)
+	}
+	if len(res.violations) != 2 {
+		t.Fatalf("expected 2 %s violations for fmt.Sprintf plumbing calls, got %v", ruleGitPlumbingCLI, res.violations)
+	}
+
+	// Red 2: selector assignment storing banned plumbing subcommand.
+	selectorRed := `package sample
+
+import "os/exec"
+
+type gitCfg struct {
+	cmd string
+}
+
+func runSelector(cfg *gitCfg) {
+	cfg.cmd = "cat-file"
+	_ = exec.Command("git", cfg.cmd)
+}
+`
+	res, err = scanSource("internal/sample/selector_red.go", []byte(selectorRed), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan selector red source: %v", err)
+	}
+	if len(res.violations) != 1 || res.violations[0].Rule != ruleGitPlumbingCLI {
+		t.Fatalf("expected 1 %s violation for selector-assigned plumbing cmd, got %v", ruleGitPlumbingCLI, res.violations)
+	}
+
+	// Red 3: parallel assignment evaluates all RHS before mutating LHS.
+	parallelRed := `package sample
+
+import "os/exec"
+
+func runParallel() {
+	sub := "cat-file"
+	sub, other := "status", sub
+	_ = sub
+	_ = exec.Command("git", other)
+}
+`
+	res, err = scanSource("internal/sample/parallel_red.go", []byte(parallelRed), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan parallel assign red source: %v", err)
+	}
+	if len(res.violations) != 1 || res.violations[0].Rule != ruleGitPlumbingCLI {
+		t.Fatalf("expected 1 %s violation for parallel-assigned plumbing cmd, got %v", ruleGitPlumbingCLI, res.violations)
+	}
+}
+
+func TestAnnotatedCompositeAndCallArgClosures(t *testing.T) {
+	// Green: //Why: hand-rolled immediately preceding a composite-literal or call-argument
+	// parser closure MUST be attributed to that closure (no false positive).
+	greenSrc := `package sample
+
+func wrap(fn func([]byte) bool) func([]byte) bool { return fn }
+
+func registerAnnotated() {
+	parsers := map[string]func([]byte) bool{
+		//Why: hand-rolled single-pass probe for streaming prefix detection
+		"json": func(raw []byte) bool {
+			for i := 0; i < len(raw); i++ {
+				if raw[i] == ':' {
+					return true
+				}
+			}
+			return false
+		},
+	}
+	parseJSON := wrap(
+		//Why: hand-rolled single-pass probe for callback framing
+		func(raw []byte) bool {
+			for i := 0; i < len(raw); i++ {
+				if raw[i] == '{' {
+					return true
+				}
+			}
+			return false
+		},
+	)
+	_ = parsers
+	_ = parseJSON
+}
+`
+	res, err := scanSource("internal/sample/annotated_closures_green.go", []byte(greenSrc), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan annotated closures green source: %v", err)
+	}
+	if len(res.violations) != 0 {
+		t.Fatalf("expected 0 violations for //Why: hand-rolled composite/call-arg closures, got %v", res.violations)
+	}
+}
