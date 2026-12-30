@@ -40,7 +40,7 @@ func RenderIssueBody(repoRoot, templateDir string, req ForgeWorkflowRequest) (st
 	for i, cp := range req.Checkpoints {
 		kind := strings.ToLower(strings.TrimSpace(cp.Kind))
 		if _, ok := validCheckpointKinds[kind]; !ok {
-			return "", fmt.Errorf("checkpoint %d has invalid kind %q (must be research, dev, test, docs, or review)", i+1, cp.Kind)
+			return "", fmt.Errorf("checkpoint %d has invalid kind %q (must be research, dev, test, docs, review, or signoff)", i+1, cp.Kind)
 		}
 		text := strings.TrimSpace(cp.Text)
 		if text == "" {

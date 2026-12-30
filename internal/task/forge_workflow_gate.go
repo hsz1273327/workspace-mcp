@@ -124,7 +124,7 @@ func EvaluateWorkflowGateWithVerifier(issueNumber int, body string, requireVerif
 	}
 	if len(cps) == 0 {
 		res.Passed = false
-		res.MissingItems = []string{"issue body contains no standardized checkpoints (- [ ] [research|dev|test|docs|review] ...)"}
+		res.MissingItems = []string{"issue body contains no standardized checkpoints (- [ ] [research|dev|test|docs|review|signoff] ...)"}
 		return res
 	}
 	for _, cp := range cps {
@@ -669,7 +669,9 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		return "docs-verified", EvidenceSourceControlPlane, nil
 
 	default:
-		// research / dev
+		//Why: research, dev, and signoff record human/design/UX traceability via a
+		// non-empty note or evidence_id rather than binding to a bg-*/rev-* task.
+		// research / dev / signoff
 		if evID != "" {
 			cleanID, err := sanitizeEvidenceID(evID)
 			if err != nil {

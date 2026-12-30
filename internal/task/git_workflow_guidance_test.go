@@ -260,6 +260,32 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 		t.Fatalf("review/ switch should not emit branch_create init guidance: %q", res.WorkflowGuidance)
 	}
 
+	// 4a-assets. assets/* branch emits distinct branch_create vs switch guidance without design-doc list.
+	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+		Action:  "branch_create",
+		Project: proj,
+		WorkDir: proj,
+		Branch:  "assets/ui-icons",
+	})
+	if err != nil {
+		t.Fatalf("branch_create assets/: %v", err)
+	}
+	if res.ExitCode != 0 || res.WorkflowGuidance != workflow.AssetsBranchCreateGuidance {
+		t.Fatalf("expected exact assets branch_create guidance, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	}
+	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+		Action:  "switch",
+		Project: proj,
+		WorkDir: proj,
+		Branch:  "assets/ui-icons",
+	})
+	if err != nil {
+		t.Fatalf("switch assets/: %v", err)
+	}
+	if res.ExitCode != 0 || res.WorkflowGuidance != workflow.AssetsBranchSwitchGuidance {
+		t.Fatalf("expected exact assets switch guidance, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	}
+
 	// 4b. doc/* branch omits workflow_guidance until per-phase copy is registered.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "branch_create",

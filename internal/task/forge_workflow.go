@@ -182,12 +182,16 @@ type WorkflowGateResult struct {
 }
 
 var (
+	//Why: Include "signoff" alongside the five engineering checkpoint kinds so
+	// human-in-the-loop branches (such as assets/* UX/visual/audio previews) can
+	// track explicit Owner acceptance without binding to a code-only rev-* task.
 	validCheckpointKinds = map[string]struct{}{
 		"research": {},
 		"dev":      {},
 		"test":     {},
 		"docs":     {},
 		"review":   {},
+		"signoff":  {},
 	}
 	checkpointLineRe = regexp.MustCompile(`^-\s*\[([ xX])\]\s*\[([a-zA-Z]+)\]\s*(.+)$`)
 	issueLinkRe      = regexp.MustCompile(`(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b`)
