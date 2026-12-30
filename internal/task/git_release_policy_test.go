@@ -559,6 +559,20 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if _, cached := headSrc.dirPaths["docs"]; !cached {
 			t.Fatalf("expected HEAD gitIndexDocSource to cache dirPaths for docs/")
 		}
+
+		// Nested docs directory containing glob metacharacters (docs/[ab]/) must be matched
+		// literally on both HEAD ref and staged index (not interpreted as a glob).
+		mustWriteRepoFile(t, repoDir, "docs/[ab]/guide.md", []byte("[中文](guide.zh-CN.md)\n# Glob dir\n"))
+		mustWriteRepoFile(t, repoDir, "docs/[ab]/guide.zh-CN.md", []byte("[English](guide.md)\n# 通配符目录\n"))
+		mustStageGit(t, repoDir, "add", "docs/[ab]/guide.md", "docs/[ab]/guide.zh-CN.md")
+		mustStageGit(t, repoDir, "commit", "-m", "add docs dir with glob metacharacters")
+		if err := checkBilingualDocsOnRef(context.Background(), repoDir, repoDir, nil, "HEAD", []string{"docs/[ab]/guide.md"}, enabledPolicy, "github.com/org/mixed-case-parity"); err == nil || !strings.Contains(err.Error(), "docs/[ab]/guide.zh-CN.md") {
+			t.Fatalf("expected HEAD parity check to match literal docs/[ab]/guide.zh-CN.md, got %v", err)
+		}
+		globIdxSrc := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir}
+		if err := checkBilingualDocsWithSource(globIdxSrc, []string{"docs/[ab]/guide.md"}, map[string]struct{}{"docs/[ab]/guide.md": {}}, eff); err == nil || !strings.Contains(err.Error(), "docs/[ab]/guide.zh-CN.md") {
+			t.Fatalf("expected index parity check to match literal docs/[ab]/guide.zh-CN.md, got %v", err)
+		}
 	})
 
 	t.Run("commit-policy rejects case-colliding sibling bypass and symlink parent dir", func(t *testing.T) {

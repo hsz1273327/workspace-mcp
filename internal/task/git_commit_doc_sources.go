@@ -282,7 +282,10 @@ func (s *gitIndexDocSource) FindSiblingsCaseInsensitive(relPath string) ([]strin
 		dir := path.Dir(slashed)
 		m, cached := s.dirPaths[dir]
 		if !cached {
-			subArgs := []string{"ls-tree", "-z", "--name-only", s.refPrefix}
+			//Why: Pass --literal-pathspecs so glob/pathspec metacharacters in nested docs
+			// directories (e.g., docs/[ab]/, docs/foo?bar/) are matched literally rather than
+			// interpreted as pathspec globs that could miss siblings or cache unrelated dirs.
+			subArgs := []string{"--literal-pathspecs", "ls-tree", "-z", "--name-only", s.refPrefix}
 			if dir != "." {
 				subArgs = append(subArgs, "--", dir+"/")
 			}
