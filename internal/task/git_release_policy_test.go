@@ -3,6 +3,7 @@ package task
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -470,12 +471,69 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		mustStageGit(t, repoDir, "replace", "-d", headOID)
 		mustStageGit(t, repoDir, "reset", "--hard", headOID)
 
+		// 5k. Verify --no-replace-objects CLI flag blocks refs/replace/* independently
+		// when GIT_NO_REPLACE_OBJECTS is omitted from the subprocess env.
+		mustStageGit(t, repoDir, "replace", headOID, cleanOID)
+		envNoReplaceFlagOnly := make([]string, 0, len(env))
+		for _, kv := range env {
+			if strings.HasPrefix(kv, "GIT_NO_REPLACE_OBJECTS=") {
+				continue
+			}
+			envNoReplaceFlagOnly = append(envNoReplaceFlagOnly, kv)
+		}
+		args := append(security.SafeGitArgs(true), "ls-tree", "-r", "--name-only", headOID)
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		cmd.Env = envNoReplaceFlagOnly
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git SafeGitArgs ls-tree failed: %v (%s)", err, string(out))
+		}
+		if !strings.Contains(string(out), "docs/design/v0.7.0-next.md") {
+			t.Fatalf("expected SafeGitArgs --no-replace-objects flag to expose real tree without GIT_NO_REPLACE_OBJECTS env, got %s", string(out))
+		}
+		mustStageGit(t, repoDir, "replace", "-d", headOID)
+
 		// 6. Origin configured but remote ref verifier nil -> fail closed.
 		if _, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
 			"master", "v0.7.0", env, docsDisabledPolicy, nil,
 		); err == nil || !strings.Contains(err.Error(), "remote ref verifier unavailable for origin") {
 			t.Fatalf("expected missing remote verifier error, got %v", err)
+		}
+	})
+
+	t.Run("commit-policy bilingual parity matches mixed-case siblings case-insensitively", func(t *testing.T) {
+		repoDir := filepath.Join(t.TempDir(), "github.com", "org", "mixed-case-parity")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		initReleasePolicyRepo(t, repoDir)
+
+		mustWriteRepoFile(t, repoDir, "docs/Guide.MD", []byte("[中文](Guide.ZH-CN.MD)\n# Guide\n"))
+		mustWriteRepoFile(t, repoDir, "docs/Guide.ZH-CN.MD", []byte("[English](Guide.MD)\n# 指南\n"))
+		mustStageGit(t, repoDir, "add", "docs/Guide.MD", "docs/Guide.ZH-CN.MD")
+		mustStageGit(t, repoDir, "commit", "-m", "add mixed-case bilingual docs")
+
+		// Update only one side on disk and in index.
+		mustWriteRepoFile(t, repoDir, "docs/Guide.MD", []byte("[中文](Guide.ZH-CN.MD)\n# Guide v2\n"))
+		mustStageGit(t, repoDir, "add", "docs/Guide.MD")
+
+		if err := checkBilingualDocsOnFiles(repoDir, []string{"docs/Guide.MD"}, enabledPolicy, "github.com/org/mixed-case-parity"); err == nil || !strings.Contains(err.Error(), "docs/Guide.ZH-CN.MD") {
+			t.Fatalf("expected checkBilingualDocsOnFiles to detect mixed-case sibling docs/Guide.ZH-CN.MD, got %v", err)
+		}
+		if err := checkBilingualDocsOnRef(context.Background(), repoDir, repoDir, nil, "HEAD", []string{"docs/Guide.MD"}, enabledPolicy, "github.com/org/mixed-case-parity"); err == nil || !strings.Contains(err.Error(), "docs/Guide.ZH-CN.MD") {
+			t.Fatalf("expected checkBilingualDocsOnRef(HEAD) to detect mixed-case sibling docs/Guide.ZH-CN.MD, got %v", err)
+		}
+		// Updating both mixed-case siblings together must pass parity.
+		if err := checkBilingualDocsOnFiles(repoDir, []string{"docs/Guide.MD", "docs/Guide.ZH-CN.MD"}, enabledPolicy, "github.com/org/mixed-case-parity"); err != nil {
+			t.Fatalf("expected paired mixed-case update to pass checkBilingualDocsOnFiles, got %v", err)
+		}
+		// Index-backed commit-policy source (refPrefix == "") must also block single-sided edit.
+		src := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir}
+		eff := resolveEffectiveGitCommitPolicy(enabledPolicy, "github.com/org/mixed-case-parity")
+		if err := checkBilingualDocsWithSource(src, []string{"docs/Guide.MD"}, map[string]struct{}{"docs/Guide.MD": {}}, eff); err == nil || !strings.Contains(err.Error(), "docs/Guide.ZH-CN.MD") {
+			t.Fatalf("expected index gitIndexDocSource parity check to detect mixed-case sibling docs/Guide.ZH-CN.MD, got %v", err)
 		}
 	})
 

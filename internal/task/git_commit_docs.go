@@ -61,8 +61,13 @@ type commitDocSource interface {
 	ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error)
 }
 
+type caseInsensitiveSiblingFinder interface {
+	FindSiblingCaseInsensitive(relPath string) (string, bool, error)
+}
+
 type rootDocSource struct {
-	root *security.SafeRoot
+	root    *security.SafeRoot
+	baseDir string
 }
 
 func (s *rootDocSource) Exists(relPath string) (bool, error) {
@@ -101,6 +106,43 @@ func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool
 	return b, true, nil
 }
 
+// Why: Mixed-case sibling files on case-sensitive filesystems (e.g., docs/Guide.MD
+// paired with docs/Guide.ZH-CN.MD) must still trigger bilingual parity checks; we check
+// the exact path first so symlink/FIFO fail-closed errors still fire immediately.
+func (s *rootDocSource) FindSiblingCaseInsensitive(relPath string) (string, bool, error) {
+	if exists, err := s.Exists(relPath); err != nil || exists {
+		return relPath, exists, err
+	}
+	if s.baseDir == "" {
+		return "", false, nil
+	}
+	slashed := filepath.ToSlash(relPath)
+	dir := path.Dir(slashed)
+	baseLower := strings.ToLower(path.Base(slashed))
+	scanDir := s.baseDir
+	if dir != "." {
+		scanDir = filepath.Join(s.baseDir, filepath.FromSlash(dir))
+	}
+	entries, err := os.ReadDir(scanDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, err
+	}
+	for _, entry := range entries {
+		if strings.ToLower(entry.Name()) == baseLower {
+			candidate := entry.Name()
+			if dir != "." {
+				candidate = dir + "/" + entry.Name()
+			}
+			exists, existsErr := s.Exists(candidate)
+			return candidate, exists, existsErr
+		}
+	}
+	return "", false, nil
+}
+
 func (s *rootDocSource) Size(relPath string) (int64, bool, error) {
 	f, err := security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
 		RejectSymlinks:  true,
@@ -129,6 +171,8 @@ type gitIndexDocSource struct {
 	cmdEnv            []string
 	root              *security.SafeRoot
 	worktreeOverrides map[string]struct{}
+	lowerPathsLoaded  bool
+	lowerPaths        map[string]string
 }
 
 func (s *gitIndexDocSource) objectSpec(relPath string) string {
@@ -210,6 +254,61 @@ func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
 	}
 	_, exists, err := s.statObject(relPath)
 	return exists, err
+}
+
+func (s *gitIndexDocSource) loadLowerPathMap() (map[string]string, error) {
+	if s.lowerPathsLoaded {
+		return s.lowerPaths, nil
+	}
+	var subArgs []string
+	if s.refPrefix != "" {
+		subArgs = []string{"ls-tree", "-r", "-z", "--name-only", s.refPrefix}
+	} else {
+		subArgs = []string{"ls-files", "-z"}
+	}
+	paths, err := gitNameOnlyListInDir(s.ctx, s.repoRoot, s.resolvedDir, s.repoRoot, s.cmdEnv, subArgs)
+	if err != nil {
+		return nil, err
+	}
+	m := make(map[string]string, len(paths))
+	for _, p := range paths {
+		slashed := filepath.ToSlash(p)
+		lower := strings.ToLower(slashed)
+		if _, exists := m[lower]; !exists {
+			m[lower] = slashed
+		}
+	}
+	s.lowerPaths = m
+	s.lowerPathsLoaded = true
+	return m, nil
+}
+
+// Why: Mirror release-policy's lowerTreeMap semantics in commit-policy parity checks so
+// mixed-case/lowercase sibling pairs (e.g., readme.md + readme.zh-cn.md, docs/Guide.MD +
+// docs/Guide.ZH-CN.MD) cannot bypass parity on case-sensitive repositories.
+func (s *gitIndexDocSource) FindSiblingCaseInsensitive(relPath string) (string, bool, error) {
+	lowerTarget := strings.ToLower(filepath.ToSlash(relPath))
+	if len(s.worktreeOverrides) > 0 {
+		for k := range s.worktreeOverrides {
+			if strings.ToLower(filepath.ToSlash(k)) == lowerTarget {
+				exists, err := (&rootDocSource{root: s.root}).Exists(k)
+				return k, exists, err
+			}
+		}
+	}
+	if exists, err := s.Exists(relPath); err != nil || exists {
+		return relPath, exists, err
+	}
+	m, err := s.loadLowerPathMap()
+	if err != nil {
+		return "", false, err
+	}
+	actual, ok := m[lowerTarget]
+	if !ok {
+		return "", false, nil
+	}
+	exists, err := s.Exists(actual)
+	return actual, exists, err
 }
 
 func (s *gitIndexDocSource) Size(relPath string) (int64, bool, error) {
@@ -406,7 +505,7 @@ func checkBilingualDocsOnFiles(repoRoot string, files []string, policy GitCommit
 	for _, f := range files {
 		fileSet[f] = struct{}{}
 	}
-	return checkBilingualDocsWithSource(&rootDocSource{root: root}, files, fileSet, eff)
+	return checkBilingualDocsWithSource(&rootDocSource{root: root, baseDir: repoRoot}, files, fileSet, eff)
 }
 
 func checkBilingualDocsOnRef(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string, files []string, policy GitCommitPolicy, project string) error {
@@ -428,22 +527,34 @@ func checkBilingualDocsOnRef(ctx context.Context, repoRoot, resolvedDir string, 
 	return checkBilingualDocsWithSource(src, files, fileSet, eff)
 }
 
+func findExistingSibling(src commitDocSource, sib string) (string, bool, error) {
+	if ci, ok := src.(caseInsensitiveSiblingFinder); ok {
+		return ci.FindSiblingCaseInsensitive(sib)
+	}
+	exists, err := src.Exists(sib)
+	return sib, exists, err
+}
+
 func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet map[string]struct{}, eff effectiveGitCommitPolicy) error {
 	// 5. Bilingual document parity check.
 	if eff.requireBilingualParity {
+		lowerFileSet := make(map[string]struct{}, len(fileSet))
+		for k := range fileSet {
+			lowerFileSet[strings.ToLower(filepath.ToSlash(k))] = struct{}{}
+		}
 		var missing []string
 		for _, f := range files {
 			siblings := bilingualSiblingCandidates(f)
 			for _, sib := range siblings {
-				if _, alreadyIncluded := fileSet[sib]; alreadyIncluded {
+				if _, alreadyIncluded := lowerFileSet[strings.ToLower(filepath.ToSlash(sib))]; alreadyIncluded {
 					continue
 				}
-				exists, existsErr := src.Exists(sib)
+				actualSib, exists, existsErr := findExistingSibling(src, sib)
 				if existsErr != nil {
 					return fmt.Errorf("git commit policy gate: inspect sibling %q: %w", sib, existsErr)
 				}
 				if exists {
-					missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, sib))
+					missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, actualSib))
 				}
 			}
 		}
