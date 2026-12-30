@@ -120,15 +120,20 @@ func analyzeDiffMovedBlocks(patch string, workDir string) movedBlockReport {
 	}
 }
 
+type goPackageEntry struct {
+	name    string
+	endLine int
+}
+
 type goPackageResolver struct {
 	workDir string
-	cache   map[string]string
+	cache   map[string]goPackageEntry
 }
 
 func newGoPackageResolver(workDir string) *goPackageResolver {
 	return &goPackageResolver{
 		workDir: strings.TrimSpace(workDir),
-		cache:   make(map[string]string),
+		cache:   make(map[string]goPackageEntry),
 	}
 }
 
@@ -142,68 +147,111 @@ func (r *goPackageResolver) resolve(relPath string, diffFile *gitdiff.File, forN
 	if r == nil || r.workDir == "" {
 		return ""
 	}
-	if cached, ok := r.cache[relPath]; ok {
-		return cached
+	//Why: workDir holds the head/worktree checkout, not the base tree. For the old side
+	// (forNew=false), only reuse the head package clause when the file path is unchanged
+	// and no diff edit touches any line at or before the head package clause's end line;
+	// otherwise fail safe to unknown ("") so package renames (e.g. foo -> foo_test) are
+	// never misclassified as same-package moves.
+	if !forNew && (diffFile == nil || diffFile.OldName != diffFile.NewName || diffFile.OldName != relPath) {
+		return ""
 	}
-	pkg := parseGoPackageClauseFromWorkDir(r.workDir, relPath)
-	r.cache[relPath] = pkg
-	return pkg
+	entry, ok := r.cache[relPath]
+	if !ok {
+		entry = parseGoPackageClauseFromWorkDir(r.workDir, relPath)
+		r.cache[relPath] = entry
+	}
+	if entry.name == "" {
+		return ""
+	}
+	if !forNew && diffTouchesAtOrBeforeNewLine(diffFile, entry.endLine) {
+		return ""
+	}
+	return entry.name
 }
 
 func extractGoPackageFromDiffFile(f *gitdiff.File, forNew bool) string {
-	if f == nil {
+	if f == nil || len(f.TextFragments) == 0 {
+		return ""
+	}
+	//Why: Only parse a leading hunk starting at line 1 of the target side; mid-file hunks
+	// can contain raw string literals or comments starting with "package ".
+	first := f.TextFragments[0]
+	if forNew {
+		if first.NewPosition != 1 {
+			return ""
+		}
+	} else if first.OldPosition != 1 {
 		return ""
 	}
 	var lines []string
-	for _, frag := range f.TextFragments {
-		for _, ln := range frag.Lines {
-			if ln.Op == gitdiff.OpContext || (forNew && ln.Op == gitdiff.OpAdd) || (!forNew && ln.Op == gitdiff.OpDelete) {
-				lines = append(lines, strings.TrimRight(ln.Line, "\r\n"))
-			}
+	for _, ln := range first.Lines {
+		if ln.Op == gitdiff.OpContext || (forNew && ln.Op == gitdiff.OpAdd) || (!forNew && ln.Op == gitdiff.OpDelete) {
+			lines = append(lines, strings.TrimRight(ln.Line, "\r\n"))
 		}
 	}
-	return parseGoPackageClauseFromLines(lines)
+	if len(lines) == 0 {
+		return ""
+	}
+	return parseGoPackageClause(strings.Join(lines, "\n"))
 }
 
-func parseGoPackageClauseFromLines(lines []string) string {
-	for i, ln := range lines {
-		t := strings.TrimSpace(ln)
-		if t == "" || strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") {
-			continue
-		}
-		if !strings.HasPrefix(t, "package ") {
-			return ""
-		}
-		fset := token.NewFileSet()
-		file, err := parser.ParseFile(fset, "", strings.Join(lines[:i+1], "\n"), parser.PackageClauseOnly)
-		if err != nil || file == nil || file.Name == nil {
-			return ""
-		}
-		return file.Name.Name
-	}
-	return ""
-}
-
-func parseGoPackageClauseFromWorkDir(workDir, relPath string) string {
-	cleaned := filepath.Clean(filepath.FromSlash(relPath))
-	if !filepath.IsLocal(cleaned) {
-		return ""
-	}
-	root, err := security.OpenSafeOSRoot(workDir)
-	if err != nil {
-		return ""
-	}
-	defer func() { _ = root.Close() }()
-	data, err := root.ReadFile(cleaned)
-	if err != nil || len(data) == 0 {
-		return ""
-	}
+func parseGoPackageClause(src string) string {
 	fset := token.NewFileSet()
-	file, err := parser.ParseFile(fset, cleaned, data, parser.PackageClauseOnly)
+	file, err := parser.ParseFile(fset, "", src, parser.PackageClauseOnly)
 	if err != nil || file == nil || file.Name == nil {
 		return ""
 	}
 	return file.Name.Name
+}
+
+func diffTouchesAtOrBeforeNewLine(f *gitdiff.File, targetNewLine int) bool {
+	if f == nil || targetNewLine <= 0 {
+		return true
+	}
+	for _, frag := range f.TextFragments {
+		newLine := int(frag.NewPosition)
+		for _, ln := range frag.Lines {
+			switch ln.Op {
+			case gitdiff.OpContext:
+				newLine++
+			case gitdiff.OpAdd:
+				if newLine <= targetNewLine {
+					return true
+				}
+				newLine++
+			case gitdiff.OpDelete:
+				if newLine <= targetNewLine {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func parseGoPackageClauseFromWorkDir(workDir, relPath string) goPackageEntry {
+	cleaned := filepath.Clean(filepath.FromSlash(relPath))
+	if !filepath.IsLocal(cleaned) {
+		return goPackageEntry{}
+	}
+	root, err := security.OpenSafeOSRoot(workDir)
+	if err != nil {
+		return goPackageEntry{}
+	}
+	defer func() { _ = root.Close() }()
+	data, err := root.ReadFile(cleaned)
+	if err != nil || len(data) == 0 {
+		return goPackageEntry{}
+	}
+	fset := token.NewFileSet()
+	file, err := parser.ParseFile(fset, cleaned, data, parser.PackageClauseOnly)
+	if err != nil || file == nil || file.Name == nil {
+		return goPackageEntry{}
+	}
+	return goPackageEntry{
+		name:    file.Name.Name,
+		endLine: fset.Position(file.Name.End()).Line,
+	}
 }
 
 func extractDiffLineRuns(files []*gitdiff.File, pkgResolver *goPackageResolver) (delRuns, addRuns []diffLineRun) {
@@ -540,14 +588,7 @@ func parseGoSymbolsFromRun(run diffLineRun) []goSymbolSnippet {
 }
 
 func hasPackageClause(lines []string) bool {
-	for _, ln := range lines {
-		t := strings.TrimSpace(ln)
-		if t == "" || strings.HasPrefix(t, "//") || strings.HasPrefix(t, "/*") {
-			continue
-		}
-		return strings.HasPrefix(t, "package ")
-	}
-	return false
+	return parseGoPackageClause(strings.Join(lines, "\n")) != ""
 }
 
 func formatRecvType(expr ast.Expr) string {

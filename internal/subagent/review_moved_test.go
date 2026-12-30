@@ -403,6 +403,30 @@ func TestFormatMovedBlockSections_SanitizesPathsAndCapsBudget(t *testing.T) {
 	if !strings.Contains(capped, "additional relocated blocks omitted due to prompt budget") {
 		t.Fatalf("expected omitted-count marker when >%d moves:\n%s", maxExactMoveMatches, capped)
 	}
+
+	// Directly exercise the 32 KiB byte-budget cap with large secondary diffs.
+	var bigDiffs []goSymbolSecondaryDiff
+	bigPatch := strings.Repeat("+\t// "+strings.Repeat("x", 180)+"\n", 40)
+	for i := 0; i < 10; i++ {
+		bigDiffs = append(bigDiffs, goSymbolSecondaryDiff{
+			Key:       fmt.Sprintf("func largeSym%d", i),
+			FromFile:  "internal/pkg/src.go",
+			FromStart: 1,
+			ToFile:    "internal/pkg/dst.go",
+			ToStart:   1,
+			Patch:     bigPatch,
+		})
+	}
+	byteCapped := formatMovedBlockSections(movedBlockReport{
+		ExactMoves:    many[:4],
+		GoSymbolDiffs: bigDiffs,
+	})
+	if len(byteCapped) > maxMovedSectionsBytes {
+		t.Fatalf("byte-capped rendered sections exceeded %d bytes: got %d", maxMovedSectionsBytes, len(byteCapped))
+	}
+	if !strings.Contains(byteCapped, "omitted due to prompt budget") {
+		t.Fatalf("expected byte-budget omission marker:\n%s", byteCapped)
+	}
 }
 
 func TestAnalyzeDiffMovedBlocks_TrivialOversizedAndMalformedFailOpen(t *testing.T) {
@@ -472,5 +496,167 @@ diff --git a/internal/foo/new.go b/internal/foo/new.go
 	})
 	if strings.Contains(fullPrompt, "## Relocated / Unchanged Code Blocks") {
 		t.Fatalf("full prompt must not include moved-block section:\n%s", fullPrompt)
+	}
+}
+
+func TestAnalyzeDiffMovedBlocks_BlockCommentHeaderAndPackageRenameFailSafe(t *testing.T) {
+	dir := t.TempDir()
+	pkgDir := filepath.Join(dir, "internal", "foo")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Head worktree has src.go changed from `package foo` to `package foo_test` below a
+	// multi-line block-comment license header, and dst_test.go in `package foo_test`.
+	srcHead := "/*\n * Copyright 2026 Example Corp.\n * All rights reserved.\n *\n * Licensed under MIT.\n */\npackage foo_test\n"
+	dstHead := "/*\n * Copyright 2026 Example Corp.\n */\npackage foo_test\n\nfunc movedHelper(x int) int {\n\ta := x + 1\n\tb := a * 2\n\tc := b + 3\n\treturn c\n}\n"
+	if err := os.WriteFile(filepath.Join(pkgDir, "src.go"), []byte(srcHead), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "dst_test.go"), []byte(dstHead), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: Leading hunk starts at line 1 with multi-line block comment before package clause.
+	// Old side is `package foo`, new side is `package foo_test` -> MUST NOT be same-package.
+	patchLeading := `diff --git a/internal/foo/src.go b/internal/foo/src.go
+--- a/internal/foo/src.go
++++ b/internal/foo/src.go
+@@ -1,14 +1,8 @@
+ /*
+  * Copyright 2026 Example Corp.
+  * All rights reserved.
+  *
+  * Licensed under MIT.
+  */
+-package foo
++package foo_test
+ 
+-func movedHelper(x int) int {
+-	a := x + 1
+-	b := a * 2
+-	c := b + 3
+-	return c
+-}
+diff --git a/internal/foo/dst_test.go b/internal/foo/dst_test.go
+--- a/internal/foo/dst_test.go
++++ b/internal/foo/dst_test.go
+@@ -1,5 +1,11 @@
+ /*
+  * Copyright 2026 Example Corp.
+  */
+ package foo_test
+ 
++func movedHelper(x int) int {
++	a := x + 1
++	b := a * 2
++	c := b + 3
++	return c
++}
+`
+	report := analyzeDiffMovedBlocks(patchLeading, dir)
+	if len(report.ExactMoves) != 1 {
+		t.Fatalf("expected 1 exact move, got %+v", report.ExactMoves)
+	}
+	if report.ExactMoves[0].SamePackage {
+		t.Fatalf("foo -> foo_test under block-comment header must not be classified as same-package: %+v", report.ExactMoves[0])
+	}
+	rendered := formatMovedBlockSections(report)
+	if !strings.Contains(rendered, "CROSS-PACKAGE / UNVERIFIED-PACKAGE MOVE — FULL REVIEW REQUIRED") {
+		t.Fatalf("expected full-review warning for foo -> foo_test move:\n%s", rendered)
+	}
+
+	// Case 2: Hunk starts mid-block-comment (line 4, not line 1) where package foo -> foo_test.
+	// Even though extractGoPackageFromDiffFile returns "", old-side resolution MUST NOT fall
+	// back to head workDir (which has package foo_test) because the diff edits <= endLine.
+	patchMidHeader := `diff --git a/internal/foo/src.go b/internal/foo/src.go
+--- a/internal/foo/src.go
++++ b/internal/foo/src.go
+@@ -4,11 +4,5 @@
+  *
+  * Licensed under MIT.
+  */
+-package foo
++package foo_test
+ 
+-func movedHelper(x int) int {
+-	a := x + 1
+-	b := a * 2
+-	c := b + 3
+-	return c
+-}
+diff --git a/internal/foo/dst_test.go b/internal/foo/dst_test.go
+--- a/internal/foo/dst_test.go
++++ b/internal/foo/dst_test.go
+@@ -1,5 +1,11 @@
+ /*
+  * Copyright 2026 Example Corp.
+  */
+ package foo_test
+ 
++func movedHelper(x int) int {
++	a := x + 1
++	b := a * 2
++	c := b + 3
++	return c
++}
+`
+	midReport := analyzeDiffMovedBlocks(patchMidHeader, dir)
+	if len(midReport.ExactMoves) != 1 {
+		t.Fatalf("expected 1 exact move in mid-header case, got %+v", midReport.ExactMoves)
+	}
+	if midReport.ExactMoves[0].SamePackage {
+		t.Fatalf("mid-header package rename must fail safe to SamePackage=false instead of reading head workDir: %+v", midReport.ExactMoves[0])
+	}
+}
+
+func TestAnalyzeDiffMovedBlocks_WorkDirSplitResolutionAndCrossPkgBoundary(t *testing.T) {
+	dir := t.TempDir()
+	pkgDir := filepath.Join(dir, "internal", "bar")
+	if err := os.MkdirAll(pkgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// Pure file split where diff hunks start at line 20 (no package clause in diff).
+	if err := os.WriteFile(filepath.Join(pkgDir, "a.go"), []byte("package bar\n\n// existing file\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "b.go"), []byte("package bar\n\n// same-package split\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(pkgDir, "b_test.go"), []byte("package bar_test\n\n// external test package\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	samePkgSplit := `diff --git a/internal/bar/a.go b/internal/bar/a.go
+--- a/internal/bar/a.go
++++ b/internal/bar/a.go
+@@ -20,7 +20,1 @@
+ // anchor
+-func splitFn(x int) int {
+-	a := x + 1
+-	b := a * 2
+-	c := b + 3
+-	return c
+-}
+diff --git a/internal/bar/b.go b/internal/bar/b.go
+--- a/internal/bar/b.go
++++ b/internal/bar/b.go
+@@ -20,1 +20,7 @@
+ // anchor
++func splitFn(x int) int {
++	a := x + 1
++	b := a * 2
++	c := b + 3
++	return c
++}
+`
+	sameReport := analyzeDiffMovedBlocks(samePkgSplit, dir)
+	if len(sameReport.ExactMoves) != 1 || !sameReport.ExactMoves[0].SamePackage {
+		t.Fatalf("expected same-package split resolved via workDir to have SamePackage=true, got %+v", sameReport.ExactMoves)
+	}
+
+	crossPkgSplit := strings.ReplaceAll(samePkgSplit, "internal/bar/b.go", "internal/bar/b_test.go")
+	crossReport := analyzeDiffMovedBlocks(crossPkgSplit, dir)
+	if len(crossReport.ExactMoves) != 1 || crossReport.ExactMoves[0].SamePackage {
+		t.Fatalf("expected bar -> bar_test split resolved via workDir to have SamePackage=false, got %+v", crossReport.ExactMoves)
 	}
 }
