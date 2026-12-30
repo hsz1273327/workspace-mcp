@@ -543,9 +543,9 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		}
 		defer func() { _ = root.Close() }()
 		rsrc := &rootDocSource{root: root}
-		gotPath, ok, err := rsrc.FindSiblingCaseInsensitive("docs/Guide.zh-CN.md")
-		if err != nil || !ok || gotPath != "docs/Guide.ZH-CN.MD" {
-			t.Fatalf("expected canonical on-disk path docs/Guide.ZH-CN.MD, got (%q, %v, %v)", gotPath, ok, err)
+		gotPaths, err := rsrc.FindSiblingsCaseInsensitive("docs/Guide.zh-CN.md")
+		if err != nil || len(gotPaths) != 1 || gotPaths[0] != "docs/Guide.ZH-CN.MD" {
+			t.Fatalf("expected canonical on-disk path [docs/Guide.ZH-CN.MD], got (%v, %v)", gotPaths, err)
 		}
 		if _, cached := rsrc.dirEntries["docs"]; !cached {
 			t.Fatalf("expected rootDocSource to cache dirEntries for docs/")
@@ -575,6 +575,19 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 				eff := resolveEffectiveGitCommitPolicy(enabledPolicy, "github.com/org/collision-and-symlink")
 				if err := checkBilingualDocsWithSource(src, []string{"docs/foo.zh-CN.md", "docs/FOO.md"}, map[string]struct{}{"docs/foo.zh-CN.md": {}, "docs/FOO.md": {}}, eff); err == nil || !strings.Contains(err.Error(), "docs/foo.md") {
 					t.Fatalf("expected index parity check to reject case-colliding docs/FOO.md bypass, got %v", err)
+				}
+
+				// Duplicate localized casing variants: docs/foo.md + docs/foo.zh-CN.md + docs/foo.ZH-CN.MD.
+				// Updating docs/foo.md and only one localized variant must still block for the other variant.
+				mustWriteRepoFile(t, repoDir, "docs/foo.ZH-CN.MD", []byte("[English](foo.md)\n# foo ZH upper\n"))
+				mustStageGit(t, repoDir, "add", "docs/foo.ZH-CN.MD")
+				mustStageGit(t, repoDir, "commit", "-m", "add duplicate localized casing variant")
+				if err := checkBilingualDocsOnFiles(repoDir, []string{"docs/foo.md", "docs/foo.zh-CN.md"}, enabledPolicy, "github.com/org/collision-and-symlink"); err == nil || !strings.Contains(err.Error(), "docs/foo.ZH-CN.MD") {
+					t.Fatalf("expected worktree parity check to require all localized casing variants (docs/foo.ZH-CN.MD), got %v", err)
+				}
+				src2 := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir}
+				if err := checkBilingualDocsWithSource(src2, []string{"docs/foo.md", "docs/foo.zh-CN.md"}, map[string]struct{}{"docs/foo.md": {}, "docs/foo.zh-CN.md": {}}, eff); err == nil || !strings.Contains(err.Error(), "docs/foo.ZH-CN.MD") {
+					t.Fatalf("expected index parity check to require all localized casing variants (docs/foo.ZH-CN.MD), got %v", err)
 				}
 			}
 		}

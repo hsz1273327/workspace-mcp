@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -62,19 +63,14 @@ type commitDocSource interface {
 }
 
 type caseInsensitiveSiblingFinder interface {
-	FindSiblingCaseInsensitive(relPath string) (string, bool, error)
+	FindSiblingsCaseInsensitive(relPath string) ([]string, error)
 }
 
 const maxDocDirEntries = 10000
 
-type dirEntryIndex struct {
-	exact map[string]struct{}
-	lower map[string]string
-}
-
 type rootDocSource struct {
 	root       *security.SafeRoot
-	dirEntries map[string]dirEntryIndex
+	dirEntries map[string]map[string][]string
 }
 
 func (s *rootDocSource) openSafe(relPath string) (*os.File, error) {
@@ -114,46 +110,50 @@ func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool
 }
 
 // Why: List directories exclusively through SafeRoot (O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK,
-// bounded by maxDocDirEntries) and cache exact+lower maps per dir so symlink/FIFO parent
-// dirs fail closed, repeated probes stay O(1), exact-case siblings win over case-collisions,
-// and case-insensitive filesystems still report canonical on-disk casing.
-func (s *rootDocSource) FindSiblingCaseInsensitive(relPath string) (string, bool, error) {
+// bounded by maxDocDirEntries), sort entry names deterministically, and return EVERY
+// case-insensitive match so duplicate casing variants cannot bypass parity checks and
+// case-insensitive filesystems still report canonical on-disk casing.
+func (s *rootDocSource) FindSiblingsCaseInsensitive(relPath string) ([]string, error) {
 	slashed := filepath.ToSlash(relPath)
-	dir, base := path.Dir(slashed), path.Base(slashed)
-	idx, cached := s.dirEntries[dir]
+	dir, baseLower := path.Dir(slashed), strings.ToLower(path.Base(slashed))
+	entries, cached := s.dirEntries[dir]
 	if !cached {
 		names, err := security.ReadDirNamesInRoot(s.root, dir, true, maxDocDirEntries)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return "", false, err
+			return nil, err
 		}
 		if err == nil {
-			idx = dirEntryIndex{exact: make(map[string]struct{}, len(names)), lower: make(map[string]string, len(names))}
+			slices.Sort(names)
+			entries = make(map[string][]string, len(names))
 			for _, name := range names {
-				idx.exact[name] = struct{}{}
-				if lower := strings.ToLower(name); idx.lower[lower] == "" {
-					idx.lower[lower] = name
-				}
+				lower := strings.ToLower(name)
+				entries[lower] = append(entries[lower], name)
 			}
 		}
 		if s.dirEntries == nil {
-			s.dirEntries = make(map[string]dirEntryIndex)
+			s.dirEntries = make(map[string]map[string][]string)
 		}
-		s.dirEntries[dir] = idx
+		s.dirEntries[dir] = entries
 	}
-	actualName := base
-	if _, ok := idx.exact[base]; !ok {
-		var found bool
-		actualName, found = idx.lower[strings.ToLower(base)]
-		if !found {
-			return "", false, nil
+	matches := entries[baseLower]
+	if len(matches) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(matches))
+	for _, name := range matches {
+		cand := name
+		if dir != "." {
+			cand = dir + "/" + name
+		}
+		exists, err := s.Exists(cand)
+		if err != nil {
+			return nil, err
+		}
+		if exists {
+			out = append(out, cand)
 		}
 	}
-	candidate := actualName
-	if dir != "." {
-		candidate = dir + "/" + actualName
-	}
-	exists, err := s.Exists(candidate)
-	return candidate, exists, err
+	return out, nil
 }
 
 func (s *rootDocSource) Size(relPath string) (int64, bool, error) {
@@ -181,7 +181,7 @@ type gitIndexDocSource struct {
 	root              *security.SafeRoot
 	worktreeOverrides map[string]struct{}
 	lowerPathsLoaded  bool
-	lowerPaths        map[string]string
+	lowerPaths        map[string][]string
 }
 
 func (s *gitIndexDocSource) objectSpec(relPath string) string {
@@ -265,7 +265,7 @@ func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
 	return exists, err
 }
 
-func (s *gitIndexDocSource) loadLowerPathMap() (map[string]string, error) {
+func (s *gitIndexDocSource) loadLowerPathMap() (map[string][]string, error) {
 	if s.lowerPathsLoaded {
 		return s.lowerPaths, nil
 	}
@@ -277,44 +277,46 @@ func (s *gitIndexDocSource) loadLowerPathMap() (map[string]string, error) {
 	if err != nil {
 		return nil, err
 	}
-	m := make(map[string]string, len(paths))
+	slices.Sort(paths)
+	m := make(map[string][]string, len(paths))
 	for _, p := range paths {
 		slashed := filepath.ToSlash(p)
-		if lower := strings.ToLower(slashed); m[lower] == "" {
-			m[lower] = slashed
-		}
+		lower := strings.ToLower(slashed)
+		m[lower] = append(m[lower], slashed)
 	}
 	s.lowerPaths = m
 	s.lowerPathsLoaded = true
 	return m, nil
 }
 
-// Why: Mirror release-policy's lowerTreeMap semantics in commit-policy parity checks so
-// mixed-case/lowercase sibling pairs (e.g., readme.md + readme.zh-cn.md, docs/Guide.MD +
-// docs/Guide.ZH-CN.MD) cannot bypass parity on case-sensitive repositories.
-func (s *gitIndexDocSource) FindSiblingCaseInsensitive(relPath string) (string, bool, error) {
-	if exists, err := s.Exists(relPath); err != nil || exists {
-		return relPath, exists, err
-	}
-	lowerTarget := strings.ToLower(filepath.ToSlash(relPath))
-	if len(s.worktreeOverrides) > 0 {
-		for k := range s.worktreeOverrides {
-			if strings.ToLower(filepath.ToSlash(k)) == lowerTarget {
-				exists, err := (&rootDocSource{root: s.root}).Exists(k)
-				return k, exists, err
-			}
-		}
-	}
+// Why: Return every existing case-insensitive sibling path (across both git index/tree
+// and worktreeOverrides) in deterministic order so case-colliding localized variants
+// cannot hide behind a single exact-case match on case-sensitive repositories.
+func (s *gitIndexDocSource) FindSiblingsCaseInsensitive(relPath string) ([]string, error) {
 	m, err := s.loadLowerPathMap()
 	if err != nil {
-		return "", false, err
+		return nil, err
 	}
-	actual, ok := m[lowerTarget]
-	if !ok {
-		return "", false, nil
+	lowerTarget := strings.ToLower(filepath.ToSlash(relPath))
+	cands := append([]string(nil), m[lowerTarget]...)
+	for k := range s.worktreeOverrides {
+		if slashed := filepath.ToSlash(k); strings.ToLower(slashed) == lowerTarget {
+			cands = append(cands, slashed)
+		}
 	}
-	exists, err := s.Exists(actual)
-	return actual, exists, err
+	slices.Sort(cands)
+	cands = slices.Compact(cands)
+	out := make([]string, 0, len(cands))
+	for _, cand := range cands {
+		exists, err := s.Exists(cand)
+		if err != nil {
+			return nil, err
+		}
+		if exists {
+			out = append(out, cand)
+		}
+	}
+	return out, nil
 }
 
 func (s *gitIndexDocSource) Size(relPath string) (int64, bool, error) {
@@ -533,12 +535,15 @@ func checkBilingualDocsOnRef(ctx context.Context, repoRoot, resolvedDir string, 
 	return checkBilingualDocsWithSource(src, files, fileSet, eff)
 }
 
-func findExistingSibling(src commitDocSource, sib string) (string, bool, error) {
+func findExistingSiblings(src commitDocSource, sib string) ([]string, error) {
 	if ci, ok := src.(caseInsensitiveSiblingFinder); ok {
-		return ci.FindSiblingCaseInsensitive(sib)
+		return ci.FindSiblingsCaseInsensitive(sib)
 	}
 	exists, err := src.Exists(sib)
-	return sib, exists, err
+	if err != nil || !exists {
+		return nil, err
+	}
+	return []string{sib}, nil
 }
 
 func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet map[string]struct{}, eff effectiveGitCommitPolicy) error {
@@ -548,20 +553,15 @@ func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet m
 		for _, f := range files {
 			siblings := bilingualSiblingCandidates(f)
 			for _, sib := range siblings {
-				if _, alreadyIncluded := fileSet[sib]; alreadyIncluded {
-					continue
-				}
-				actualSib, exists, existsErr := findExistingSibling(src, sib)
+				actualSibs, existsErr := findExistingSiblings(src, sib)
 				if existsErr != nil {
 					return fmt.Errorf("git commit policy gate: inspect sibling %q: %w", sib, existsErr)
 				}
-				if !exists {
-					continue
+				for _, actualSib := range actualSibs {
+					if _, ok := fileSet[actualSib]; !ok {
+						missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, actualSib))
+					}
 				}
-				if _, alreadyIncluded := fileSet[actualSib]; alreadyIncluded {
-					continue
-				}
-				missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, actualSib))
 			}
 		}
 		if len(missing) > 0 {
