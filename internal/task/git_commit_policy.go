@@ -558,7 +558,12 @@ func checkDesignBranchIsolation(branch string, stagedFiles []string, eff effecti
 }
 
 func checkDesignDocSizeWarnings(docSrc *gitIndexDocSource, stagedFiles []string, maxBytes int64) ([]string, error) {
-	if maxBytes <= 0 {
+	//Why: Fail closed on negative limits even when GitCommitPolicy is constructed
+	// programmatically without config.Load; only 0 explicitly disables the bloat warning.
+	if maxBytes < 0 {
+		return nil, fmt.Errorf("git commit policy gate: invalid design_doc_max_bytes %d (must be >= 0)", maxBytes)
+	}
+	if maxBytes == 0 {
 		return nil, nil
 	}
 	var warnings []string

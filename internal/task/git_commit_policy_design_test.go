@@ -217,4 +217,94 @@ func TestEvaluateGitCommitPolicyDesignDocBloatWarning(t *testing.T) {
 			t.Fatalf("expected RunGitWorkflow Warnings to contain bloat warning, got %v", res.Warnings)
 		}
 	})
+
+	t.Run("design/* passes AllowedBranchPrefixes when design/ is listed", func(t *testing.T) {
+		_, repoDir := initDesignPolicyRepo(t)
+		mustWriteRepoFile(t, repoDir, "docs/design/spec.md", []byte("# Spec\n"))
+		mustStageGit(t, repoDir, "add", "docs/design/spec.md")
+
+		p := basePolicy
+		p.AllowedBranchPrefixes = []string{"design/", "feature/", "fix/", "review/", "doc/"}
+		warnings, err := evaluateGitCommitPolicyWithWarnings(
+			context.Background(), repoDir, repoDir, "github.com/org/repo",
+			[]string{"commit", "-m", "design spec"}, os.Environ(), p,
+		)
+		if err != nil {
+			t.Fatalf("expected design/* commit to pass AllowedBranchPrefixes, got err=%v", err)
+		}
+		if len(warnings) != 0 {
+			t.Fatalf("expected 0 warnings, got %v", warnings)
+		}
+	})
+
+	t.Run("fails closed on negative DesignDocMaxBytes at runtime", func(t *testing.T) {
+		_, repoDir := initDesignPolicyRepo(t)
+		mustWriteRepoFile(t, repoDir, "docs/design/spec.md", []byte("# Spec\n"))
+		mustStageGit(t, repoDir, "add", "docs/design/spec.md")
+
+		neg := int64(-1)
+		p := basePolicy
+		p.DesignDocMaxBytes = &neg
+		_, err := evaluateGitCommitPolicyWithWarnings(
+			context.Background(), repoDir, repoDir, "github.com/org/repo",
+			[]string{"commit", "-m", "neg limit"}, os.Environ(), p,
+		)
+		if err == nil || !strings.Contains(err.Error(), "invalid design_doc_max_bytes") {
+			t.Fatalf("expected fail-closed error for negative DesignDocMaxBytes, got %v", err)
+		}
+	})
+
+	t.Run("respects per-project DesignDocMaxBytes override", func(t *testing.T) {
+		_, repoDir := initDesignPolicyRepo(t)
+		mustWriteRepoFile(t, repoDir, "docs/design/small.md", bytes.Repeat([]byte("a"), 120))
+		mustStageGit(t, repoDir, "add", "docs/design/small.md")
+
+		limit := int64(100)
+		p := basePolicy
+		p.Projects = map[string]GitCommitProjectPolicy{
+			"github.com/org/repo": {DesignDocMaxBytes: &limit},
+		}
+		warnings, err := evaluateGitCommitPolicyWithWarnings(
+			context.Background(), repoDir, repoDir, "github.com/org/repo",
+			[]string{"commit", "-m", "small doc over project limit"}, os.Environ(), p,
+		)
+		if err != nil {
+			t.Fatalf("expected non-blocking warning, got err=%v", err)
+		}
+		if len(warnings) != 1 || !strings.Contains(warnings[0], "limit 100 bytes") {
+			t.Fatalf("expected per-project limit warning, got %v", warnings)
+		}
+	})
+
+	t.Run("RunGitWorkflow suppresses warnings when git commit exits non-zero", func(t *testing.T) {
+		mgr, proj := newTestManager(t, 4)
+		defer mgr.Shutdown()
+		repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+		mustStageGit(t, repoDir, "init", "-b", "master")
+		mustWriteRepoFile(t, repoDir, "README.md", []byte("# Repo\n"))
+		mustStageGit(t, repoDir, "add", "-A")
+		mustStageGit(t, repoDir, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-m", "init")
+		mustStageGit(t, repoDir, "checkout", "-b", "design/v0.7.0-kickoff")
+		mustWriteRepoFile(t, repoDir, "docs/design/big.md", bytes.Repeat([]byte("z"), 25601))
+		mustStageGit(t, repoDir, "add", "docs/design/big.md")
+		// Create .git/index.lock so read-only policy checks pass but `git commit` exits non-zero.
+		mustWriteRepoFile(t, repoDir, ".git/index.lock", []byte("lock"))
+
+		mgr.controlPolicy.gitCommitPolicy = basePolicy
+		res, err := mgr.RunGitWorkflow(context.Background(), GitWorkflowRequest{
+			Project: proj,
+			WorkDir: proj,
+			Action:  "commit",
+			Message: "blocked by index lock",
+		})
+		if err != nil {
+			t.Fatalf("unexpected transport error: %v", err)
+		}
+		if res.ExitCode == 0 {
+			t.Fatalf("expected non-zero exit code when index.lock exists, got 0")
+		}
+		if len(res.Warnings) != 0 {
+			t.Fatalf("expected warnings to be suppressed on failed commit, got %v", res.Warnings)
+		}
+	})
 }

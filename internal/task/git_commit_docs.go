@@ -162,17 +162,22 @@ func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
 	if s.ctx != nil && s.ctx.Err() != nil {
 		return false, s.ctx.Err()
 	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		stderr := strings.ToLower(strings.TrimSpace(string(exitErr.Stderr)))
-		if strings.Contains(stderr, "does not exist") ||
-			strings.Contains(stderr, "not a valid object name") ||
-			strings.Contains(stderr, "exists on disk, but not in") ||
-			(exitErr.ExitCode() == 1 && stderr == "") {
-			return false, nil
-		}
+	if isGitMissingObjectErr(err) {
+		return false, nil
 	}
 	return false, fmt.Errorf("git cat-file -e %q: %w", relPath, err)
+}
+
+func isGitMissingObjectErr(err error) bool {
+	var exitErr *exec.ExitError
+	if !errors.As(err, &exitErr) {
+		return false
+	}
+	stderr := strings.ToLower(strings.TrimSpace(string(exitErr.Stderr)))
+	return strings.Contains(stderr, "does not exist") ||
+		strings.Contains(stderr, "not a valid object name") ||
+		strings.Contains(stderr, "exists on disk, but not in") ||
+		(exitErr.ExitCode() == 1 && stderr == "")
 }
 
 func (s *gitIndexDocSource) Size(relPath string) (int64, bool, error) {
@@ -187,15 +192,8 @@ func (s *gitIndexDocSource) Size(relPath string) (int64, bool, error) {
 		if s.ctx != nil && s.ctx.Err() != nil {
 			return 0, false, s.ctx.Err()
 		}
-		var exitErr *exec.ExitError
-		if errors.As(err, &exitErr) {
-			stderr := strings.ToLower(strings.TrimSpace(string(exitErr.Stderr)))
-			if strings.Contains(stderr, "does not exist") ||
-				strings.Contains(stderr, "not a valid object name") ||
-				strings.Contains(stderr, "exists on disk, but not in") ||
-				(exitErr.ExitCode() == 1 && stderr == "") {
-				return 0, false, nil
-			}
+		if isGitMissingObjectErr(err) {
+			return 0, false, nil
 		}
 		return 0, false, fmt.Errorf("git cat-file -s %q: %w", relPath, err)
 	}

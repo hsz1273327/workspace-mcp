@@ -332,7 +332,7 @@ execution:
       # enforce_doc_branch_only: true
       # enforce_design_branch_only: true
       # design_doc_max_bytes: 25600
-      # allowed_branch_prefixes: ["feature/", "fix/", "review/", "doc/"]
+      # allowed_branch_prefixes: ["design/", "feature/", "fix/", "review/", "doc/"]
       # public_surface_globs: ["internal/config/**", "internal/mcp/**", "Dockerfile", "docker-compose*.yml"]
       # doc_globs: ["README.md", "README.*.md", "docs/**", "config.example.*", "docker-compose.example.*", ".env.example"]
       # docs_reviewed_trailer: "Docs-Reviewed: no-change"

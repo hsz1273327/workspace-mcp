@@ -80,7 +80,7 @@ cp config.example.yaml config.yaml
 
 ## 开发与发布规范
 
-1. **工单驱动的分支策略**：所有开发与审计工作均需先创建 Issue，并从 `master` 切出符合控制面白名单前缀的分支（`["feature/", "fix/", "review/", "doc/"]`，与 `execution.control_cli.git_commit_policy.allowed_branch_prefixes` 保持一致）：
+1. **工单驱动的分支策略**：所有开发与审计工作均需先创建 Issue，并从 `master` 切出符合控制面白名单前缀的分支（`["design/", "feature/", "fix/", "review/", "doc/"]`，与 `execution.control_cli.git_commit_policy.allowed_branch_prefixes` 保持一致）：
    - **`feature/<slug>` 与 `fix/<slug>`（交互式开发）**：聚焦于交付目标功能或缺陷修复并通过功能/单元测试，不引入无边界的全仓审查蔓延。
    - **`review/<slug>`（交互式全范围审计加固）**：专用于风险收敛与安全加固的独立分支，执行自主异构双向审查循环（`修复 -> 推送 -> CI -> 独立 review_code` + 自查）；多轮迭代期间保持 PR 开启，仅当双方均报告清零（**0 Blocker 且 0 Major**）且全部 CI 通过时退出（内置有界震荡熔断机制）。
    - **`doc/<slug>` / `design/<slug>`**：纯文档与里程碑开篇设计分支，在控制面与源码改动严格隔离（`enforce_doc_branch_only` / `enforce_design_branch_only`），并对超过 `design_doc_max_bytes`（默认 `25600` 字节 / 25 KiB）的 `docs/design/*.md` 输出非阻塞 `warnings` 提示。

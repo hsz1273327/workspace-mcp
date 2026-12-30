@@ -81,7 +81,7 @@ See [docs/deployment-and-resources.md](docs/deployment-and-resources.md) for the
 
 ## Development & Release Workflow
 
-1. **Issue-Driven Branch Conventions**: All work starts from an Issue and uses one of the allowlisted branch prefixes (`["feature/", "fix/", "review/", "doc/"]`, aligned with `execution.control_cli.git_commit_policy.allowed_branch_prefixes`):
+1. **Issue-Driven Branch Conventions**: All work starts from an Issue and uses one of the allowlisted branch prefixes (`["design/", "feature/", "fix/", "review/", "doc/"]`, aligned with `execution.control_cli.git_commit_policy.allowed_branch_prefixes`):
    - **`feature/<slug>` & `fix/<slug>` (interactive)**: Scoped to delivering the requested feature or bug fix and passing functional/unit tests without unbounded review scope creep.
    - **`review/<slug>` (interactive full-scope audit)**: Dedicated hardening/audit branch that runs an autonomous heterogeneous bilateral review loop (`fix -> push -> CI -> independent review_code` + self-check). Keep the PR open across rounds and stop only when both sides report clean (**0 Blocker & 0 Major**) and all CI checks are green (with a bounded oscillation circuit-breaker).
    - **`doc/<slug>` / `design/<slug>`**: Documentation-only and milestone-kickoff design branches isolated from source-code changes in the control plane (`enforce_doc_branch_only` / `enforce_design_branch_only`), with a non-blocking `warnings` alert when any `docs/design/*.md` exceeds `design_doc_max_bytes` (default `25600` bytes / 25 KiB).
