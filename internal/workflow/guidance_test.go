@@ -566,3 +566,23 @@ func TestNormalizeBranchRef(t *testing.T) {
 		}
 	}
 }
+
+func TestBranchGuidanceTemplatesLanguageAgnostic(t *testing.T) {
+	for name, tmpl := range map[string]string{
+		"FeatureBranchSwitchGuidance": FeatureBranchSwitchGuidance,
+		"FixBranchSwitchGuidance":     FixBranchSwitchGuidance,
+	} {
+		if strings.Contains(tmpl, "//Why:") {
+			t.Errorf("%s contains Go-specific //Why: syntax: %q", name, tmpl)
+		}
+		if strings.Contains(tmpl, "vet/lint/race") {
+			t.Errorf("%s contains Go-specific vet/lint/race wording: %q", name, tmpl)
+		}
+		if !strings.Contains(tmpl, "native-syntax Why:") {
+			t.Errorf("%s missing language-agnostic native-syntax Why: wording: %q", name, tmpl)
+		}
+		if !strings.Contains(tmpl, "static/lint/test checks") {
+			t.Errorf("%s missing language-agnostic static/lint/test checks wording: %q", name, tmpl)
+		}
+	}
+}

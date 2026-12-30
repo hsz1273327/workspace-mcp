@@ -47,7 +47,7 @@ Review checklist & output format:
    - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
    - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
    - **Anti-Patterns**: list any matches from the anti-pattern checklist with file/symbol and suggested refactor, or ` + "`None`" + `
-   - **//Why: Dispositions**: for each relevant ` + "`//Why:`" + ` or scope-boundary comment in the diff, state ` + "`Agree (skip)`" + ` or ` + "`Reserve`" + ` with concern and resolution approach, or ` + "`None`" + `
+   - **Why: Dispositions**: for each relevant ` + "`Why:`" + ` rationale or scope-boundary comment (using the target language's native comment syntax) in the diff, state ` + "`Agree (skip)`" + ` or ` + "`Reserve`" + ` with concern and resolution approach, or ` + "`None`" + `
    - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.`
 
 // DefaultFullReviewPrompt is the default instruction template used for full-repository audits
@@ -64,7 +64,7 @@ Review checklist & output format:
    - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
    - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
    - **Anti-Patterns**: list any matches from the anti-pattern checklist with file/symbol and suggested refactor, or ` + "`None`" + `
-   - **//Why: Dispositions**: for each relevant ` + "`//Why:`" + ` or scope-boundary comment reviewed, state ` + "`Agree (skip)`" + ` or ` + "`Reserve`" + ` with concern and resolution approach, or ` + "`None`" + `
+   - **Why: Dispositions**: for each relevant ` + "`Why:`" + ` rationale or scope-boundary comment (using the target language's native comment syntax) reviewed, state ` + "`Agree (skip)`" + ` or ` + "`Reserve`" + ` with concern and resolution approach, or ` + "`None`" + `
    - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.`
 
 func resolveReviewPromptTemplate(inline, filePath, fallback, fileField string) (string, error) {
