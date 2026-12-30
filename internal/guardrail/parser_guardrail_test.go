@@ -82,6 +82,7 @@ var reviewedExecCommandAllowlist = map[allowKey]string{
 	{File: "internal/runtime/runtime.go", Func: "DevContainerExecutor.stopDevContainerByFolder"}:           "docker stop devcontainer",
 	{File: "internal/runtime/runtime.go", Func: "DirectExecutor.PrepareCommand"}:                           "direct host command execution",
 	{File: "internal/security/git_safe_config.go", Func: "parseGitConfigWithGit"}:                          "git config --no-includes --file - --list -z",
+	{File: "internal/security/landlock_linux.go", Func: "MaybeRunLandlockHelper"}:                          "landlock helper self-exec via syscall.Exec",
 	{File: "internal/security/landlock_linux.go", Func: "PrepareLandlockCommand"}:                          "landlock sandboxed subprocess launcher",
 	{File: "internal/security/landlock_other.go", Func: "PrepareLandlockCommand"}:                          "non-linux command launcher fallback",
 	{File: "internal/subagent/review_git.go", Func: "Engine.runGitOutput"}:                                 "isolated review git command helper",
@@ -361,6 +362,10 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 			checkUnannotatedHandRolledParser(fset, slashPath, funcName, d.Recv, d.Type, d.Body, collectNodeComments(d.Doc, cmap, d, d.Body), imports, &res)
 
 		case *ast.GenDecl:
+			if d.Tok == token.TYPE {
+				checkExecBoundary(fset, slashPath, pkgInitScope, d, imports, opts, &res)
+				continue
+			}
 			if d.Tok != token.VAR && d.Tok != token.CONST {
 				continue
 			}
@@ -394,35 +399,76 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 	return res, nil
 }
 
-// Rule 1A: Default-deny allowlist on os/exec subprocess construction.
+// Rule 1A: Default-deny allowlist on subprocess construction and direct process exec APIs.
+var directSpawnAPIs = map[string][]string{
+	"os/exec":               {"Command", "CommandContext"},
+	"os":                    {"StartProcess"},
+	"syscall":               {"Exec", "ForkExec", "StartProcess"},
+	"golang.org/x/sys/unix": {"Exec"},
+}
+
 func checkExecBoundary(fset *token.FileSet, slashPath, funcName string, root ast.Node, imports fileImports, opts scanOptions, res *scanResult) {
-	if !imports.allPaths["os/exec"] {
+	hasRelevantImport := false
+	for pkgPath := range directSpawnAPIs {
+		if imports.allPaths[pkgPath] {
+			hasRelevantImport = true
+			break
+		}
+	}
+	if !hasRelevantImport {
 		return
 	}
-	dotExec := imports.dotPaths["os/exec"]
-	isExecIdent := func(expr ast.Expr, names ...string) bool {
+
+	matchPkgIdent := func(expr ast.Expr, pkgPath string, names ...string) bool {
+		if !imports.allPaths[pkgPath] {
+			return false
+		}
 		switch e := expr.(type) {
 		case *ast.SelectorExpr:
 			id, ok := e.X.(*ast.Ident)
-			if !ok || imports.aliasToPath[id.Name] != "os/exec" {
+			if !ok || imports.aliasToPath[id.Name] != pkgPath {
 				return false
 			}
-			for _, n := range names {
-				if e.Sel.Name == n {
-					return true
-				}
-			}
+			return containsString(names, e.Sel.Name)
 		case *ast.Ident:
-			if !dotExec {
-				return false
-			}
-			for _, n := range names {
-				if e.Name == n {
-					return true
-				}
+			return imports.dotPaths[pkgPath] && containsString(names, e.Name)
+		default:
+			return false
+		}
+	}
+
+	matchDirectSpawn := func(expr ast.Expr) (string, bool) {
+		for pkgPath, names := range directSpawnAPIs {
+			if matchPkgIdent(expr, pkgPath, names...) {
+				return pkgPath, true
 			}
 		}
-		return false
+		return "", false
+	}
+
+	//Why: Reject any type alias, defined type, or struct field embedding value-type
+	// os/exec.Cmd (e.g. `type C = exec.Cmd` or `type C struct{ exec.Cmd }`) so callers
+	// cannot construct runnable zero-value Cmd wrappers via indirection; pointer types
+	// (`*exec.Cmd`) are excluded because helper wrappers legitimately pass `*exec.Cmd`.
+	containsValueExecCmdType := func(expr ast.Expr) bool {
+		if expr == nil {
+			return false
+		}
+		found := false
+		ast.Inspect(expr, func(n ast.Node) bool {
+			if found {
+				return false
+			}
+			if _, isPtr := n.(*ast.StarExpr); isPtr {
+				return false
+			}
+			if e, ok := n.(ast.Expr); ok && matchPkgIdent(e, "os/exec", "Cmd") {
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
 	}
 
 	key := allowKey{File: slashPath, Func: funcName}
@@ -431,33 +477,34 @@ func checkExecBoundary(fset *token.FileSet, slashPath, funcName string, root ast
 		var kind string
 		switch node := n.(type) {
 		case *ast.SelectorExpr:
-			//Why: Match any reference to os/exec.Command or CommandContext (including
-			// function-value aliasing like `mk := exec.Command`) while ignoring *exec.Cmd types.
-			if isExecIdent(node, "Command", "CommandContext") {
+			if pkgPath, ok := matchDirectSpawn(node); ok {
 				hitPos = node.Pos()
-				kind = "os/exec.Command"
+				kind = pkgPath + "." + node.Sel.Name
 			}
 		case *ast.Ident:
-			if dotExec && isExecIdent(node, "Command", "CommandContext") {
+			if pkgPath, ok := matchDirectSpawn(node); ok {
 				hitPos = node.Pos()
-				kind = "os/exec.Command"
+				kind = pkgPath + "." + node.Name
 			}
 		case *ast.CompositeLit:
-			if isExecIdent(node.Type, "Cmd") {
+			if matchPkgIdent(node.Type, "os/exec", "Cmd") {
 				hitPos = node.Pos()
 				kind = "os/exec.Cmd"
 			}
 		case *ast.CallExpr:
-			if id, ok := node.Fun.(*ast.Ident); ok && id.Name == "new" && len(node.Args) == 1 && isExecIdent(node.Args[0], "Cmd") {
+			if id, ok := node.Fun.(*ast.Ident); ok && id.Name == "new" && len(node.Args) == 1 && matchPkgIdent(node.Args[0], "os/exec", "Cmd") {
 				hitPos = node.Pos()
 				kind = "new(os/exec.Cmd)"
 			}
 		case *ast.ValueSpec:
-			//Why: Value-type `var cmd exec.Cmd` constructs a runnable zero-value Cmd
-			// without calling exec.Command; pointer types (`*exec.Cmd`) are excluded.
-			if node.Type != nil && isExecIdent(node.Type, "Cmd") {
+			if node.Type != nil && matchPkgIdent(node.Type, "os/exec", "Cmd") {
 				hitPos = node.Pos()
 				kind = "var os/exec.Cmd"
+			}
+		case *ast.TypeSpec:
+			if containsValueExecCmdType(node.Type) {
+				hitPos = node.Pos()
+				kind = "type alias/wrapper of os/exec.Cmd"
 			}
 		}
 		if !hitPos.IsValid() {
@@ -472,7 +519,7 @@ func checkExecBoundary(fset *token.FileSet, slashPath, funcName string, root ast
 			File: slashPath,
 			Line: fset.Position(hitPos).Line,
 			Func: funcName,
-			Msg:  fmt.Sprintf("%s subprocess construction is outside reviewedExecCommandAllowlist (local //Why: comments cannot bypass this rule)", kind),
+			Msg:  fmt.Sprintf("%s subprocess construction/exec is outside reviewedExecCommandAllowlist (local //Why: comments cannot bypass this rule)", kind),
 		})
 		return true
 	})
@@ -551,10 +598,22 @@ func evalPureStringLiteral(expr ast.Expr) (string, bool) {
 }
 
 func matchBannedGitPlumbing(val string) (string, bool) {
-	trimmed := strings.ToLower(strings.TrimSpace(val))
-	for _, sub := range bannedGitPlumbingSubcommands {
-		if trimmed == sub || strings.HasPrefix(trimmed, sub+" ") || strings.Contains(trimmed, "git "+sub) {
-			return sub, true
+	fields := strings.Fields(strings.ToLower(val))
+	if len(fields) == 0 {
+		return "", false
+	}
+	if containsString(bannedGitPlumbingSubcommands, fields[0]) {
+		return fields[0], true
+	}
+	seenGit := false
+	for _, tok := range fields {
+		clean := strings.Trim(tok, `"'()[]{};,|&`)
+		if clean == "git" || strings.HasSuffix(clean, "/git") || strings.HasSuffix(clean, `\git`) || clean == "git.exe" {
+			seenGit = true
+			continue
+		}
+		if seenGit && containsString(bannedGitPlumbingSubcommands, clean) {
+			return clean, true
 		}
 	}
 	return "", false
@@ -616,18 +675,22 @@ func isByteStateMachineBody(body *ast.BlockStmt, isWriter bool, imports fileImpo
 				hasCharOrHexLit = true
 			}
 		case *ast.CallExpr:
-			sel, ok := node.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			id, ok := sel.X.(*ast.Ident)
-			if !ok {
-				return true
-			}
-			pkgPath := imports.aliasToPath[id.Name]
-			if (pkgPath == "bytes" && (sel.Sel.Name == "IndexByte" || sel.Sel.Name == "Index" || sel.Sel.Name == "IndexAny")) ||
-				(pkgPath == "strings" && (sel.Sel.Name == "IndexByte" || sel.Sel.Name == "IndexAny")) {
-				hasIndexCall = true
+			switch fn := node.Fun.(type) {
+			case *ast.SelectorExpr:
+				id, ok := fn.X.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				pkgPath := imports.aliasToPath[id.Name]
+				if (pkgPath == "bytes" && (fn.Sel.Name == "IndexByte" || fn.Sel.Name == "Index" || fn.Sel.Name == "IndexAny")) ||
+					(pkgPath == "strings" && (fn.Sel.Name == "IndexByte" || fn.Sel.Name == "IndexAny")) {
+					hasIndexCall = true
+				}
+			case *ast.Ident:
+				if (imports.dotPaths["bytes"] && (fn.Name == "IndexByte" || fn.Name == "Index" || fn.Name == "IndexAny")) ||
+					(imports.dotPaths["strings"] && (fn.Name == "IndexByte" || fn.Name == "IndexAny")) {
+					hasIndexCall = true
+				}
 			}
 		}
 		return true
@@ -674,23 +737,32 @@ func hasManualParsingPrimitives(body *ast.BlockStmt, imports fileImports) bool {
 		}
 		switch node := n.(type) {
 		case *ast.CallExpr:
-			sel, ok := node.Fun.(*ast.SelectorExpr)
-			if !ok {
-				return true
-			}
-			id, ok := sel.X.(*ast.Ident)
-			if !ok {
-				return true
-			}
-			pkgPath := imports.aliasToPath[id.Name]
-			if (pkgPath == "strings" || pkgPath == "bytes") && manualStringParseFuncs[sel.Sel.Name] {
-				found = true
-				return false
-			}
-			if (pkgPath == "bufio" && sel.Sel.Name == "NewScanner") ||
-				(pkgPath == "regexp" && (sel.Sel.Name == "Compile" || sel.Sel.Name == "MustCompile")) {
-				found = true
-				return false
+			switch fn := node.Fun.(type) {
+			case *ast.SelectorExpr:
+				id, ok := fn.X.(*ast.Ident)
+				if !ok {
+					return true
+				}
+				pkgPath := imports.aliasToPath[id.Name]
+				if (pkgPath == "strings" || pkgPath == "bytes") && manualStringParseFuncs[fn.Sel.Name] {
+					found = true
+					return false
+				}
+				if (pkgPath == "bufio" && fn.Sel.Name == "NewScanner") ||
+					(pkgPath == "regexp" && (fn.Sel.Name == "Compile" || fn.Sel.Name == "MustCompile")) {
+					found = true
+					return false
+				}
+			case *ast.Ident:
+				if (imports.dotPaths["strings"] || imports.dotPaths["bytes"]) && manualStringParseFuncs[fn.Name] {
+					found = true
+					return false
+				}
+				if (imports.dotPaths["bufio"] && fn.Name == "NewScanner") ||
+					(imports.dotPaths["regexp"] && (fn.Name == "Compile" || fn.Name == "MustCompile")) {
+					found = true
+					return false
+				}
 			}
 		case *ast.ForStmt, *ast.RangeStmt:
 			var loopBody *ast.BlockStmt
@@ -858,17 +930,23 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 	// (a) function receiver or parameters typed from a vetted import (e.g. *yaml.Node, *git.Repository),
 	// (b) local variables initialized directly from a vetted constructor and never reassigned to another value.
 	vettedIdents := make(map[string]bool)
+	shadowedNames := make(map[string]bool)
+	taintedIdents := make(map[string]bool)
 	addTypedFields := func(fl *ast.FieldList) {
 		if fl == nil {
 			return
 		}
 		for _, field := range fl.List {
-			if !isVettedTypeExpr(field.Type) {
-				continue
-			}
+			isVetted := isVettedTypeExpr(field.Type)
 			for _, name := range field.Names {
-				if name.Name != "_" {
+				if name.Name == "_" {
+					continue
+				}
+				shadowedNames[name.Name] = true
+				if isVetted {
 					vettedIdents[name.Name] = true
+				} else {
+					taintedIdents[name.Name] = true
 				}
 			}
 		}
@@ -876,9 +954,13 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 	addTypedFields(recv)
 	if fnType != nil {
 		addTypedFields(fnType.Params)
+		addTypedFields(fnType.Results)
 	}
 
-	taintedIdents := make(map[string]bool)
+	//Why: Fail-closed conservative tainting avoids hand-rolling a Go lexical-scope
+	// interpreter: any local declaration/assignment to a name shadows package aliases
+	// of the same name (`json := fakeParser{}`), and any non-vetted declaration
+	// (including zero-value `var dec fakeDecoder`) disqualifies that receiver name.
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch stmt := n.(type) {
 		case *ast.AssignStmt:
@@ -887,6 +969,7 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 				if !ok || id.Name == "_" {
 					continue
 				}
+				shadowedNames[id.Name] = true
 				var rhs ast.Expr
 				if i < len(stmt.Rhs) {
 					rhs = stmt.Rhs[i]
@@ -904,14 +987,22 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 				if name.Name == "_" {
 					continue
 				}
-				if stmt.Type != nil && isVettedTypeExpr(stmt.Type) {
+				shadowedNames[name.Name] = true
+				if stmt.Type != nil && isVettedTypeExpr(stmt.Type) && len(stmt.Values) == 0 {
 					vettedIdents[name.Name] = true
 					continue
 				}
 				if i == 0 && len(stmt.Values) > 0 && isVettedConstructorCall(stmt.Values[0]) {
 					vettedIdents[name.Name] = true
-				} else if len(stmt.Values) > 0 {
+				} else {
 					taintedIdents[name.Name] = true
+				}
+			}
+		case *ast.RangeStmt:
+			for _, expr := range []ast.Expr{stmt.Key, stmt.Value} {
+				if id, ok := expr.(*ast.Ident); ok && id.Name != "_" {
+					shadowedNames[id.Name] = true
+					taintedIdents[id.Name] = true
 				}
 			}
 		}
@@ -919,6 +1010,9 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 	})
 	for name := range taintedIdents {
 		delete(vettedIdents, name)
+	}
+	for name := range shadowedNames {
+		delete(vettedAliases, name)
 	}
 
 	found := false

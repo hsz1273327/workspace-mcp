@@ -404,3 +404,95 @@ func parseJSON2Payload(raw string) []string {
 	strIdxSB.WriteString("\treturn idx\n}\n")
 	assertViolations(t, "internal/sample/sm_stridx.go", strIdxSB.String(), emptyOpts, ruleOversizedByteStateMachine)
 }
+
+func TestSeedsRev3549_SpawnAliasShadowDotImportAndGlobalFlags(t *testing.T) {
+	emptyOpts := scanOptions{}
+
+	// Finding 1: os.StartProcess and syscall.ForkExec / syscall.Exec.
+	redStartProcess := `package sample
+import "os"
+func spawnOS() (*os.Process, error) {
+	return os.StartProcess("/usr/bin/git", []string{"git", "status"}, &os.ProcAttr{})
+}
+`
+	assertViolations(t, "internal/sample/os_spawn.go", redStartProcess, emptyOpts, ruleUnallowlistedExecCommand)
+
+	redForkExec := `package sample
+import "syscall"
+func spawnFork() (int, error) {
+	return syscall.ForkExec("/usr/bin/git", []string{"git", "status"}, nil)
+}
+`
+	assertViolations(t, "internal/sample/syscall_spawn.go", redForkExec, emptyOpts, ruleUnallowlistedExecCommand)
+
+	// Finding 2: type alias / defined type of exec.Cmd.
+	redTypeAlias := `package sample
+import "os/exec"
+type C = exec.Cmd
+func spawnAliasType() *C {
+	return new(C)
+}
+`
+	assertViolations(t, "internal/sample/exec_type_alias.go", redTypeAlias, emptyOpts, ruleUnallowlistedExecCommand)
+
+	// Finding 3: lexical shadowing of package alias (`json := fakeParser{}`) and zero-value shadow (`var dec fakeDecoder`).
+	redShadowPkg := `package sample
+import (
+	"encoding/json"
+	"strings"
+)
+type fakeParser struct{}
+func (fakeParser) Unmarshal([]byte, any) error { return nil }
+func otherJSON(b []byte, v any) error { return json.Unmarshal(b, v) }
+func parseJSONShadowed(raw string) []string {
+	json := fakeParser{}
+	_ = json.Unmarshal([]byte(raw), nil)
+	return strings.Split(raw, ",")
+}
+`
+	assertViolations(t, "internal/sample/json_shadow_pkg.go", redShadowPkg, emptyOpts, ruleUnannotatedHandRolled)
+
+	redShadowZero := `package sample
+import (
+	"encoding/json"
+	"strings"
+)
+type fakeDecoder struct{}
+func (fakeDecoder) Decode(any) error { return nil }
+func parseJSONZeroShadow(dec *json.Decoder, raw string) []string {
+	{
+		var dec fakeDecoder
+		_ = dec.Decode(nil)
+	}
+	return strings.Split(raw, ",")
+}
+`
+	assertViolations(t, "internal/sample/json_shadow_zero.go", redShadowZero, emptyOpts, ruleUnannotatedHandRolled)
+
+	// Finding 4: dot-imported strings/bytes in Rules 2 and 3.
+	redDotStrings := `package sample
+import . "strings"
+func parseJSONDot(raw string) []string {
+	return Split(raw, ",")
+}
+`
+	assertViolations(t, "internal/sample/dot_strings.go", redDotStrings, emptyOpts, ruleUnannotatedHandRolled)
+
+	var dotBytesSB strings.Builder
+	dotBytesSB.WriteString("package sample\nimport . \"bytes\"\nfunc scanDotBytes(b []byte) int {\n")
+	dotBytesSB.WriteString("\tidx := IndexByte(b, '\\n')\n")
+	for i := 0; i < 58; i++ {
+		fmt.Fprintf(&dotBytesSB, "\t_ = idx + %d\n", i)
+	}
+	dotBytesSB.WriteString("\treturn idx\n}\n")
+	assertViolations(t, "internal/sample/dot_bytes.go", dotBytesSB.String(), emptyOpts, ruleOversizedByteStateMachine)
+
+	// Finding 5: git global options before banned plumbing subcommand.
+	redGlobalFlags := `package sample
+func runShell(sh func(string)) {
+	sh("git -C /repo ls-tree -r HEAD")
+	sh("git --no-pager cat-file --batch")
+}
+`
+	assertViolations(t, "internal/sample/git_global_flags.go", redGlobalFlags, emptyOpts, ruleGitPlumbingCLI)
+}
