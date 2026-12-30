@@ -379,7 +379,7 @@ func parseJSON2Payload(raw string) []string {
 `
 	assertViolations(t, "internal/sample/json2.go", redJSON2, emptyOpts, ruleUnannotatedHandRolled)
 
-	// Finding 4 Red seeds: goto-based state machine, strings.IndexByte without slice, and 2-delimiter scanner.
+	// Finding 4 Red seeds: goto-based state machine and strings.IndexByte without slice.
 	var gotoSB strings.Builder
 	gotoSB.WriteString("package sample\n")
 	gotoSB.WriteString("func scanWithGoto(b []byte) int {\n")
@@ -529,4 +529,87 @@ func parseJSONObject(raw string) string {
 }
 `
 	assertViolations(t, "internal/sample/json_cutprefix.go", redCutPrefix, emptyOpts, ruleUnannotatedHandRolled)
+}
+
+func TestSeedsRev3583_MultiPlumbingClosureShadowIndexAndVettedAPIs(t *testing.T) {
+	emptyOpts := scanOptions{}
+
+	// Medium #1: compound shell literal containing an allowlisted plumbing subcommand AND an unallowlisted one.
+	lsFilesOnlyOpts := scanOptions{
+		gitAllowlist: map[allowKey]gitPlumbingAllowEntry{
+			{File: "internal/sample/git_multi.go", Func: "runMulti"}: {
+				subcommands: []string{"ls-files"},
+				reason:      "seed fixture",
+			},
+		},
+	}
+	redCompoundPlumbing := `package sample
+func runMulti(sh func(string)) {
+	sh("git ls-files -z && git cat-file --batch")
+}
+`
+	assertViolations(t, "internal/sample/git_multi.go", redCompoundPlumbing, lsFilesOnlyOpts, ruleGitPlumbingCLI)
+
+	// Medium #2: closure parameter and local type declaration shadowing a vetted import alias.
+	redFuncLitShadow := `package sample
+import (
+	"encoding/json"
+	"strings"
+)
+type fakeParser struct{}
+func (fakeParser) Unmarshal([]byte, any) error { return nil }
+func useReal(b []byte, v any) error { return json.Unmarshal(b, v) }
+func parseJSONClosureShadow(raw string) []string {
+	fn := func(json fakeParser) { _ = json.Unmarshal([]byte(raw), nil) }
+	fn(fakeParser{})
+	return strings.Split(raw, ",")
+}
+`
+	assertViolations(t, "internal/sample/json_funclit_shadow.go", redFuncLitShadow, emptyOpts, ruleUnannotatedHandRolled)
+
+	// Medium #3: 2-delimiter strings.Index / LastIndex scanner in Rule 2.
+	var strIndexSB strings.Builder
+	strIndexSB.WriteString("package sample\nimport \"strings\"\nfunc scanWithStringsIndex(s string) int {\n")
+	strIndexSB.WriteString("\ti := strings.Index(s, \"--\")\n\tj := strings.LastIndex(s, \"++\")\n")
+	for i := 0; i < 57; i++ {
+		fmt.Fprintf(&strIndexSB, "\t_ = i + j + %d\n", i)
+	}
+	strIndexSB.WriteString("\treturn i + j\n}\n")
+	assertViolations(t, "internal/sample/sm_str_index.go", strIndexSB.String(), emptyOpts, ruleOversizedByteStateMachine)
+
+	// Medium #4: legitimate vetted entrypoints (html/template New+Parse, golang-jwt NewParser, encoding/xml NewTokenDecoder).
+	greenHTMLTemplate := `package sample
+import (
+	"html/template"
+	"strings"
+)
+func parseHTMLTemplate(raw string) (*template.Template, error) {
+	return template.New("t").Parse(strings.TrimSpace(raw))
+}
+`
+	assertViolations(t, "internal/sample/html_tmpl.go", greenHTMLTemplate, emptyOpts)
+
+	greenJWTNewParser := `package sample
+import (
+	"github.com/golang-jwt/jwt"
+	"strings"
+)
+func parseJWTWithParser(raw string) (any, error) {
+	tok := strings.TrimPrefix(raw, "Bearer ")
+	return jwt.NewParser().Parse(tok, nil)
+}
+`
+	assertViolations(t, "internal/sample/jwt_newparser.go", greenJWTNewParser, emptyOpts)
+
+	greenXMLTokenDecoder := `package sample
+import (
+	"encoding/xml"
+	"strings"
+)
+func parseXMLTokens(tr xml.TokenReader, raw string) (xml.Token, error) {
+	_ = strings.TrimPrefix(raw, "<")
+	return xml.NewTokenDecoder(tr).Token()
+}
+`
+	assertViolations(t, "internal/sample/xml_tokdec.go", greenXMLTokenDecoder, emptyOpts)
 }

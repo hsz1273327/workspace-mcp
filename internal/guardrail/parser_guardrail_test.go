@@ -270,11 +270,11 @@ var standardFormatSpecs = []formatSpec{
 	{name: "UnifiedDiff", nameTokens: []string{"unifieddiff", "gitdiff", "diffgit", "diffhunk"}, vettedImports: []string{"github.com/bluekeyes/go-gitdiff/gitdiff"}, parseFuncs: []string{"Parse"}},
 	{name: "Markdown", nameTokens: []string{"markdown", "frontmatter"}, vettedImports: []string{"github.com/yuin/goldmark"}, parseFuncs: []string{"Convert"}, constructors: []string{"New", "DefaultParser"}, parseMethods: []string{"Parse", "Convert"}},
 	{name: "Shell", nameTokens: []string{"shell", "dotenv"}, vettedImports: []string{"mvdan.cc/sh/v3/syntax", "github.com/google/shlex"}, parseFuncs: []string{"Split"}, constructors: []string{"NewParser"}, parseMethods: []string{"Parse"}},
-	{name: "JWT", nameTokens: []string{"jwt", "jws"}, vettedImports: []string{"github.com/go-jose/go-jose/v4", "github.com/golang-jwt/jwt"}, parseFuncs: []string{"ParseSigned", "Parse", "ParseWithClaims"}, parseMethods: []string{"Parse", "ParseWithClaims", "Verify"}},
+	{name: "JWT", nameTokens: []string{"jwt", "jws"}, vettedImports: []string{"github.com/go-jose/go-jose/v4", "github.com/golang-jwt/jwt"}, parseFuncs: []string{"ParseSigned", "Parse", "ParseWithClaims"}, constructors: []string{"NewParser"}, parseMethods: []string{"Parse", "ParseWithClaims", "Verify"}},
 	{name: "GitConfig", nameTokens: []string{"gitconfig", "iniconfig"}, vettedImports: []string{"github.com/go-git/go-git/v5"}, constructors: []string{"PlainOpen", "Open"}, parseMethods: []string{"Config", "CommitObject", "TreeObject", "BlobObject"}},
 	{name: "TOML", nameTokens: []string{"toml"}, vettedImports: []string{"github.com/BurntSushi/toml", "github.com/pelletier/go-toml"}, parseFuncs: []string{"Decode", "DecodeFile", "Unmarshal"}, constructors: []string{"NewDecoder"}, parseMethods: []string{"Decode"}},
-	{name: "XML", nameTokens: []string{"xml"}, vettedImports: []string{"encoding/xml"}, parseFuncs: []string{"Unmarshal"}, constructors: []string{"NewDecoder"}, parseMethods: []string{"Decode", "Token"}},
-	{name: "HTML", nameTokens: []string{"html"}, vettedImports: []string{"golang.org/x/net/html", "html/template"}, parseFuncs: []string{"Parse", "ParseFragment"}, constructors: []string{"NewTokenizer"}, parseMethods: []string{"Next", "Token"}},
+	{name: "XML", nameTokens: []string{"xml"}, vettedImports: []string{"encoding/xml"}, parseFuncs: []string{"Unmarshal"}, constructors: []string{"NewDecoder", "NewTokenDecoder"}, parseMethods: []string{"Decode", "Token"}},
+	{name: "HTML", nameTokens: []string{"html"}, vettedImports: []string{"golang.org/x/net/html", "html/template"}, parseFuncs: []string{"Parse", "ParseFragment", "ParseFiles", "ParseGlob", "ParseFS"}, constructors: []string{"NewTokenizer", "New"}, parseMethods: []string{"Next", "Token", "Parse", "ParseFiles", "ParseGlob", "ParseFS"}},
 }
 
 var parserVerbs = []string{
@@ -488,7 +488,7 @@ func checkGitPlumbingLiterals(fset *token.FileSet, slashPath, funcName string, r
 		if !ok {
 			return true
 		}
-		if subcmd, matched := matchBannedGitPlumbing(val); matched {
+		for _, subcmd := range matchBannedGitPlumbing(val) {
 			if entry, allowed := opts.gitAllowlist[key]; allowed && entry.allows(subcmd) {
 				if res.matchedGitAllow[key] == nil {
 					res.matchedGitAllow[key] = make(map[string]bool)
@@ -538,13 +538,21 @@ func evalPureStringLiteral(expr ast.Expr) (string, bool) {
 	}
 }
 
-func matchBannedGitPlumbing(val string) (string, bool) {
+func matchBannedGitPlumbing(val string) []string {
 	fields := strings.Fields(strings.ToLower(val))
 	if len(fields) == 0 {
-		return "", false
+		return nil
+	}
+	var matched []string
+	seen := make(map[string]bool)
+	record := func(subcmd string) {
+		if !seen[subcmd] {
+			seen[subcmd] = true
+			matched = append(matched, subcmd)
+		}
 	}
 	if containsString(bannedGitPlumbingSubcommands, fields[0]) {
-		return fields[0], true
+		record(fields[0])
 	}
 	seenGit := false
 	for _, tok := range fields {
@@ -554,10 +562,10 @@ func matchBannedGitPlumbing(val string) (string, bool) {
 			continue
 		}
 		if seenGit && containsString(bannedGitPlumbingSubcommands, clean) {
-			return clean, true
+			record(clean)
 		}
 	}
-	return "", false
+	return matched
 }
 
 // Rule 2: No-bypass allowlist with pinned maxLines budget on oversized byte state machines.
@@ -595,6 +603,15 @@ func checkOversizedStateMachine(fset *token.FileSet, slashPath, funcName string,
 	})
 }
 
+func isByteScanIndexFunc(name string) bool {
+	switch name {
+	case "Index", "IndexByte", "IndexAny", "LastIndex", "LastIndexByte", "LastIndexAny":
+		return true
+	default:
+		return false
+	}
+}
+
 func isByteStateMachineBody(body *ast.BlockStmt, isWriter bool, imports fileImports) bool {
 	if isWriter {
 		return true
@@ -626,13 +643,11 @@ func isByteStateMachineBody(body *ast.BlockStmt, isWriter bool, imports fileImpo
 					return true
 				}
 				pkgPath := imports.aliasToPath[id.Name]
-				if (pkgPath == "bytes" && (fn.Sel.Name == "IndexByte" || fn.Sel.Name == "Index" || fn.Sel.Name == "IndexAny")) ||
-					(pkgPath == "strings" && (fn.Sel.Name == "IndexByte" || fn.Sel.Name == "IndexAny")) {
+				if (pkgPath == "bytes" || pkgPath == "strings") && isByteScanIndexFunc(fn.Sel.Name) {
 					hasIndexCall = true
 				}
 			case *ast.Ident:
-				if (imports.dotPaths["bytes"] && (fn.Name == "IndexByte" || fn.Name == "Index" || fn.Name == "IndexAny")) ||
-					(imports.dotPaths["strings"] && (fn.Name == "IndexByte" || fn.Name == "IndexAny")) {
+				if (imports.dotPaths["bytes"] || imports.dotPaths["strings"]) && isByteScanIndexFunc(fn.Name) {
 					hasIndexCall = true
 				}
 			}
@@ -899,6 +914,7 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 	}
 	addTypedFields(recv)
 	if fnType != nil {
+		addTypedFields(fnType.TypeParams)
 		addTypedFields(fnType.Params)
 		addTypedFields(fnType.Results)
 	}
@@ -950,6 +966,16 @@ func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.Block
 					shadowedNames[id.Name] = true
 					taintedIdents[id.Name] = true
 				}
+			}
+		case *ast.FuncLit:
+			if stmt.Type != nil {
+				addTypedFields(stmt.Type.Params)
+				addTypedFields(stmt.Type.Results)
+			}
+		case *ast.TypeSpec:
+			if stmt.Name != nil && stmt.Name.Name != "_" {
+				shadowedNames[stmt.Name.Name] = true
+				taintedIdents[stmt.Name.Name] = true
 			}
 		}
 		return true
