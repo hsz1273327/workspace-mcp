@@ -227,6 +227,60 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 	return f, nil
 }
 
+func openDirReadOnlyInRoot(root *SafeRoot, relDir string, denyGitMetadata bool) (*os.File, error) {
+	if root == nil {
+		return nil, fmt.Errorf("safefs: nil root")
+	}
+	root.mu.RLock()
+	defer root.mu.RUnlock()
+	if root.closed || root.root == nil || root.dirHandle == 0 || root.dirHandle == windows.InvalidHandle {
+		return nil, os.ErrClosed
+	}
+	if relDir == "" || relDir == "." {
+		return root.root.Open(".")
+	}
+	segments, err := parseSafeRelSegments(relDir, denyGitMetadata)
+	if err != nil {
+		return nil, err
+	}
+	var denyGitDirID *windows.ByHandleFileInformation
+	if denyGitMetadata {
+		denyGitDirID = lookupGitDirIDWindows(root.dirHandle)
+	}
+	cur := root.dirHandle
+	owned := false
+	for _, seg := range segments {
+		next, openErr := ntOpenRelativeNoReparse(
+			cur,
+			seg,
+			windows.FILE_LIST_DIRECTORY|windows.FILE_READ_ATTRIBUTES|windows.SYNCHRONIZE,
+			windows.FILE_DIRECTORY_FILE|windows.FILE_SYNCHRONOUS_IO_NONALERT|windows.FILE_OPEN_REPARSE_POINT,
+		)
+		if owned {
+			_ = windows.CloseHandle(cur)
+		}
+		if openErr != nil {
+			return nil, openErr
+		}
+		var fi windows.ByHandleFileInformation
+		if herr := windows.GetFileInformationByHandle(next, &fi); herr != nil {
+			_ = windows.CloseHandle(next)
+			return nil, herr
+		}
+		if fi.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			_ = windows.CloseHandle(next)
+			return nil, pathPolicyErrorf("safefs: %q traverses symlink or reparse point", relDir)
+		}
+		if denyGitDirID != nil && sameWindowsFileID(&fi, denyGitDirID) {
+			_ = windows.CloseHandle(next)
+			return nil, pathPolicyErrorf("safefs: %q traverses protected .git metadata", relDir)
+		}
+		cur = next
+		owned = true
+	}
+	return os.NewFile(uintptr(cur), filepath.Join(root.rootPath, relDir)), nil
+}
+
 // openNoReparseStepwiseWindows traverses each intermediate directory and the leaf
 // relative to the pinned parent directory handle using NtCreateFile with
 // FILE_OPEN_REPARSE_POINT, rejecting any reparse point (symlink or junction) on

@@ -25,10 +25,13 @@ const (
 // When readOnly is true, --no-optional-locks is included to avoid acquiring optional
 // index locks during read-only inspection (e.g. git status, git diff, git show).
 func SafeGitArgs(readOnly bool) []string {
-	args := make([]string, 0, 39)
+	args := make([]string, 0, 40)
 	if readOnly {
 		args = append(args, "--no-optional-locks")
 	}
+	//Why: Disable refs/replace/* object substitution at the shared control-plane git boundary
+	// so untrusted repo writers cannot alias commits/trees to bypass policy checks or execution.
+	args = append(args, "--no-replace-objects")
 	args = append(args,
 		"-c", "core.hooksPath="+os.DevNull,
 		"-c", "core.fsmonitor=false",
@@ -81,7 +84,7 @@ func SafeGitEnvPairs() [][2]string {
 		{"tag.gpgSign", "false"},
 		{"submodule.recurse", "false"},
 	}
-	out := make([][2]string, 0, 1+len(cfgEntries)*2+6)
+	out := make([][2]string, 0, 1+len(cfgEntries)*2+7)
 	out = append(out, [2]string{"GIT_CONFIG_COUNT", strconv.Itoa(len(cfgEntries))})
 	for i, kv := range cfgEntries {
 		idx := strconv.Itoa(i)
@@ -97,6 +100,7 @@ func SafeGitEnvPairs() [][2]string {
 		[2]string{"GIT_SEQUENCE_EDITOR", "false"},
 		[2]string{"EDITOR", "false"},
 		[2]string{"GIT_TERMINAL_PROMPT", "0"},
+		[2]string{"GIT_NO_REPLACE_OBJECTS", "1"},
 	)
 	return out
 }
@@ -114,6 +118,8 @@ var ambientGitRepoEnvKeys = map[string]struct{}{
 	"GIT_DISCOVERY_ACROSS_FILESYSTEM":  {},
 	"GIT_CONFIG_PARAMETERS":            {},
 	"GIT_CONFIG_COUNT":                 {},
+	"GIT_REPLACE_REF_BASE":             {},
+	"GIT_NO_REPLACE_OBJECTS":           {},
 }
 
 // StripAmbientGitRepoEnv removes ambient Git repository-selection and config-injection

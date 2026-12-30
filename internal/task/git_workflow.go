@@ -160,6 +160,11 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 		}
 		defer releaseWrite()
 	}
+	if action == "tag_create" {
+		if _, err := m.evaluateGitReleasePolicy(ctx, repoRoot, resolvedDir, project, req.Ref, ""); err != nil {
+			return nil, err
+		}
+	}
 
 	res, err := m.execControlCLI(ctx, project, resolvedDir, "git", args, timeout, isRemote, isCommit)
 	if err != nil {

@@ -13,6 +13,10 @@ import (
 // ErrFileTooLarge is returned by ReadFileInRoot when a file exceeds SafeOpenOptions.MaxBytes.
 var ErrFileTooLarge = errors.New("file exceeds maximum allowed size")
 
+// ErrDirEntryLimitExceeded is returned by ReadDirNamesInRoot when a directory exceeds maxEntries.
+// Why: Typed sentinel lets callers distinguish entry-cap hits from non-directory ENOTDIR errors without fragile string matching.
+var ErrDirEntryLimitExceeded = errors.New("directory exceeds maximum allowed entries")
+
 // SafeOpenOptions configures security invariants enforced when opening or reading
 // a repository-relative file through SafeRoot.
 type SafeOpenOptions struct {
@@ -81,6 +85,29 @@ func ReadFileInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) ([]byte, e
 		return data, nil
 	}
 	return io.ReadAll(f)
+}
+
+// ReadDirNamesInRoot safely lists directory entry names under root/relDir using
+// component-pinned symlink-free directory opens (O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK
+// on Unix; FILE_DIRECTORY_FILE|FILE_OPEN_REPARSE_POINT on Windows). When maxEntries > 0
+// and the directory has more than maxEntries entries, it fails closed with an error.
+func ReadDirNamesInRoot(root *SafeRoot, relDir string, denyGitMetadata bool, maxEntries int) ([]string, error) {
+	f, err := openDirReadOnlyInRoot(root, relDir, denyGitMetadata)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	if maxEntries > 0 {
+		names, readErr := f.Readdirnames(maxEntries + 1)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, readErr
+		}
+		if len(names) > maxEntries {
+			return nil, fmt.Errorf("safefs: directory %q %w (%d)", relDir, ErrDirEntryLimitExceeded, maxEntries)
+		}
+		return names, nil
+	}
+	return f.Readdirnames(-1)
 }
 
 // ReadRegularFileBounded pins the parent directory via OpenSafeRoot and reads a single

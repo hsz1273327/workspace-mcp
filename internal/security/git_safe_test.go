@@ -394,6 +394,7 @@ func TestSafeGitEnvPairsIncludesConfigAndNonInteractiveVars(t *testing.T) {
 		{"GIT_SEQUENCE_EDITOR", "false"},
 		{"EDITOR", "false"},
 		{"GIT_TERMINAL_PROMPT", "0"},
+		{"GIT_NO_REPLACE_OBJECTS", "1"},
 	} {
 		if m[req[0]] != req[1] {
 			t.Errorf("SafeGitEnvPairs[%s] = %q, want %q", req[0], m[req[0]], req[1])

@@ -4,14 +4,9 @@ import (
 	"bufio"
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
-	"io"
-	"os"
-	"os/exec"
 	"path"
 	"path/filepath"
-	"strconv"
 	"strings"
 
 	"github.com/yuin/goldmark"
@@ -19,7 +14,6 @@ import (
 	"github.com/yuin/goldmark/text"
 	"github.com/yuin/goldmark/util"
 
-	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -27,268 +21,47 @@ import (
 // README.md <-> README.zh-CN.md, docs/<x>.md <-> docs/<x>.zh-CN.md / docs/<x>.en.md.
 func bilingualSiblingCandidates(relPath string) []string {
 	slashed := filepath.ToSlash(relPath)
-	switch slashed {
-	case "README.md":
+	lower := strings.ToLower(slashed)
+	switch lower {
+	case "readme.md":
 		return []string{"README.zh-CN.md"}
-	case "README.zh-CN.md":
+	case "readme.zh-cn.md":
 		return []string{"README.md"}
 	}
-	if !strings.HasPrefix(slashed, "docs/") || !strings.HasSuffix(slashed, ".md") {
+	if !strings.HasPrefix(lower, "docs/") || !strings.HasSuffix(lower, ".md") {
 		return nil
 	}
 	switch {
-	case strings.HasSuffix(slashed, ".zh-CN.md"):
-		return []string{strings.TrimSuffix(slashed, ".zh-CN.md") + ".md"}
-	case strings.HasSuffix(slashed, ".en.md"):
-		return []string{strings.TrimSuffix(slashed, ".en.md") + ".md"}
+	case strings.HasSuffix(lower, ".zh-cn.md"):
+		return []string{slashed[:len(slashed)-len(".zh-CN.md")] + ".md"}
+	case strings.HasSuffix(lower, ".en.md"):
+		return []string{slashed[:len(slashed)-len(".en.md")] + ".md"}
 	default:
-		base := strings.TrimSuffix(slashed, ".md")
+		base := slashed[:len(slashed)-len(".md")]
 		return []string{base + ".zh-CN.md", base + ".en.md"}
 	}
 }
 
 func isBilingualMarkdownPath(relPath string) bool {
-	slashed := filepath.ToSlash(relPath)
-	if slashed == "README.md" || slashed == "README.zh-CN.md" {
+	lower := strings.ToLower(filepath.ToSlash(relPath))
+	if lower == "readme.md" || lower == "readme.zh-cn.md" {
 		return true
 	}
-	return strings.HasPrefix(slashed, "docs/") && strings.HasSuffix(slashed, ".md")
-}
-
-type commitDocSource interface {
-	Exists(relPath string) (bool, error)
-	ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error)
-}
-
-type rootDocSource struct {
-	root *security.SafeRoot
-}
-
-func (s *rootDocSource) Exists(relPath string) (bool, error) {
-	f, err := security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
-		RejectSymlinks:  true,
-		DenyGitMetadata: true,
-		RegularOnly:     true,
-	})
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		return false, err
-	}
-	_ = f.Close()
-	return true, nil
-}
-
-func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
-	f, err := security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
-		RejectSymlinks:  true,
-		DenyGitMetadata: true,
-		RegularOnly:     true,
-	})
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, false, nil
-		}
-		return nil, false, err
-	}
-	defer func() { _ = f.Close() }()
-	b, err := io.ReadAll(io.LimitReader(f, maxBytes))
-	if err != nil {
-		return nil, false, err
-	}
-	return b, true, nil
-}
-
-func (s *rootDocSource) Size(relPath string) (int64, bool, error) {
-	f, err := security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
-		RejectSymlinks:  true,
-		DenyGitMetadata: true,
-		RegularOnly:     true,
-	})
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return 0, false, nil
-		}
-		return 0, false, err
-	}
-	defer func() { _ = f.Close() }()
-	fi, err := f.Stat()
-	if err != nil {
-		return 0, false, err
-	}
-	return fi.Size(), true, nil
-}
-
-type gitIndexDocSource struct {
-	ctx               context.Context
-	repoRoot          string
-	resolvedDir       string
-	refPrefix         string // "" for staged index (:<path>), or commit/tree ref such as "HEAD" (<ref>:<path>)
-	cmdEnv            []string
-	root              *security.SafeRoot
-	worktreeOverrides map[string]struct{}
-}
-
-func (s *gitIndexDocSource) objectSpec(relPath string) string {
-	if s.refPrefix != "" {
-		return s.refPrefix + ":" + relPath
-	}
-	return ":" + relPath
-}
-
-func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
-	args := make([]string, 0, len(subArgs)+16)
-	args = append(args, security.SafeGitArgs(true)...)
-	args = append(args, "-c", "safe.directory="+s.repoRoot)
-	if s.resolvedDir != "" && s.resolvedDir != s.repoRoot {
-		args = append(args, "-c", "safe.directory="+s.resolvedDir)
-	}
-	args = append(args, subArgs...)
-	return args
-}
-
-func gitCLocaleEnv(base []string) []string {
-	if len(base) == 0 {
-		base = os.Environ()
-	}
-	out := make([]string, 0, len(base)+3)
-	for _, kv := range base {
-		if strings.HasPrefix(kv, "LC_ALL=") ||
-			strings.HasPrefix(kv, "LC_MESSAGES=") ||
-			strings.HasPrefix(kv, "LANGUAGE=") {
-			continue
-		}
-		out = append(out, kv)
-	}
-	return append(out, "LC_ALL=C", "LC_MESSAGES=C", "LANGUAGE=C")
-}
-
-// statObject queries object existence and byte size via `git cat-file --batch-check`.
-//
-// Why: `cat-file -e/-s` emits localized stderr under non-C locales, causing substring
-// matching on stderr to misclassify missing/deleted index paths as fatal errors and
-// hard-block legitimate `git rm` commits. `--batch-check` is a plumbing protocol that
-// exits 0 and prints `<spec> missing` on stdout regardless of locale; we also force C
-// locale as defense-in-depth.
-func (s *gitIndexDocSource) statObject(relPath string) (int64, bool, error) {
-	spec := s.objectSpec(relPath)
-	if strings.ContainsAny(spec, "\r\n\x00") {
-		return 0, false, fmt.Errorf("invalid git object spec %q: contains control character", relPath)
-	}
-	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "--batch-check=%(objecttype)\t%(objectsize)")...)
-	cmd.Dir = s.repoRoot
-	cmd.Env = gitCLocaleEnv(s.cmdEnv)
-	cmd.Stdin = strings.NewReader(spec + "\n")
-	out, err := procutil.OutputWithContext(s.ctx, cmd)
-	if err != nil {
-		if s.ctx != nil && s.ctx.Err() != nil {
-			return 0, false, s.ctx.Err()
-		}
-		return 0, false, fmt.Errorf("git cat-file --batch-check %q: %w", relPath, err)
-	}
-	line := strings.TrimRight(string(out), "\r\n")
-	if line == spec+" missing" {
-		return 0, false, nil
-	}
-	objType, sizeStr, ok := strings.Cut(line, "\t")
-	if !ok || objType == "" {
-		return 0, false, fmt.Errorf("unexpected git cat-file --batch-check %q output %q", relPath, line)
-	}
-	n, parseErr := strconv.ParseInt(sizeStr, 10, 64)
-	if parseErr != nil {
-		return 0, false, fmt.Errorf("parse git cat-file --batch-check %q size %q: %w", relPath, sizeStr, parseErr)
-	}
-	return n, true, nil
-}
-
-func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
-	if _, ok := s.worktreeOverrides[relPath]; ok {
-		return (&rootDocSource{root: s.root}).Exists(relPath)
-	}
-	_, exists, err := s.statObject(relPath)
-	return exists, err
-}
-
-func (s *gitIndexDocSource) Size(relPath string) (int64, bool, error) {
-	if _, ok := s.worktreeOverrides[relPath]; ok {
-		return (&rootDocSource{root: s.root}).Size(relPath)
-	}
-	return s.statObject(relPath)
-}
-
-func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
-	if _, ok := s.worktreeOverrides[relPath]; ok {
-		return (&rootDocSource{root: s.root}).ReadPrefix(relPath, maxBytes)
-	}
-	exists, err := s.Exists(relPath)
-	if err != nil {
-		return nil, false, err
-	}
-	if !exists {
-		return nil, false, nil
-	}
-	readCtx, cancel := context.WithCancel(s.ctx)
-	defer cancel()
-	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "blob", s.objectSpec(relPath))...)
-	cmd.Dir = s.repoRoot
-	cmd.Env = s.cmdEnv
-	//Why: Route stdout through a capped io.Writer with RunWithContext instead of
-	// io.ReadAll(StdoutPipe) before cmd.Wait so cancellation/WaitDelay cannot hang
-	// if a descendant inherits stdout.
-	stdoutBuf := &cappedPrefixWriter{
-		maxBytes: maxBytes,
-		onLimit:  cancel,
-	}
-	cmd.Stdout = stdoutBuf
-	waitErr := procutil.RunWithContext(readCtx, cmd)
-	if s.ctx != nil && s.ctx.Err() != nil {
-		return nil, false, s.ctx.Err()
-	}
-	if waitErr != nil && !stdoutBuf.reachedLimit {
-		return nil, false, waitErr
-	}
-	return stdoutBuf.buf.Bytes(), true, nil
-}
-
-type cappedPrefixWriter struct {
-	buf          bytes.Buffer
-	maxBytes     int64
-	reachedLimit bool
-	onLimit      func()
-}
-
-func (w *cappedPrefixWriter) Write(p []byte) (int, error) {
-	if w.reachedLimit {
-		return len(p), nil
-	}
-	rem := w.maxBytes - int64(w.buf.Len())
-	if rem <= 0 {
-		w.reachedLimit = true
-		if w.onLimit != nil {
-			w.onLimit()
-		}
-		return len(p), nil
-	}
-	if int64(len(p)) >= rem {
-		_, _ = w.buf.Write(p[:rem])
-		w.reachedLimit = true
-		if w.onLimit != nil {
-			w.onLimit()
-		}
-		return len(p), nil
-	}
-	_, _ = w.buf.Write(p)
-	return len(p), nil
+	return strings.HasPrefix(lower, "docs/") && strings.HasSuffix(lower, ".md")
 }
 
 func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]string, error) {
+	_, broken, err := inspectTopRelativeMarkdownLinks(src, relPath)
+	return broken, err
+}
+
+func inspectTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]string, []string, error) {
 	data, exists, err := src.ReadPrefix(relPath, 64*1024)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !exists {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	scanner := bufio.NewScanner(bytes.NewReader(data))
@@ -301,6 +74,7 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 	}
 	scanner.Buffer(make([]byte, 0, maxTok), maxTok)
 	dir := path.Dir(relPath)
+	var validTargets []string
 	var broken []string
 	lineNum := 0
 	for scanner.Scan() && lineNum < bilingualLinkScanLines {
@@ -342,17 +116,19 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 			}
 			exists, existsErr := src.Exists(resolved)
 			if existsErr != nil {
-				return nil, fmt.Errorf("check link target %q in %s: %w", rawTarget, relPath, existsErr)
+				return nil, nil, fmt.Errorf("check link target %q in %s: %w", rawTarget, relPath, existsErr)
 			}
 			if !exists {
 				broken = append(broken, rawTarget)
+			} else {
+				validTargets = append(validTargets, resolved)
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan markdown links in %s: %w", relPath, err)
+		return nil, nil, fmt.Errorf("scan markdown links in %s: %w", relPath, err)
 	}
-	return broken, nil
+	return validTargets, broken, nil
 }
 
 // extractMarkdownLinkTargets extracts CommonMark inline link destinations on a
@@ -410,6 +186,17 @@ func checkBilingualDocsOnRef(ctx context.Context, repoRoot, resolvedDir string, 
 	return checkBilingualDocsWithSource(src, files, fileSet, eff)
 }
 
+func findExistingSiblings(src commitDocSource, sib string) ([]string, error) {
+	if ci, ok := src.(caseInsensitiveSiblingFinder); ok {
+		return ci.FindSiblingsCaseInsensitive(sib)
+	}
+	exists, err := src.Exists(sib)
+	if err != nil || !exists {
+		return nil, err
+	}
+	return []string{sib}, nil
+}
+
 func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet map[string]struct{}, eff effectiveGitCommitPolicy) error {
 	// 5. Bilingual document parity check.
 	if eff.requireBilingualParity {
@@ -417,15 +204,14 @@ func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet m
 		for _, f := range files {
 			siblings := bilingualSiblingCandidates(f)
 			for _, sib := range siblings {
-				if _, alreadyIncluded := fileSet[sib]; alreadyIncluded {
-					continue
-				}
-				exists, existsErr := src.Exists(sib)
+				actualSibs, existsErr := findExistingSiblings(src, sib)
 				if existsErr != nil {
 					return fmt.Errorf("git commit policy gate: inspect sibling %q: %w", sib, existsErr)
 				}
-				if exists {
-					missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, sib))
+				for _, actualSib := range actualSibs {
+					if _, ok := fileSet[actualSib]; !ok {
+						missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, actualSib))
+					}
 				}
 			}
 		}

@@ -96,6 +96,18 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 	return f, nil
 }
 
+func openDirReadOnlyInRoot(root *SafeRoot, relDir string, denyGitMetadata bool) (*os.File, error) {
+	if root == nil {
+		return nil, fmt.Errorf("safefs: nil root")
+	}
+	if relDir != "" && relDir != "." {
+		if _, err := parseSafeRelSegments(relDir, denyGitMetadata); err != nil {
+			return nil, err
+		}
+	}
+	return nil, fmt.Errorf("safefs: symlink-free directory listing is unsupported on %s: %w", runtime.GOOS, errors.ErrUnsupported)
+}
+
 func fileNlink(os.FileInfo) uint64 {
 	return 0
 }

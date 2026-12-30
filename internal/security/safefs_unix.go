@@ -173,6 +173,53 @@ func OpenReadOnlyInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) (*os.F
 	return f, nil
 }
 
+// openDirReadOnlyInRoot opens relDir relative to root's pinned dirfd using
+// O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC on every component so
+// symlinked or FIFO parent directories fail closed without following or blocking.
+func openDirReadOnlyInRoot(root *SafeRoot, relDir string, denyGitMetadata bool) (*os.File, error) {
+	if root == nil {
+		return nil, fmt.Errorf("safefs: nil root")
+	}
+	root.mu.RLock()
+	defer root.mu.RUnlock()
+	if root.closed || root.dirfd < 0 {
+		return nil, os.ErrClosed
+	}
+	if relDir == "" || relDir == "." {
+		//Why: Open "." relative to root.dirfd so the returned *os.File gets a fresh
+		// open file description with its own directory offset instead of sharing root.dirfd's.
+		fd, err := openatRetryEINTR(root.dirfd, ".", unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
+		if err != nil {
+			return nil, err
+		}
+		return os.NewFile(uintptr(fd), root.rootPath), nil
+	}
+	segments, err := parseSafeRelSegments(relDir, denyGitMetadata)
+	if err != nil {
+		return nil, err
+	}
+	curFD := root.dirfd
+	owned := false
+	for _, seg := range segments {
+		nextFD, openErr := openatRetryEINTR(curFD, seg, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_NONBLOCK|unix.O_CLOEXEC)
+		if owned {
+			_ = unix.Close(curFD)
+		}
+		if openErr != nil {
+			if errors.Is(openErr, syscall.ELOOP) || errors.Is(openErr, unix.EXDEV) {
+				return nil, pathPolicyErrorf("safefs: %q traverses symlink or escapes root: %v", relDir, openErr)
+			}
+			if errors.Is(openErr, syscall.ENOTDIR) {
+				return nil, pathInvalidErrorf("safefs: %q is not a directory", relDir)
+			}
+			return nil, openErr
+		}
+		curFD = nextFD
+		owned = true
+	}
+	return os.NewFile(uintptr(curFD), filepath.Join(root.rootPath, relDir)), nil
+}
+
 // openNoSymlinksStepwise walks intermediate directories via openat(O_DIRECTORY|O_NOFOLLOW)
 // and opens the leaf via openat(O_NOFOLLOW|O_NONBLOCK), closing intermediate fds on every path.
 func openNoSymlinksStepwise(dirfd int, segments []string) (int, error) {

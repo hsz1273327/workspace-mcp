@@ -23,6 +23,8 @@ func TestStripAmbientGitRepoEnv_R25(t *testing.T) {
 		"GIT_CONFIG_COUNT=1",
 		"GIT_CONFIG_KEY_0=core.hooksPath",
 		"GIT_CONFIG_VALUE_0=/tmp/evil",
+		"GIT_NO_REPLACE_OBJECTS=0",
+		"GIT_REPLACE_REF_BASE=refs/custom",
 	}
 
 	got := StripAmbientGitRepoEnv(in)

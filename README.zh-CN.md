@@ -86,7 +86,7 @@ cp config.example.yaml config.yaml
    - **`doc/<slug>` / `design/<slug>`**：纯文档与里程碑开篇设计分支，在控制面与源码改动严格隔离（`enforce_doc_branch_only` / `enforce_design_branch_only`），并对超过 `design_doc_max_bytes`（默认 `25600` 字节 / 25 KiB）的 `docs/design/*.md` 输出非阻塞 `warnings` 提示。
    - **无人值守 `v0.6.0`（`#131`）**：控制面 `IssueRunner` 按单工单严格运行 `mode="diff"` 差异审查循环，不执行无边界全仓审计。
 2. **分支 CI 校验矩阵**：`.github/workflows/feature-test.yml` 在推送 `feature*`、`fix*`、`review*` 分支（或手动触发）时自动运行，执行 `go vet`、`go test -race`、`golangci-lint`、跨平台编译与按需 Docker 构建校验。
-3. **合并与发布**：CI 全部通过后通过 Pull Request 合并至 `master`；发布 GitHub Release 时自动触发 `.github/workflows/release.yml`（跨平台二进制 + `checksums.txt`）与 `.github/workflows/docker-release.yaml`（`linux/amd64` + `linux/arm64` 多架构容器镜像）。
+3. **合并与发布**：CI 全部通过后通过 Pull Request 合并至 `master`；开启 `git_commit_policy.enabled` 后，`git_workflow(action="tag_create")` 与 `forge_workflow(action="create_release")` 会在打 Tag/发版前自动拦截残留的 `docs/design/*.md`（`block_release_with_design_docs`）以及全仓孤儿双语文档或顶部缺失/损坏的语言切换链接。发布 GitHub Release 时自动触发 `.github/workflows/release.yml`（跨平台二进制 + `checksums.txt`）与 `.github/workflows/docker-release.yaml`（`linux/amd64` + `linux/arm64` 多架构容器镜像）。
 
 ## 许可证
 
