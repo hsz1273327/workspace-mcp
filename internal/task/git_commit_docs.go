@@ -283,12 +283,17 @@ func (w *cappedPrefixWriter) Write(p []byte) (int, error) {
 }
 
 func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]string, error) {
+	_, broken, err := inspectTopRelativeMarkdownLinks(src, relPath)
+	return broken, err
+}
+
+func inspectTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]string, []string, error) {
 	data, exists, err := src.ReadPrefix(relPath, 64*1024)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if !exists {
-		return nil, nil
+		return nil, nil, nil
 	}
 
 	scanner := bufio.NewScanner(bytes.NewReader(data))
@@ -301,6 +306,7 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 	}
 	scanner.Buffer(make([]byte, 0, maxTok), maxTok)
 	dir := path.Dir(relPath)
+	var validTargets []string
 	var broken []string
 	lineNum := 0
 	for scanner.Scan() && lineNum < bilingualLinkScanLines {
@@ -342,17 +348,19 @@ func checkTopRelativeMarkdownLinks(src commitDocSource, relPath string) ([]strin
 			}
 			exists, existsErr := src.Exists(resolved)
 			if existsErr != nil {
-				return nil, fmt.Errorf("check link target %q in %s: %w", rawTarget, relPath, existsErr)
+				return nil, nil, fmt.Errorf("check link target %q in %s: %w", rawTarget, relPath, existsErr)
 			}
 			if !exists {
 				broken = append(broken, rawTarget)
+			} else {
+				validTargets = append(validTargets, resolved)
 			}
 		}
 	}
 	if err := scanner.Err(); err != nil {
-		return nil, fmt.Errorf("scan markdown links in %s: %w", relPath, err)
+		return nil, nil, fmt.Errorf("scan markdown links in %s: %w", relPath, err)
 	}
-	return broken, nil
+	return validTargets, broken, nil
 }
 
 // extractMarkdownLinkTargets extracts CommonMark inline link destinations on a

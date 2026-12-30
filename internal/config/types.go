@@ -243,32 +243,34 @@ type ProjectOverride struct {
 // GitCommitPolicyConfig configures the control-plane pre-commit policy gate
 // evaluated before `run_control_cli(cli="git", args=["commit", ...])`.
 type GitCommitPolicyConfig struct {
-	Enabled                 bool                              `json:"enabled"`
-	RequireBilingualParity  *bool                             `json:"require_bilingual_parity,omitempty"`
-	CheckBilingualLinks     *bool                             `json:"check_bilingual_links,omitempty"`
-	EnforceDocBranchOnly    *bool                             `json:"enforce_doc_branch_only,omitempty"`
-	EnforceDesignBranchOnly *bool                             `json:"enforce_design_branch_only,omitempty"`
-	DesignDocMaxBytes       *int64                            `json:"design_doc_max_bytes,omitempty"`
-	AllowedBranchPrefixes   []string                          `json:"allowed_branch_prefixes,omitempty"`
-	PublicSurfaceGlobs      []string                          `json:"public_surface_globs,omitempty"`
-	DocGlobs                []string                          `json:"doc_globs,omitempty"`
-	DocsReviewedTrailer     string                            `json:"docs_reviewed_trailer,omitempty"`
-	Projects                map[string]GitCommitProjectPolicy `json:"projects,omitempty"`
+	Enabled                    bool                              `json:"enabled"`
+	RequireBilingualParity     *bool                             `json:"require_bilingual_parity,omitempty"`
+	CheckBilingualLinks        *bool                             `json:"check_bilingual_links,omitempty"`
+	EnforceDocBranchOnly       *bool                             `json:"enforce_doc_branch_only,omitempty"`
+	EnforceDesignBranchOnly    *bool                             `json:"enforce_design_branch_only,omitempty"`
+	BlockReleaseWithDesignDocs *bool                             `json:"block_release_with_design_docs,omitempty"`
+	DesignDocMaxBytes          *int64                            `json:"design_doc_max_bytes,omitempty"`
+	AllowedBranchPrefixes      []string                          `json:"allowed_branch_prefixes,omitempty"`
+	PublicSurfaceGlobs         []string                          `json:"public_surface_globs,omitempty"`
+	DocGlobs                   []string                          `json:"doc_globs,omitempty"`
+	DocsReviewedTrailer        string                            `json:"docs_reviewed_trailer,omitempty"`
+	Projects                   map[string]GitCommitProjectPolicy `json:"projects,omitempty"`
 }
 
 // GitCommitProjectPolicy overrides git_commit_policy settings for a specific
 // repository (<host>/<owner>/<repo>) or host/org prefix.
 type GitCommitProjectPolicy struct {
-	Enabled                 *bool    `json:"enabled,omitempty"`
-	RequireBilingualParity  *bool    `json:"require_bilingual_parity,omitempty"`
-	CheckBilingualLinks     *bool    `json:"check_bilingual_links,omitempty"`
-	EnforceDocBranchOnly    *bool    `json:"enforce_doc_branch_only,omitempty"`
-	EnforceDesignBranchOnly *bool    `json:"enforce_design_branch_only,omitempty"`
-	DesignDocMaxBytes       *int64   `json:"design_doc_max_bytes,omitempty"`
-	AllowedBranchPrefixes   []string `json:"allowed_branch_prefixes,omitempty"`
-	PublicSurfaceGlobs      []string `json:"public_surface_globs,omitempty"`
-	DocGlobs                []string `json:"doc_globs,omitempty"`
-	DocsReviewedTrailer     string   `json:"docs_reviewed_trailer,omitempty"`
+	Enabled                    *bool    `json:"enabled,omitempty"`
+	RequireBilingualParity     *bool    `json:"require_bilingual_parity,omitempty"`
+	CheckBilingualLinks        *bool    `json:"check_bilingual_links,omitempty"`
+	EnforceDocBranchOnly       *bool    `json:"enforce_doc_branch_only,omitempty"`
+	EnforceDesignBranchOnly    *bool    `json:"enforce_design_branch_only,omitempty"`
+	BlockReleaseWithDesignDocs *bool    `json:"block_release_with_design_docs,omitempty"`
+	DesignDocMaxBytes          *int64   `json:"design_doc_max_bytes,omitempty"`
+	AllowedBranchPrefixes      []string `json:"allowed_branch_prefixes,omitempty"`
+	PublicSurfaceGlobs         []string `json:"public_surface_globs,omitempty"`
+	DocGlobs                   []string `json:"doc_globs,omitempty"`
+	DocsReviewedTrailer        string   `json:"docs_reviewed_trailer,omitempty"`
 }
 
 // ForgeWorkflowConfig configures the unified forge_workflow tool and optional

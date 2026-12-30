@@ -323,14 +323,16 @@ execution:
     #   2) 被修改双语文档顶部语言切换相对链接存在性
     #   3) doc/* 与 design/* 分支禁止暂存非文档源码文件（enforce_doc_branch_only / enforce_design_branch_only）
     #   4) docs/design/*.md 超过 design_doc_max_bytes（默认 25600 字节 / 25 KiB，0 关闭）时输出非阻塞 warnings 膨胀提示
-    #   5) 可选分支前缀白名单（allowed_branch_prefixes）
-    #   6) 公开面路径代码-文档对齐门禁（触碰 public_surface_globs 且无文档改动时，须附带 Docs-Reviewed: no-change）
+    #   5) 打 Tag（git_workflow tag_create）与发布（forge_workflow create_release，含 dry_run）前拦截目标树残留 docs/design/*.md（block_release_with_design_docs）并全量校验双语文档配对与顶部切换链接
+    #   6) 可选分支前缀白名单（allowed_branch_prefixes）
+    #   7) 公开面路径代码-文档对齐门禁（触碰 public_surface_globs 且无文档改动时，须附带 Docs-Reviewed: no-change）
     git_commit_policy:
       enabled: false
       # require_bilingual_parity: true
       # check_bilingual_links: true
       # enforce_doc_branch_only: true
       # enforce_design_branch_only: true
+      # block_release_with_design_docs: true
       # design_doc_max_bytes: 25600
       # allowed_branch_prefixes: ["design/", "feature/", "fix/", "review/", "doc/"]
       # public_surface_globs: ["internal/config/**", "internal/mcp/**", "Dockerfile", "docker-compose*.yml"]

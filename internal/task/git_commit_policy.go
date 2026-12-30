@@ -32,44 +32,47 @@ var defaultCommitDocGlobs = []string{
 
 // GitCommitPolicy configures control-plane pre-commit static checks for run_control_cli(git commit).
 type GitCommitPolicy struct {
-	Enabled                 bool
-	RequireBilingualParity  *bool
-	CheckBilingualLinks     *bool
-	EnforceDocBranchOnly    *bool
-	EnforceDesignBranchOnly *bool
-	DesignDocMaxBytes       *int64
-	AllowedBranchPrefixes   []string
-	PublicSurfaceGlobs      []string
-	DocGlobs                []string
-	DocsReviewedTrailer     string
-	Projects                map[string]GitCommitProjectPolicy
+	Enabled                    bool
+	RequireBilingualParity     *bool
+	CheckBilingualLinks        *bool
+	EnforceDocBranchOnly       *bool
+	EnforceDesignBranchOnly    *bool
+	BlockReleaseWithDesignDocs *bool
+	DesignDocMaxBytes          *int64
+	AllowedBranchPrefixes      []string
+	PublicSurfaceGlobs         []string
+	DocGlobs                   []string
+	DocsReviewedTrailer        string
+	Projects                   map[string]GitCommitProjectPolicy
 }
 
 // GitCommitProjectPolicy overrides GitCommitPolicy for a specific repository or prefix.
 type GitCommitProjectPolicy struct {
-	Enabled                 *bool
-	RequireBilingualParity  *bool
-	CheckBilingualLinks     *bool
-	EnforceDocBranchOnly    *bool
-	EnforceDesignBranchOnly *bool
-	DesignDocMaxBytes       *int64
-	AllowedBranchPrefixes   []string
-	PublicSurfaceGlobs      []string
-	DocGlobs                []string
-	DocsReviewedTrailer     string
+	Enabled                    *bool
+	RequireBilingualParity     *bool
+	CheckBilingualLinks        *bool
+	EnforceDocBranchOnly       *bool
+	EnforceDesignBranchOnly    *bool
+	BlockReleaseWithDesignDocs *bool
+	DesignDocMaxBytes          *int64
+	AllowedBranchPrefixes      []string
+	PublicSurfaceGlobs         []string
+	DocGlobs                   []string
+	DocsReviewedTrailer        string
 }
 
 type effectiveGitCommitPolicy struct {
-	enabled                 bool
-	requireBilingualParity  bool
-	checkBilingualLinks     bool
-	enforceDocBranchOnly    bool
-	enforceDesignBranchOnly bool
-	designDocMaxBytes       int64
-	allowedBranchPrefixes   []string
-	publicSurfaceGlobs      []string
-	docGlobs                []string
-	docsReviewedTrailer     string
+	enabled                    bool
+	requireBilingualParity     bool
+	checkBilingualLinks        bool
+	enforceDocBranchOnly       bool
+	enforceDesignBranchOnly    bool
+	blockReleaseWithDesignDocs bool
+	designDocMaxBytes          int64
+	allowedBranchPrefixes      []string
+	publicSurfaceGlobs         []string
+	docGlobs                   []string
+	docsReviewedTrailer        string
 }
 
 func resolveEffectiveGitCommitPolicy(policy GitCommitPolicy, project string) effectiveGitCommitPolicy {
@@ -87,16 +90,17 @@ func resolveEffectiveGitCommitPolicy(policy GitCommitPolicy, project string) eff
 	}
 
 	eff := effectiveGitCommitPolicy{
-		enabled:                 policy.Enabled,
-		requireBilingualParity:  boolOrDefault(policy.RequireBilingualParity, true),
-		checkBilingualLinks:     boolOrDefault(policy.CheckBilingualLinks, true),
-		enforceDocBranchOnly:    boolOrDefault(policy.EnforceDocBranchOnly, true),
-		enforceDesignBranchOnly: boolOrDefault(policy.EnforceDesignBranchOnly, true),
-		designDocMaxBytes:       int64OrDefault(policy.DesignDocMaxBytes, defaultDesignDocMaxBytes),
-		allowedBranchPrefixes:   append([]string(nil), policy.AllowedBranchPrefixes...),
-		publicSurfaceGlobs:      append([]string(nil), policy.PublicSurfaceGlobs...),
-		docGlobs:                append([]string(nil), policy.DocGlobs...),
-		docsReviewedTrailer:     strings.TrimSpace(policy.DocsReviewedTrailer),
+		enabled:                    policy.Enabled,
+		requireBilingualParity:     boolOrDefault(policy.RequireBilingualParity, true),
+		checkBilingualLinks:        boolOrDefault(policy.CheckBilingualLinks, true),
+		enforceDocBranchOnly:       boolOrDefault(policy.EnforceDocBranchOnly, true),
+		enforceDesignBranchOnly:    boolOrDefault(policy.EnforceDesignBranchOnly, true),
+		blockReleaseWithDesignDocs: boolOrDefault(policy.BlockReleaseWithDesignDocs, true),
+		designDocMaxBytes:          int64OrDefault(policy.DesignDocMaxBytes, defaultDesignDocMaxBytes),
+		allowedBranchPrefixes:      append([]string(nil), policy.AllowedBranchPrefixes...),
+		publicSurfaceGlobs:         append([]string(nil), policy.PublicSurfaceGlobs...),
+		docGlobs:                   append([]string(nil), policy.DocGlobs...),
+		docsReviewedTrailer:        strings.TrimSpace(policy.DocsReviewedTrailer),
 	}
 
 	// Longest-prefix match in policy.Projects.
@@ -131,6 +135,9 @@ func resolveEffectiveGitCommitPolicy(policy GitCommitPolicy, project string) eff
 		}
 		if bestOverride.EnforceDesignBranchOnly != nil {
 			eff.enforceDesignBranchOnly = *bestOverride.EnforceDesignBranchOnly
+		}
+		if bestOverride.BlockReleaseWithDesignDocs != nil {
+			eff.blockReleaseWithDesignDocs = *bestOverride.BlockReleaseWithDesignDocs
 		}
 		if bestOverride.DesignDocMaxBytes != nil {
 			eff.designDocMaxBytes = *bestOverride.DesignDocMaxBytes
@@ -568,8 +575,7 @@ func checkDesignDocSizeWarnings(docSrc *gitIndexDocSource, stagedFiles []string,
 	}
 	var warnings []string
 	for _, f := range stagedFiles {
-		slashed := filepath.ToSlash(f)
-		if !strings.HasPrefix(slashed, "docs/design/") || !strings.HasSuffix(strings.ToLower(slashed), ".md") {
+		if !isDesignDocPath(f) {
 			continue
 		}
 		size, exists, err := docSrc.Size(f)

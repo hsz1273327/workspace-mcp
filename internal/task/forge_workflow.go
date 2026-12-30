@@ -465,8 +465,12 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 	if err := validateSafeSingleLineArg(tgt, "target"); err != nil {
 		return nil, err
 	}
-	//Why: Validate tag/title/target before dry-run return so dry_run previews match the
-	// exact single-line CLI validation enforced on publish.
+	//Why: Validate tag/title/target and control-plane release policy before dry-run return
+	// so dry_run previews catch leftover docs/design/*.md or broken bilingual docs early.
+	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
+	if err := m.evaluateGitReleasePolicy(ctx, repoRoot, resolvedDir, project, tgt, tag); err != nil {
+		return nil, err
+	}
 	if req.DryRun {
 		return &ForgeWorkflowResult{
 			Action:       "create_release",

@@ -686,31 +686,33 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 
 func buildTaskGitCommitPolicy(cfg config.GitCommitPolicyConfig) task.GitCommitPolicy {
 	out := task.GitCommitPolicy{
-		Enabled:                 cfg.Enabled,
-		RequireBilingualParity:  cfg.RequireBilingualParity,
-		CheckBilingualLinks:     cfg.CheckBilingualLinks,
-		EnforceDocBranchOnly:    cfg.EnforceDocBranchOnly,
-		EnforceDesignBranchOnly: cfg.EnforceDesignBranchOnly,
-		DesignDocMaxBytes:       cfg.DesignDocMaxBytes,
-		AllowedBranchPrefixes:   cfg.AllowedBranchPrefixes,
-		PublicSurfaceGlobs:      cfg.PublicSurfaceGlobs,
-		DocGlobs:                cfg.DocGlobs,
-		DocsReviewedTrailer:     cfg.DocsReviewedTrailer,
+		Enabled:                    cfg.Enabled,
+		RequireBilingualParity:     cfg.RequireBilingualParity,
+		CheckBilingualLinks:        cfg.CheckBilingualLinks,
+		EnforceDocBranchOnly:       cfg.EnforceDocBranchOnly,
+		EnforceDesignBranchOnly:    cfg.EnforceDesignBranchOnly,
+		BlockReleaseWithDesignDocs: cfg.BlockReleaseWithDesignDocs,
+		DesignDocMaxBytes:          cfg.DesignDocMaxBytes,
+		AllowedBranchPrefixes:      cfg.AllowedBranchPrefixes,
+		PublicSurfaceGlobs:         cfg.PublicSurfaceGlobs,
+		DocGlobs:                   cfg.DocGlobs,
+		DocsReviewedTrailer:        cfg.DocsReviewedTrailer,
 	}
 	if len(cfg.Projects) > 0 {
 		out.Projects = make(map[string]task.GitCommitProjectPolicy, len(cfg.Projects))
 		for k, v := range cfg.Projects {
 			out.Projects[k] = task.GitCommitProjectPolicy{
-				Enabled:                 v.Enabled,
-				RequireBilingualParity:  v.RequireBilingualParity,
-				CheckBilingualLinks:     v.CheckBilingualLinks,
-				EnforceDocBranchOnly:    v.EnforceDocBranchOnly,
-				EnforceDesignBranchOnly: v.EnforceDesignBranchOnly,
-				DesignDocMaxBytes:       v.DesignDocMaxBytes,
-				AllowedBranchPrefixes:   v.AllowedBranchPrefixes,
-				PublicSurfaceGlobs:      v.PublicSurfaceGlobs,
-				DocGlobs:                v.DocGlobs,
-				DocsReviewedTrailer:     v.DocsReviewedTrailer,
+				Enabled:                    v.Enabled,
+				RequireBilingualParity:     v.RequireBilingualParity,
+				CheckBilingualLinks:        v.CheckBilingualLinks,
+				EnforceDocBranchOnly:       v.EnforceDocBranchOnly,
+				EnforceDesignBranchOnly:    v.EnforceDesignBranchOnly,
+				BlockReleaseWithDesignDocs: v.BlockReleaseWithDesignDocs,
+				DesignDocMaxBytes:          v.DesignDocMaxBytes,
+				AllowedBranchPrefixes:      v.AllowedBranchPrefixes,
+				PublicSurfaceGlobs:         v.PublicSurfaceGlobs,
+				DocGlobs:                   v.DocGlobs,
+				DocsReviewedTrailer:        v.DocsReviewedTrailer,
 			}
 		}
 	}
