@@ -117,7 +117,7 @@ func (s *rootDocSource) Exists(relPath string) (bool, error) {
 		// distinguish genuine directories (ignored as non-doc entries to match index/ref
 		// sources) while keeping FIFOs, symlinks, and invalid paths fail-closed.
 		if errors.Is(err, security.ErrPathInvalidInput) {
-			if _, dirErr := security.ReadDirNamesInRoot(s.root, relPath, true, 1); dirErr == nil || strings.Contains(dirErr.Error(), "exceeds max entries") {
+			if _, dirErr := security.ReadDirNamesInRoot(s.root, relPath, true, 1); dirErr == nil || errors.Is(dirErr, security.ErrDirEntryLimitExceeded) {
 				return false, nil
 			}
 		}
@@ -214,12 +214,26 @@ func (s *rootDocSource) readDirCached(dir string) (map[string][]dirMatchEntry, e
 	}
 	names, err := security.ReadDirNamesInRoot(s.root, dir, true, maxDocDirEntries)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, security.ErrPathInvalidInput) {
+		if errors.Is(err, os.ErrNotExist) {
 			if s.dirEntries == nil {
 				s.dirEntries = make(map[string]map[string][]dirMatchEntry)
 			}
 			s.dirEntries[dir] = nil
 			return nil, nil
+		}
+		//Why: ReadDirNamesInRoot maps ENOTDIR to ErrPathInvalidInput for both colliding
+		// regular files (e.g. a regular file named "Docs" alongside "docs/") and special
+		// files such as FIFOs. Only ignore confirmed regular-file collisions; keep FIFOs,
+		// sockets, devices, and invalid paths fail-closed.
+		if errors.Is(err, security.ErrPathInvalidInput) {
+			if f, openErr := s.openSafe(dir); openErr == nil {
+				_ = f.Close()
+				if s.dirEntries == nil {
+					s.dirEntries = make(map[string]map[string][]dirMatchEntry)
+				}
+				s.dirEntries[dir] = nil
+				return nil, nil
+			}
 		}
 		return nil, err
 	}
@@ -301,9 +315,16 @@ func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
 	return args
 }
 
+func (s *gitIndexDocSource) checkCtx() error {
+	if s.ctx != nil {
+		return s.ctx.Err()
+	}
+	return nil
+}
+
 func (s *gitIndexDocSource) openRepo() (*gogit.Repository, error) {
-	if s.ctx != nil && s.ctx.Err() != nil {
-		return nil, s.ctx.Err()
+	if err := s.checkCtx(); err != nil {
+		return nil, err
 	}
 	if s.repo != nil {
 		return s.repo, nil
@@ -317,6 +338,9 @@ func (s *gitIndexDocSource) openRepo() (*gogit.Repository, error) {
 }
 
 func (s *gitIndexDocSource) loadIndex() error {
+	if err := s.checkCtx(); err != nil {
+		return err
+	}
 	if s.indexExact != nil {
 		return nil
 	}
@@ -334,6 +358,9 @@ func (s *gitIndexDocSource) loadIndex() error {
 	exact := make(map[string]*index.Entry, len(idx.Entries))
 	lower := make(map[string][]*index.Entry, len(idx.Entries))
 	for _, entry := range idx.Entries {
+		if err := s.checkCtx(); err != nil {
+			return err
+		}
 		//Why: Match stage-0 regular-file blobs (100644/100755) only so symlinks (120000),
 		// gitlinks (160000), and unmerged conflict stages (1..3) never satisfy doc checks.
 		// Note: go-git's index.Merged constant is erroneously 1, whereas stage-0 entries
@@ -357,6 +384,9 @@ func (s *gitIndexDocSource) loadIndex() error {
 }
 
 func (s *gitIndexDocSource) loadRefTree() (*object.Tree, error) {
+	if err := s.checkCtx(); err != nil {
+		return nil, err
+	}
 	if s.refTree != nil {
 		return s.refTree, nil
 	}
@@ -418,6 +448,9 @@ func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
 }
 
 func (s *gitIndexDocSource) Size(relPath string) (int64, bool, error) {
+	if err := s.checkCtx(); err != nil {
+		return 0, false, err
+	}
 	if _, ok := s.worktreeOverrides[relPath]; ok {
 		return (&rootDocSource{root: s.root}).Size(relPath)
 	}
@@ -433,6 +466,9 @@ func (s *gitIndexDocSource) Size(relPath string) (int64, bool, error) {
 }
 
 func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
+	if err := s.checkCtx(); err != nil {
+		return nil, false, err
+	}
 	if _, ok := s.worktreeOverrides[relPath]; ok {
 		return (&rootDocSource{root: s.root}).ReadPrefix(relPath, maxBytes)
 	}
@@ -448,6 +484,9 @@ func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, 
 }
 
 func (s *gitIndexDocSource) readRefDirCached(dir string) (map[string][]dirMatchEntry, error) {
+	if err := s.checkCtx(); err != nil {
+		return nil, err
+	}
 	if m, cached := s.dirPaths[dir]; cached {
 		return m, nil
 	}

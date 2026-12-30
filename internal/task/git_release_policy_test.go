@@ -2,6 +2,7 @@ package task
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -1073,5 +1074,57 @@ func TestFindSiblingsCaseInsensitiveNonASCIIParity(t *testing.T) {
 	}
 	if !slices.Equal(idxMatches, refMatches) || !slices.Equal(idxMatches, wtMatches) {
 		t.Fatalf("expected identical ASCII-only case folding across index/ref/worktree, got idx=%v ref=%v wt=%v", idxMatches, refMatches, wtMatches)
+	}
+}
+
+func TestGoGitDocSourcesHonorContextCancellation(t *testing.T) {
+	repoDir := filepath.Join(t.TempDir(), "github.com", "o", "r")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	initReleasePolicyRepo(t, repoDir)
+	mustWriteRepoFile(t, repoDir, "docs/guide.md", []byte("[中文](guide.zh-CN.md)\n# Guide\n"))
+	mustWriteRepoFile(t, repoDir, "docs/guide.zh-CN.md", []byte("[English](guide.md)\n# 指南\n"))
+	mustStageGit(t, repoDir, "add", "-A")
+	mustStageGit(t, repoDir, "commit", "-m", "add bilingual docs")
+	headOut, err := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("rev-parse HEAD: %v", err)
+	}
+	headOID := strings.TrimSpace(string(headOut))
+	cmdEnv := sanitizedTestEnv()
+
+	// 1. Pre-warmed index and ref sources honor subsequent context cancellation.
+	ctx, cancel := context.WithCancel(context.Background())
+	idxSrc := &gitIndexDocSource{ctx: ctx, repoRoot: repoDir, resolvedDir: repoDir, cmdEnv: cmdEnv}
+	if _, _, err := idxSrc.ReadPrefix("docs/guide.md", 64); err != nil {
+		t.Fatalf("warm index ReadPrefix: %v", err)
+	}
+	refSrc := &gitIndexDocSource{ctx: ctx, repoRoot: repoDir, resolvedDir: repoDir, refPrefix: "HEAD", cmdEnv: cmdEnv}
+	if _, err := refSrc.FindSiblingsCaseInsensitive("docs/guide.zh-CN.md"); err != nil {
+		t.Fatalf("warm ref FindSiblingsCaseInsensitive: %v", err)
+	}
+	cancel()
+	if _, _, err := idxSrc.Size("docs/guide.md"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from cached index Size, got %v", err)
+	}
+	if _, _, err := idxSrc.ReadPrefix("docs/guide.md", 64); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from cached index ReadPrefix, got %v", err)
+	}
+	if _, err := refSrc.FindSiblingsCaseInsensitive("docs/guide.zh-CN.md"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from cached ref FindSiblingsCaseInsensitive, got %v", err)
+	}
+
+	// 2. checkReleaseBilingualDocs honors canceled context.
+	treeFiles, treeOIDs, err := listGitTreeFiles(context.Background(), repoDir, repoDir, cmdEnv, headOID)
+	if err != nil {
+		t.Fatalf("listGitTreeFiles: %v", err)
+	}
+	eff := effectiveGitCommitPolicy{
+		requireBilingualParity: true,
+		checkBilingualLinks:    true,
+	}
+	if err := checkReleaseBilingualDocs(ctx, repoDir, repoDir, cmdEnv, "HEAD", headOID, treeFiles, treeOIDs, eff); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from checkReleaseBilingualDocs, got %v", err)
 	}
 }

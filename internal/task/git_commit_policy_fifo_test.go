@@ -27,6 +27,9 @@ func TestGitCommitPolicyRejectsFIFOAndSymlink(t *testing.T) {
 	if err := syscall.Mkfifo(filepath.Join(dir, "docs"), 0o600); err != nil {
 		t.Fatalf("mkfifo docs parent: %v", err)
 	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "exceeds max entries.fifo"), 0o600); err != nil {
+		t.Fatalf("mkfifo sentinel-substring: %v", err)
+	}
 	root, err := security.OpenSafeRoot(dir)
 	if err != nil {
 		t.Fatalf("OpenSafeRoot: %v", err)
@@ -43,6 +46,9 @@ func TestGitCommitPolicyRejectsFIFOAndSymlink(t *testing.T) {
 		if exists, err := src.Exists("msg.fifo"); err == nil || exists {
 			t.Errorf("rootDocSource.Exists(fifo) = (%v, %v), want (false, non-nil error)", exists, err)
 		}
+		if exists, err := src.Exists("exceeds max entries.fifo"); err == nil || exists {
+			t.Errorf("rootDocSource.Exists(sentinel-substring fifo) = (%v, %v), want (false, non-nil error)", exists, err)
+		}
 		if exists, err := src.Exists("missing.md"); err != nil || exists {
 			t.Errorf("rootDocSource.Exists(missing) = (%v, %v), want (false, nil)", exists, err)
 		}
@@ -56,6 +62,14 @@ func TestGitCommitPolicyRejectsFIFOAndSymlink(t *testing.T) {
 		}
 		if err := checkBilingualDocsOnFiles(dir, []string{"docs/guide.md"}, policy, "test/proj"); err == nil {
 			t.Errorf("checkBilingualDocsOnFiles expected fail-closed error on FIFO docs parent, got nil")
+		}
+		checkLinks := false
+		policyNoLinks := GitCommitPolicy{RequireBilingualParity: &requireParity, CheckBilingualLinks: &checkLinks}
+		if err := checkBilingualDocsOnFiles(dir, []string{"docs/guide.md"}, policyNoLinks, "test/proj"); err == nil {
+			t.Errorf("checkBilingualDocsOnFiles(check_bilingual_links=false) expected fail-closed error on FIFO docs parent, got nil")
+		}
+		if _, err := src.FindSiblingsCaseInsensitive("docs/guide.zh-CN.md"); err == nil {
+			t.Errorf("rootDocSource.FindSiblingsCaseInsensitive expected fail-closed error on FIFO docs parent, got nil")
 		}
 	}()
 

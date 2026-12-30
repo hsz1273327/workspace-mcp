@@ -478,16 +478,23 @@ func listGitTreeFiles(ctx context.Context, repoRoot, _ string, _ []string, commi
 // gitTreeDocSource reads regular-file blob prefixes directly in-process via go-git using
 // the pre-enumerated O(1) regular-file OID map (zero git subprocess spawns per file).
 type gitTreeDocSource struct {
+	ctx      context.Context
 	repo     *gogit.Repository
 	treeOIDs map[string]string
 }
 
 func (s *gitTreeDocSource) Exists(relPath string) (bool, error) {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return false, s.ctx.Err()
+	}
 	_, ok := s.treeOIDs[relPath]
 	return ok, nil
 }
 
 func (s *gitTreeDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return nil, false, s.ctx.Err()
+	}
 	oid, ok := s.treeOIDs[relPath]
 	if !ok {
 		return nil, false, nil
@@ -520,9 +527,15 @@ func bilingualRequiredBase(relPath string) (string, bool) {
 }
 
 func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, displayRef, commitOID string, treeFiles []string, treeOIDs map[string]string, eff effectiveGitCommitPolicy) error {
+	if ctx != nil && ctx.Err() != nil {
+		return ctx.Err()
+	}
 	lowerTreeMap := make(map[string]string, len(treeFiles))
 	var bilingualDocs []string
 	for _, f := range treeFiles {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
+		}
 		lowerTreeMap[strings.ToLower(f)] = f
 		//Why: Milestone contracts under docs/design/*.md are internal single-language specs
 		// governed by block_release_with_design_docs rather than bilingual user-facing docs.
@@ -535,6 +548,9 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 	if eff.requireBilingualParity {
 		var missing []string
 		for _, f := range bilingualDocs {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
 			if base, ok := bilingualRequiredBase(f); ok {
 				if _, exists := lowerTreeMap[strings.ToLower(base)]; !exists {
 					missing = append(missing, fmt.Sprintf("%s (missing paired base %s)", f, base))
@@ -555,12 +571,16 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 			return fmt.Errorf("git release policy gate: open repo for ref %q: %w", displayRef, err)
 		}
 		treeSrc := &gitTreeDocSource{
+			ctx:      ctx,
 			repo:     repo,
 			treeOIDs: treeOIDs,
 		}
 		var broken []string
 		var missingSwitchers []string
 		for _, f := range bilingualDocs {
+			if ctx != nil && ctx.Err() != nil {
+				return ctx.Err()
+			}
 			validTargets, badLinks, err := inspectTopRelativeMarkdownLinks(treeSrc, f)
 			if err != nil {
 				return fmt.Errorf("git release policy gate: check links in %q: %w", f, err)

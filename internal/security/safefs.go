@@ -13,6 +13,10 @@ import (
 // ErrFileTooLarge is returned by ReadFileInRoot when a file exceeds SafeOpenOptions.MaxBytes.
 var ErrFileTooLarge = errors.New("file exceeds maximum allowed size")
 
+// ErrDirEntryLimitExceeded is returned by ReadDirNamesInRoot when a directory exceeds maxEntries.
+// Why: Typed sentinel lets callers distinguish entry-cap hits from non-directory ENOTDIR errors without fragile string matching.
+var ErrDirEntryLimitExceeded = errors.New("directory exceeds maximum allowed entries")
+
 // SafeOpenOptions configures security invariants enforced when opening or reading
 // a repository-relative file through SafeRoot.
 type SafeOpenOptions struct {
@@ -99,7 +103,7 @@ func ReadDirNamesInRoot(root *SafeRoot, relDir string, denyGitMetadata bool, max
 			return nil, readErr
 		}
 		if len(names) > maxEntries {
-			return nil, fmt.Errorf("safefs: directory %q exceeds max entries (%d)", relDir, maxEntries)
+			return nil, fmt.Errorf("safefs: directory %q %w (%d)", relDir, ErrDirEntryLimitExceeded, maxEntries)
 		}
 		return names, nil
 	}
