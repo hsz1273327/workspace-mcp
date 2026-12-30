@@ -236,6 +236,9 @@ func applyRuntimeExecCredentialsEnvOverrides(cfg *Config, lookup EnvLookup) erro
 	if err := overrideBool(lookup, "WORKSPACE_MCP_WORKFLOW_GUIDANCE_ENABLED", &cfg.Execution.WorkflowGuidance.Enabled); err != nil {
 		return err
 	}
+	if err := overrideInt(lookup, "WORKSPACE_MCP_WORKFLOW_GUIDANCE_REVIEW_LESSON_REMINDER_INTERVAL", &cfg.Execution.WorkflowGuidance.ReviewLessonReminderInterval); err != nil {
+		return err
+	}
 	overrideString(lookup, "WORKSPACE_MCP_SANDBOX_MODE", &cfg.Execution.Sandbox.Mode)
 	if err := overrideCSV(lookup, "WORKSPACE_MCP_SANDBOX_EXTRA_RO_PATHS", &cfg.Execution.Sandbox.ExtraROPaths); err != nil {
 		return err

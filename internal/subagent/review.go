@@ -127,6 +127,7 @@ type PreparedReview struct {
 	Focus             string
 	Template          string
 	Isolated          bool
+	BranchName        string
 	BranchPhase       workflow.BranchPhase
 	ChangeSummary     string
 	DiffPatch         string
@@ -299,7 +300,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		diffCancel()
 	}
 
-	branchPhase := e.detectReviewBranchPhase(ctx, repoRoot, opts.Git, headRef)
+	branchName, branchPhase := e.detectReviewBranch(ctx, repoRoot, opts.Git, headRef)
 
 	template := reviewPromptTemplateForMode(mode, e.diffReviewPrompt, e.fullReviewPrompt)
 	prompt := BuildReviewPrompt(ReviewPromptInput{
@@ -335,6 +336,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		Focus:             strings.TrimSpace(opts.Focus),
 		Template:          template,
 		Isolated:          isolated,
+		BranchName:        branchName,
 		BranchPhase:       branchPhase,
 		ChangeSummary:     summary,
 		DiffPatch:         diffPatch,
@@ -343,25 +345,27 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 	}, nil
 }
 
-// detectReviewBranchPhase resolves the workflow BranchPhase for the reviewed
-// branch. Explicit branch refs (other than empty/"HEAD") are classified directly
-// via workflow.ClassifyBranchRef; otherwise the active checked-out branch in
-// repoRoot is queried via `git symbolic-ref`.
+// detectReviewBranch resolves the canonical branch name and workflow BranchPhase
+// for the reviewed branch. Explicit branch refs (other than empty/"HEAD") are
+// normalized directly via workflow.NormalizeBranchRef; otherwise the active
+// checked-out branch in repoRoot is queried via `git symbolic-ref`.
 // Why: Classify by branch prefix (not file extensions) so design/, feature/,
-// fix/, and review/ phases share one extensible foundation, and fail closed to
-// PhaseUnknown on detached HEAD, raw SHAs, or git errors.
-func (e *Engine) detectReviewBranchPhase(ctx context.Context, repoRoot string, gitHelper GitCommandHelper, headRef string) workflow.BranchPhase {
+// fix/, review/, doc/, and assets/ phases share one extensible foundation, and
+// fail closed to ("", PhaseUnknown) on detached HEAD, raw SHAs, or git errors.
+func (e *Engine) detectReviewBranch(ctx context.Context, repoRoot string, gitHelper GitCommandHelper, headRef string) (string, workflow.BranchPhase) {
 	ref := strings.TrimSpace(headRef)
 	if ref != "" && !strings.EqualFold(ref, "HEAD") {
-		return workflow.ClassifyBranchRef(ref)
+		branch := workflow.NormalizeBranchRef(ref)
+		return branch, workflow.ClassifyBranch(branch)
 	}
 	branchCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	out, err := e.runGit(branchCtx, repoRoot, gitHelper, "symbolic-ref", "--short", "-q", "HEAD")
 	if err != nil {
-		return workflow.PhaseUnknown
+		return "", workflow.PhaseUnknown
 	}
-	return workflow.ClassifyBranchRef(out)
+	branch := workflow.NormalizeBranchRef(out)
+	return branch, workflow.ClassifyBranch(branch)
 }
 
 // ensureSafeReviewWorktreeBase pins baseRootDir via OpenSafeOSRoot and ensures dirName

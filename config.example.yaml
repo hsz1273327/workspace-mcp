@@ -352,9 +352,12 @@ execution:
   # 返回独立只读的 workflow_guidance 软护栏提示（默认关闭 false）
   # 当前已接入全部 6 类受管分支（design/、feature/、fix/、review/、doc/ 与 assets/）双动作文案（branch_create 初始化 + switch 规则）、arch/full 审查两档文案与 docs/design/*.md 发现；
   # 未匹配的分支前缀不输出 workflow_guidance
-  # 环境变量覆盖: WORKSPACE_MCP_WORKFLOW_GUIDANCE_ENABLED
+  # 环境变量覆盖: WORKSPACE_MCP_WORKFLOW_GUIDANCE_ENABLED,
+  #              WORKSPACE_MCP_WORKFLOW_GUIDANCE_REVIEW_LESSON_REMINDER_INTERVAL
   workflow_guidance:
     enabled: false
+    # 同一分支累计 diff/full 审查达到该间隔倍数时输出根因归类与经验总结软提醒（默认 4，0 表示关闭）
+    review_lesson_reminder_interval: 4
   # 控制面 DirectExecutor（run_python 及直跑模式下的 run_bash / start_bg）Linux Landlock LSM 沙箱配置（默认启用）
   sandbox:
     # 沙箱模式:
