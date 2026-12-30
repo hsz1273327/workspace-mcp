@@ -550,6 +550,15 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if _, cached := rsrc.dirEntries["docs"]; !cached {
 			t.Fatalf("expected rootDocSource to cache dirEntries for docs/")
 		}
+		// Direct gitIndexDocSource(HEAD) check: scopes ls-tree to docs/ and caches dirPaths.
+		headSrc := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir, refPrefix: "HEAD"}
+		headPaths, err := headSrc.FindSiblingsCaseInsensitive("docs/Guide.zh-CN.md")
+		if err != nil || len(headPaths) != 1 || headPaths[0] != "docs/Guide.ZH-CN.MD" {
+			t.Fatalf("expected HEAD gitIndexDocSource to find [docs/Guide.ZH-CN.MD], got (%v, %v)", headPaths, err)
+		}
+		if _, cached := headSrc.dirPaths["docs"]; !cached {
+			t.Fatalf("expected HEAD gitIndexDocSource to cache dirPaths for docs/")
+		}
 	})
 
 	t.Run("commit-policy rejects case-colliding sibling bypass and symlink parent dir", func(t *testing.T) {
