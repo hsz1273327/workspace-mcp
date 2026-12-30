@@ -483,6 +483,7 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 		ExcludeCategories: base.ExcludeCategories,
 		MinSeverity:       base.MinSeverity,
 		Focus:             focus,
+		WorkDir:           base.ReviewWorkDir,
 		ChangeSummary:     summary,
 		DiffPatch:         diffPatch,
 	})

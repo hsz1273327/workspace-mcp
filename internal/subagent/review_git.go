@@ -168,7 +168,7 @@ func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper
 		if !isolated {
 			rangeSpec = resolvedBase + "...HEAD"
 		}
-		out, err := e.runGitDiffRange(ctx, workDir, gitHelper, rangeSpec, []string{"--no-color", "--unified=3"}, paths)
+		out, err := e.runGitDiffRange(ctx, workDir, gitHelper, rangeSpec, []string{"--no-color", "--unified=3", "-M", "-C"}, paths)
 		if err != nil {
 			return "", false, fmt.Errorf("compute git diff patch: %w", err)
 		}
@@ -178,7 +178,7 @@ func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper
 	}
 
 	if !isolated {
-		diffArgs := []string{"diff", "--no-color", "--unified=3", "HEAD"}
+		diffArgs := []string{"diff", "--no-color", "--unified=3", "-M", "-C", "HEAD"}
 		if len(paths) > 0 {
 			diffArgs = append(diffArgs, "--")
 			diffArgs = append(diffArgs, paths...)
@@ -193,7 +193,7 @@ func (e *Engine) collectDiffPatch(ctx context.Context, workDir string, gitHelper
 	}
 
 	if len(sections) == 0 && resolvedBase == "" {
-		showArgs := []string{"show", "--no-color", "--format=", "--unified=3", "-n", "1", "HEAD"}
+		showArgs := []string{"show", "--no-color", "--format=", "--unified=3", "-M", "-C", "-n", "1", "HEAD"}
 		if len(paths) > 0 {
 			showArgs = append(showArgs, "--")
 			showArgs = append(showArgs, paths...)
