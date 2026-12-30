@@ -65,10 +65,16 @@ type caseInsensitiveSiblingFinder interface {
 	FindSiblingCaseInsensitive(relPath string) (string, bool, error)
 }
 
+const maxDocDirEntries = 10000
+
+type dirEntryIndex struct {
+	exact map[string]struct{}
+	lower map[string]string
+}
+
 type rootDocSource struct {
 	root       *security.SafeRoot
-	baseDir    string
-	dirEntries map[string]map[string]string
+	dirEntries map[string]dirEntryIndex
 }
 
 func (s *rootDocSource) openSafe(relPath string) (*os.File, error) {
@@ -107,40 +113,40 @@ func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool
 	return b, true, nil
 }
 
-// Why: Cache per-directory lowercase->actual entry maps so (1) repeated sibling lookups
-// stay O(1) instead of rescanning large docs/ dirs, (2) case-insensitive filesystems
-// (macOS/Windows) still report canonical on-disk casing, and (3) every matched entry is
-// still verified via SafeRoot (preserving symlink/FIFO fail-closed behavior).
+// Why: List directories exclusively through SafeRoot (O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK,
+// bounded by maxDocDirEntries) and cache exact+lower maps per dir so symlink/FIFO parent
+// dirs fail closed, repeated probes stay O(1), exact-case siblings win over case-collisions,
+// and case-insensitive filesystems still report canonical on-disk casing.
 func (s *rootDocSource) FindSiblingCaseInsensitive(relPath string) (string, bool, error) {
-	if s.baseDir == "" {
-		exists, err := s.Exists(relPath)
-		return relPath, exists, err
-	}
 	slashed := filepath.ToSlash(relPath)
-	dir := path.Dir(slashed)
-	entries, cached := s.dirEntries[dir]
+	dir, base := path.Dir(slashed), path.Base(slashed)
+	idx, cached := s.dirEntries[dir]
 	if !cached {
-		raw, err := os.ReadDir(filepath.Join(s.baseDir, filepath.FromSlash(dir)))
+		names, err := security.ReadDirNamesInRoot(s.root, dir, true, maxDocDirEntries)
 		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			return "", false, err
 		}
 		if err == nil {
-			entries = make(map[string]string, len(raw))
-			for _, e := range raw {
-				lower := strings.ToLower(e.Name())
-				if _, ok := entries[lower]; !ok {
-					entries[lower] = e.Name()
+			idx = dirEntryIndex{exact: make(map[string]struct{}, len(names)), lower: make(map[string]string, len(names))}
+			for _, name := range names {
+				idx.exact[name] = struct{}{}
+				if lower := strings.ToLower(name); idx.lower[lower] == "" {
+					idx.lower[lower] = name
 				}
 			}
 		}
 		if s.dirEntries == nil {
-			s.dirEntries = make(map[string]map[string]string)
+			s.dirEntries = make(map[string]dirEntryIndex)
 		}
-		s.dirEntries[dir] = entries
+		s.dirEntries[dir] = idx
 	}
-	actualName, ok := entries[strings.ToLower(path.Base(slashed))]
-	if !ok {
-		return "", false, nil
+	actualName := base
+	if _, ok := idx.exact[base]; !ok {
+		var found bool
+		actualName, found = idx.lower[strings.ToLower(base)]
+		if !found {
+			return "", false, nil
+		}
 	}
 	candidate := actualName
 	if dir != "." {
@@ -263,11 +269,9 @@ func (s *gitIndexDocSource) loadLowerPathMap() (map[string]string, error) {
 	if s.lowerPathsLoaded {
 		return s.lowerPaths, nil
 	}
-	var subArgs []string
+	subArgs := []string{"ls-files", "-z"}
 	if s.refPrefix != "" {
 		subArgs = []string{"ls-tree", "-r", "-z", "--name-only", s.refPrefix}
-	} else {
-		subArgs = []string{"ls-files", "-z"}
 	}
 	paths, err := gitNameOnlyListInDir(s.ctx, s.repoRoot, s.resolvedDir, s.repoRoot, s.cmdEnv, subArgs)
 	if err != nil {
@@ -276,8 +280,7 @@ func (s *gitIndexDocSource) loadLowerPathMap() (map[string]string, error) {
 	m := make(map[string]string, len(paths))
 	for _, p := range paths {
 		slashed := filepath.ToSlash(p)
-		lower := strings.ToLower(slashed)
-		if _, exists := m[lower]; !exists {
+		if lower := strings.ToLower(slashed); m[lower] == "" {
 			m[lower] = slashed
 		}
 	}
@@ -290,6 +293,9 @@ func (s *gitIndexDocSource) loadLowerPathMap() (map[string]string, error) {
 // mixed-case/lowercase sibling pairs (e.g., readme.md + readme.zh-cn.md, docs/Guide.MD +
 // docs/Guide.ZH-CN.MD) cannot bypass parity on case-sensitive repositories.
 func (s *gitIndexDocSource) FindSiblingCaseInsensitive(relPath string) (string, bool, error) {
+	if exists, err := s.Exists(relPath); err != nil || exists {
+		return relPath, exists, err
+	}
 	lowerTarget := strings.ToLower(filepath.ToSlash(relPath))
 	if len(s.worktreeOverrides) > 0 {
 		for k := range s.worktreeOverrides {
@@ -298,9 +304,6 @@ func (s *gitIndexDocSource) FindSiblingCaseInsensitive(relPath string) (string, 
 				return k, exists, err
 			}
 		}
-	}
-	if exists, err := s.Exists(relPath); err != nil || exists {
-		return relPath, exists, err
 	}
 	m, err := s.loadLowerPathMap()
 	if err != nil {
@@ -508,7 +511,7 @@ func checkBilingualDocsOnFiles(repoRoot string, files []string, policy GitCommit
 	for _, f := range files {
 		fileSet[f] = struct{}{}
 	}
-	return checkBilingualDocsWithSource(&rootDocSource{root: root, baseDir: repoRoot}, files, fileSet, eff)
+	return checkBilingualDocsWithSource(&rootDocSource{root: root}, files, fileSet, eff)
 }
 
 func checkBilingualDocsOnRef(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string, files []string, policy GitCommitPolicy, project string) error {
@@ -541,24 +544,24 @@ func findExistingSibling(src commitDocSource, sib string) (string, bool, error) 
 func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet map[string]struct{}, eff effectiveGitCommitPolicy) error {
 	// 5. Bilingual document parity check.
 	if eff.requireBilingualParity {
-		lowerFileSet := make(map[string]struct{}, len(fileSet))
-		for k := range fileSet {
-			lowerFileSet[strings.ToLower(filepath.ToSlash(k))] = struct{}{}
-		}
 		var missing []string
 		for _, f := range files {
 			siblings := bilingualSiblingCandidates(f)
 			for _, sib := range siblings {
-				if _, alreadyIncluded := lowerFileSet[strings.ToLower(filepath.ToSlash(sib))]; alreadyIncluded {
+				if _, alreadyIncluded := fileSet[sib]; alreadyIncluded {
 					continue
 				}
 				actualSib, exists, existsErr := findExistingSibling(src, sib)
 				if existsErr != nil {
 					return fmt.Errorf("git commit policy gate: inspect sibling %q: %w", sib, existsErr)
 				}
-				if exists {
-					missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, actualSib))
+				if !exists {
+					continue
 				}
+				if _, alreadyIncluded := fileSet[actualSib]; alreadyIncluded {
+					continue
+				}
+				missing = append(missing, fmt.Sprintf("%s (missing paired sibling %s)", f, actualSib))
 			}
 		}
 		if len(missing) > 0 {

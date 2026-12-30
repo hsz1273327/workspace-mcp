@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -541,13 +542,56 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 			t.Fatalf("OpenSafeRoot: %v", err)
 		}
 		defer func() { _ = root.Close() }()
-		rsrc := &rootDocSource{root: root, baseDir: repoDir}
+		rsrc := &rootDocSource{root: root}
 		gotPath, ok, err := rsrc.FindSiblingCaseInsensitive("docs/Guide.zh-CN.md")
 		if err != nil || !ok || gotPath != "docs/Guide.ZH-CN.MD" {
 			t.Fatalf("expected canonical on-disk path docs/Guide.ZH-CN.MD, got (%q, %v, %v)", gotPath, ok, err)
 		}
 		if _, cached := rsrc.dirEntries["docs"]; !cached {
 			t.Fatalf("expected rootDocSource to cache dirEntries for docs/")
+		}
+	})
+
+	t.Run("commit-policy rejects case-colliding sibling bypass and symlink parent dir", func(t *testing.T) {
+		repoDir := filepath.Join(t.TempDir(), "github.com", "org", "collision-and-symlink")
+		if err := os.MkdirAll(repoDir, 0o755); err != nil {
+			t.Fatalf("mkdir: %v", err)
+		}
+		initReleasePolicyRepo(t, repoDir)
+
+		// Case-collision scenario on case-sensitive FS: tracked docs/foo.md, docs/foo.zh-CN.md,
+		// and docs/FOO.md. Updating docs/foo.zh-CN.md + docs/FOO.md must NOT satisfy docs/foo.md.
+		mustWriteRepoFile(t, repoDir, "docs/foo.md", []byte("[中文](foo.zh-CN.md)\n# foo\n"))
+		mustWriteRepoFile(t, repoDir, "docs/foo.zh-CN.md", []byte("[English](foo.md)\n# foo zh\n"))
+		mustWriteRepoFile(t, repoDir, "docs/FOO.md", []byte("# unrelated uppercase\n"))
+		if info1, err1 := os.Stat(filepath.Join(repoDir, "docs/foo.md")); err1 == nil {
+			if info2, err2 := os.Stat(filepath.Join(repoDir, "docs/FOO.md")); err2 == nil && !os.SameFile(info1, info2) {
+				mustStageGit(t, repoDir, "add", "docs/foo.md", "docs/foo.zh-CN.md", "docs/FOO.md")
+				mustStageGit(t, repoDir, "commit", "-m", "add colliding docs")
+				if err := checkBilingualDocsOnFiles(repoDir, []string{"docs/foo.zh-CN.md", "docs/FOO.md"}, enabledPolicy, "github.com/org/collision-and-symlink"); err == nil || !strings.Contains(err.Error(), "docs/foo.md") {
+					t.Fatalf("expected case-colliding docs/FOO.md not to satisfy docs/foo.md parity, got %v", err)
+				}
+				src := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir}
+				eff := resolveEffectiveGitCommitPolicy(enabledPolicy, "github.com/org/collision-and-symlink")
+				if err := checkBilingualDocsWithSource(src, []string{"docs/foo.zh-CN.md", "docs/FOO.md"}, map[string]struct{}{"docs/foo.zh-CN.md": {}, "docs/FOO.md": {}}, eff); err == nil || !strings.Contains(err.Error(), "docs/foo.md") {
+					t.Fatalf("expected index parity check to reject case-colliding docs/FOO.md bypass, got %v", err)
+				}
+			}
+		}
+
+		// Symlinked parent directory ("docs" -> outside dir) must fail closed via SafeRoot.
+		symRepo := filepath.Join(t.TempDir(), "github.com", "org", "sym-parent")
+		outside := filepath.Join(t.TempDir(), "outside")
+		if err := os.MkdirAll(symRepo, 0o755); err != nil {
+			t.Fatalf("mkdir symRepo: %v", err)
+		}
+		if err := os.MkdirAll(outside, 0o755); err != nil {
+			t.Fatalf("mkdir outside: %v", err)
+		}
+		if err := os.Symlink(outside, filepath.Join(symRepo, "docs")); err == nil {
+			if err := checkBilingualDocsOnFiles(symRepo, []string{"docs/a.md"}, enabledPolicy, "github.com/org/sym-parent"); err == nil {
+				t.Fatalf("expected symlinked docs parent dir to fail closed, got nil")
+			}
 		}
 	})
 
@@ -689,7 +733,9 @@ func TestManagerReleasePolicyIntegration(t *testing.T) {
 	defer releaseWrite()
 
 	releaseReq.Target = ""
-	_, err = mgr.RunForgeWorkflow(context.Background(), releaseReq)
+	dryRunCtx, dryRunCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer dryRunCancel()
+	_, err = mgr.RunForgeWorkflow(dryRunCtx, releaseReq)
 	if err == nil || !strings.Contains(err.Error(), "origin remote is not configured") {
 		t.Fatalf("expected create_release dry_run to bypass write lock and fail closed on missing origin, got err=%v", err)
 	}

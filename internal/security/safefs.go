@@ -83,6 +83,29 @@ func ReadFileInRoot(root *SafeRoot, rel string, opts SafeOpenOptions) ([]byte, e
 	return io.ReadAll(f)
 }
 
+// ReadDirNamesInRoot safely lists directory entry names under root/relDir using
+// component-pinned symlink-free directory opens (O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK
+// on Unix; FILE_DIRECTORY_FILE|FILE_OPEN_REPARSE_POINT on Windows). When maxEntries > 0
+// and the directory has more than maxEntries entries, it fails closed with an error.
+func ReadDirNamesInRoot(root *SafeRoot, relDir string, denyGitMetadata bool, maxEntries int) ([]string, error) {
+	f, err := openDirReadOnlyInRoot(root, relDir, denyGitMetadata)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	if maxEntries > 0 {
+		names, readErr := f.Readdirnames(maxEntries + 1)
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			return nil, readErr
+		}
+		if len(names) > maxEntries {
+			return nil, fmt.Errorf("safefs: directory %q exceeds max entries (%d)", relDir, maxEntries)
+		}
+		return names, nil
+	}
+	return f.Readdirnames(-1)
+}
+
 // ReadRegularFileBounded pins the parent directory via OpenSafeRoot and reads a single
 // non-symlink regular file with O_NOFOLLOW|O_NONBLOCK and a strict byte cap so untrusted
 // metadata files (such as .git pointers, .git/commondir, or .git/config) cannot block

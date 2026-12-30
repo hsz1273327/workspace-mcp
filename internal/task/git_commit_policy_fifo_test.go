@@ -24,6 +24,9 @@ func TestGitCommitPolicyRejectsFIFOAndSymlink(t *testing.T) {
 	if err := syscall.Mkfifo(filepath.Join(dir, "README.zh-CN.md"), 0o600); err != nil {
 		t.Fatalf("mkfifo sibling: %v", err)
 	}
+	if err := syscall.Mkfifo(filepath.Join(dir, "docs"), 0o600); err != nil {
+		t.Fatalf("mkfifo docs parent: %v", err)
+	}
 	root, err := security.OpenSafeRoot(dir)
 	if err != nil {
 		t.Fatalf("OpenSafeRoot: %v", err)
@@ -50,6 +53,9 @@ func TestGitCommitPolicyRejectsFIFOAndSymlink(t *testing.T) {
 		policy := GitCommitPolicy{RequireBilingualParity: &requireParity}
 		if err := checkBilingualDocsOnFiles(dir, []string{"README.md"}, policy, "test/proj"); err == nil {
 			t.Errorf("checkBilingualDocsOnFiles expected fail-closed error on FIFO sibling, got nil")
+		}
+		if err := checkBilingualDocsOnFiles(dir, []string{"docs/guide.md"}, policy, "test/proj"); err == nil {
+			t.Errorf("checkBilingualDocsOnFiles expected fail-closed error on FIFO docs parent, got nil")
 		}
 	}()
 
