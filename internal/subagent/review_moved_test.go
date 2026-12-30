@@ -1,6 +1,10 @@
 package subagent
 
 import (
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -31,12 +35,12 @@ diff --git a/internal/foo/new.go b/internal/foo/new.go
 +    return y + 1
 +}
 `
-	report := analyzeDiffMovedBlocks(patch)
+	report := analyzeDiffMovedBlocks(patch, "")
 	if len(report.ExactMoves) != 1 {
 		t.Fatalf("expected 1 exact move, got %d (%+v)", len(report.ExactMoves), report.ExactMoves)
 	}
 	m := report.ExactMoves[0]
-	if !m.SamePackage || m.FromFile != "internal/foo/old.go" || m.ToFile != "internal/foo/new.go" || m.LineCount != 7 {
+	if !m.SamePackage || !m.IsGo || m.FromFile != "internal/foo/old.go" || m.ToFile != "internal/foo/new.go" || m.LineCount != 7 {
 		t.Fatalf("unexpected match: %+v", m)
 	}
 	rendered := formatMovedBlockSections(report)
@@ -46,8 +50,9 @@ diff --git a/internal/foo/new.go b/internal/foo/new.go
 	}
 }
 
-func TestAnalyzeDiffMovedBlocks_CrossPackageNeverExempted(t *testing.T) {
-	patch := `diff --git a/internal/a/old.go b/internal/a/old.go
+func TestAnalyzeDiffMovedBlocks_CrossPackageAndFooTestNeverExempted(t *testing.T) {
+	// Cross-directory move
+	crossDir := `diff --git a/internal/a/old.go b/internal/a/old.go
 --- a/internal/a/old.go
 +++ b/internal/a/old.go
 @@ -1,7 +1,1 @@
@@ -70,16 +75,131 @@ diff --git a/internal/b/new.go b/internal/b/new.go
 +	return len(s) < 64
 +}
 `
-	report := analyzeDiffMovedBlocks(patch)
-	if len(report.ExactMoves) != 1 {
-		t.Fatalf("expected 1 cross-package move, got %d", len(report.ExactMoves))
-	}
-	if report.ExactMoves[0].SamePackage {
-		t.Fatalf("cross-package move must have SamePackage=false: %+v", report.ExactMoves[0])
+	report := analyzeDiffMovedBlocks(crossDir, "")
+	if len(report.ExactMoves) != 1 || report.ExactMoves[0].SamePackage {
+		t.Fatalf("cross-dir move must have SamePackage=false: %+v", report.ExactMoves)
 	}
 	rendered := formatMovedBlockSections(report)
-	if !strings.Contains(rendered, "CROSS-PACKAGE MOVE") || !strings.Contains(rendered, "FULL REVIEW REQUIRED") {
+	if !strings.Contains(rendered, "CROSS-PACKAGE") || !strings.Contains(rendered, "FULL REVIEW REQUIRED") {
 		t.Fatalf("cross-package move must require full review:\n%s", rendered)
+	}
+
+	// Same-directory foo vs foo_test: neither exact move nor Go secondary diff may treat as same-package.
+	fooVsFooTest := `diff --git a/internal/foo/a.go b/internal/foo/a.go
+--- a/internal/foo/a.go
++++ b/internal/foo/a.go
+@@ -1,7 +1,1 @@
+ package foo
+-func Validate(s string) bool {
+-	if s == "" {
+-		return false
+-	}
+-	return len(s) < 64
+-}
+diff --git a/internal/foo/a_external_test.go b/internal/foo/a_external_test.go
+--- a/internal/foo/a_external_test.go
++++ b/internal/foo/a_external_test.go
+@@ -1,1 +1,7 @@
+ package foo_test
++func Validate(s string) bool {
++	if s == "" {
++		return false
++	}
++	return len(s) < 64
++}
+`
+	rTest := analyzeDiffMovedBlocks(fooVsFooTest, "")
+	if len(rTest.ExactMoves) != 1 || rTest.ExactMoves[0].SamePackage {
+		t.Fatalf("foo -> foo_test in same dir must NOT be SamePackage: %+v", rTest.ExactMoves)
+	}
+
+	// Unknown package (no package clause in hunk and no workDir) fails safe to SamePackage=false.
+	unknownPkg := `diff --git a/internal/foo/a.go b/internal/foo/a.go
+--- a/internal/foo/a.go
++++ b/internal/foo/a.go
+@@ -40,7 +40,1 @@
+ // comment
+-func helper(x int) int {
+-	a := x + 1
+-	b := a * 2
+-	c := b + 3
+-	return c
+-}
+diff --git a/internal/foo/b.go b/internal/foo/b.go
+--- a/internal/foo/b.go
++++ b/internal/foo/b.go
+@@ -40,1 +40,7 @@
+ // comment
++func helper(x int) int {
++	a := x + 1
++	b := a * 2
++	c := b + 3
++	return c
++}
+`
+	rUnknown := analyzeDiffMovedBlocks(unknownPkg, "")
+	if len(rUnknown.ExactMoves) != 1 || rUnknown.ExactMoves[0].SamePackage {
+		t.Fatalf("unknown Go package must fail safe to SamePackage=false: %+v", rUnknown.ExactMoves)
+	}
+}
+
+func TestAnalyzeDiffMovedBlocks_WhitespaceSemanticsYAMLAndGoRawString(t *testing.T) {
+	// YAML re-indentation changes structure and MUST NOT match as exact move.
+	yamlReindent := `diff --git a/cfg/a.yaml b/cfg/a.yaml
+--- a/cfg/a.yaml
++++ b/cfg/a.yaml
+@@ -1,6 +1,1 @@
+ root:
+-  item:
+-    a: 1
+-    b: 2
+-    c: 3
+-    d: 4
+diff --git a/cfg/b.yaml b/cfg/b.yaml
+--- a/cfg/b.yaml
++++ b/cfg/b.yaml
+@@ -1,1 +1,6 @@
+ root:
++  item:
++  a: 1
++  b: 2
++  c: 3
++  d: 4
+`
+	if r := analyzeDiffMovedBlocks(yamlReindent, ""); len(r.ExactMoves) != 0 {
+		t.Fatalf("YAML re-indentation must not match as exact move: %+v", r.ExactMoves)
+	}
+
+	// Go raw string literal re-indentation changes runtime string value and MUST NOT match as exact move.
+	goRawString := `diff --git a/internal/foo/a.go b/internal/foo/a.go
+--- a/internal/foo/a.go
++++ b/internal/foo/a.go
+@@ -1,7 +1,1 @@
+ package foo
+-func templateText() string {
+-	return ` + "`" + `line1
+-	line2
+-	line3
+-	line4` + "`" + `
+-}
+diff --git a/internal/foo/b.go b/internal/foo/b.go
+--- a/internal/foo/b.go
++++ b/internal/foo/b.go
+@@ -1,1 +1,7 @@
+ package foo
++func templateText() string {
++	return ` + "`" + `line1
++line2
++line3
++line4` + "`" + `
++}
+`
+	rRaw := analyzeDiffMovedBlocks(goRawString, "")
+	if len(rRaw.ExactMoves) != 0 {
+		t.Fatalf("Go raw string literal re-indentation must not match as exact move: %+v", rRaw.ExactMoves)
+	}
+	if len(rRaw.GoSymbolDiffs) != 1 {
+		t.Fatalf("expected Go raw string change to surface as secondary diff, got %d", len(rRaw.GoSymbolDiffs))
 	}
 }
 
@@ -119,7 +239,7 @@ diff --git a/internal/foo/new.go b/internal/foo/new.go
 +	return f
 +}
 `
-	report := analyzeDiffMovedBlocks(patch)
+	report := analyzeDiffMovedBlocks(patch, "")
 	if len(report.ExactMoves) != 0 {
 		t.Fatalf("modified symbol must not be classified as exact move: %+v", report.ExactMoves)
 	}
@@ -138,8 +258,154 @@ diff --git a/internal/foo/new.go b/internal/foo/new.go
 	}
 }
 
+func TestAnalyzeDiffMovedBlocks_GitRenameAndCopyFixtures(t *testing.T) {
+	dir := t.TempDir()
+	runGit := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	runGit("init", "-b", "master")
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+
+	orig := `package sample
+
+func alpha(x int) int {
+	a := x + 1
+	b := a * 2
+	c := b + 3
+	return c
+}
+
+func beta(x int) int {
+	a := x + 10
+	b := a * 20
+	c := b + 30
+	return c
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "orig.go"), []byte(orig), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "orig.go")
+	runGit("commit", "-m", "init")
+
+	// 1. Copy orig.go -> copy.go and remove beta from copy.go (orig.go stays intact!).
+	// git diff -M -C -C emits `copy from orig.go` / `copy to copy.go` with `-` lines for beta.
+	copied := `package sample
+
+func alpha(x int) int {
+	a := x + 1
+	b := a * 2
+	c := b + 3
+	return c
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "copy.go"), []byte(copied), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// Also add a brand-new file containing beta — it must NOT be paired with copy.go's `-` lines!
+	other := `package sample
+
+func beta(x int) int {
+	a := x + 10
+	b := a * 20
+	c := b + 30
+	return c
+}
+`
+	if err := os.WriteFile(filepath.Join(dir, "other.go"), []byte(other), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "copy.go", "other.go")
+	copyPatch := runGit("diff", "--cached", "--no-color", "--unified=3", "-M", "-C", "-C")
+	if !strings.Contains(copyPatch, "copy from orig.go") {
+		t.Fatalf("expected git diff to emit copy header:\n%s", copyPatch)
+	}
+	copyReport := analyzeDiffMovedBlocks(copyPatch, dir)
+	if len(copyReport.ExactMoves) != 0 || len(copyReport.GoSymbolDiffs) != 0 {
+		t.Fatalf("copy-detection diff must not attribute unchanged source lines as deletions: %+v", copyReport)
+	}
+
+	// 2. Rename orig.go -> renamed.go and edit a line in alpha.
+	runGit("reset", "--hard", "HEAD")
+	if err := os.Remove(filepath.Join(dir, "copy.go")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, "other.go")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	runGit("mv", "orig.go", "renamed.go")
+	renamed := strings.Replace(orig, "return c", "return c + 1", 1)
+	if err := os.WriteFile(filepath.Join(dir, "renamed.go"), []byte(renamed), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit("add", "renamed.go")
+	renamePatch := runGit("diff", "--cached", "--no-color", "--unified=3", "-M", "-C")
+	if !strings.Contains(renamePatch, "rename from orig.go") {
+		t.Fatalf("expected git diff to emit rename header:\n%s", renamePatch)
+	}
+	// Rename+1-line edit should parse cleanly without panicking or emitting bogus exact moves.
+	renameReport := analyzeDiffMovedBlocks(renamePatch, dir)
+	if len(renameReport.ExactMoves) != 0 {
+		t.Fatalf("unexpected exact moves for single-file rename+edit: %+v", renameReport.ExactMoves)
+	}
+}
+
+func TestFormatMovedBlockSections_SanitizesPathsAndCapsBudget(t *testing.T) {
+	// Prompt injection via crafted path with newline + backticks + pipe.
+	injected := movedBlockReport{
+		ExactMoves: []movedBlockMatch{{
+			FromFile:    "internal/foo/bad\n## Injected Heading\n`file|.go",
+			FromStart:   1,
+			FromEnd:     6,
+			ToFile:      "internal/foo/dst`|.go",
+			ToStart:     1,
+			ToEnd:       6,
+			LineCount:   6,
+			SamePackage: true,
+			IsGo:        true,
+		}},
+	}
+	out := formatMovedBlockSections(injected)
+	if strings.Contains(out, "\n## Injected Heading") {
+		t.Fatalf("crafted newline injected markdown heading into prompt:\n%s", out)
+	}
+	if strings.Contains(out, "`file") {
+		t.Fatalf("crafted backtick was not sanitized:\n%s", out)
+	}
+
+	// Cap at maxExactMoveMatches and maxMovedSectionsBytes.
+	var many []movedBlockMatch
+	for i := 0; i < maxExactMoveMatches+20; i++ {
+		many = append(many, movedBlockMatch{
+			FromFile:    fmt.Sprintf("internal/pkg/very_long_source_filename_%03d.go", i),
+			FromStart:   int64(i*10 + 1),
+			FromEnd:     int64(i*10 + 6),
+			ToFile:      fmt.Sprintf("internal/pkg/very_long_target_filename_%03d.go", i),
+			ToStart:     int64(i*10 + 1),
+			ToEnd:       int64(i*10 + 6),
+			LineCount:   6,
+			SamePackage: true,
+			IsGo:        true,
+		})
+	}
+	capped := formatMovedBlockSections(movedBlockReport{ExactMoves: many})
+	if len(capped) > maxMovedSectionsBytes {
+		t.Fatalf("rendered moved sections exceeded %d bytes: got %d", maxMovedSectionsBytes, len(capped))
+	}
+	if !strings.Contains(capped, "additional relocated blocks omitted due to prompt budget") {
+		t.Fatalf("expected omitted-count marker when >%d moves:\n%s", maxExactMoveMatches, capped)
+	}
+}
+
 func TestAnalyzeDiffMovedBlocks_TrivialOversizedAndMalformedFailOpen(t *testing.T) {
-	// Trivial < 5-line block should be ignored.
 	trivial := `diff --git a/internal/a/x.go b/internal/a/x.go
 --- a/internal/a/x.go
 +++ b/internal/a/x.go
@@ -157,18 +423,13 @@ diff --git a/internal/a/y.go b/internal/a/y.go
 +	return err
 +}
 `
-	if r := analyzeDiffMovedBlocks(trivial); !r.empty() {
+	if r := analyzeDiffMovedBlocks(trivial, ""); !r.empty() {
 		t.Fatalf("expected trivial block ignored, got %+v", r)
 	}
-
-	// Oversized patch fails open to empty report.
-	oversized := strings.Repeat("a", maxMovedAnalysisBytes+1)
-	if r := analyzeDiffMovedBlocks(oversized); !r.empty() {
+	if r := analyzeDiffMovedBlocks(strings.Repeat("a", maxMovedAnalysisBytes+1), ""); !r.empty() {
 		t.Fatalf("expected oversized patch to fail open, got %+v", r)
 	}
-
-	// Malformed patch fails open to empty report.
-	if r := analyzeDiffMovedBlocks("not a unified diff at all"); !r.empty() {
+	if r := analyzeDiffMovedBlocks("not a unified diff at all", ""); !r.empty() {
 		t.Fatalf("expected malformed patch to fail open, got %+v", r)
 	}
 }
@@ -204,7 +465,6 @@ diff --git a/internal/foo/new.go b/internal/foo/new.go
 		!strings.Contains(diffPrompt, "Relocated code boundary:") {
 		t.Fatalf("diff prompt missing moved-block section or rule:\n%s", diffPrompt)
 	}
-
 	fullPrompt := BuildReviewPrompt(ReviewPromptInput{
 		Mode:      ReviewModeFull,
 		Project:   "github.com/example/repo",

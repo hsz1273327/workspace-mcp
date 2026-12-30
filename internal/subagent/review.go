@@ -317,6 +317,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		ExcludeCategories: excludeCategories,
 		MinSeverity:       minSeverity,
 		Focus:             strings.TrimSpace(opts.Focus),
+		WorkDir:           reviewWorkDir,
 		ChangeSummary:     summary,
 		DiffPatch:         diffPatch,
 	})
@@ -501,6 +502,7 @@ type ReviewPromptInput struct {
 	ExcludeCategories []string
 	MinSeverity       string
 	Focus             string
+	WorkDir           string
 	ChangeSummary     string
 	DiffPatch         string
 }
@@ -571,7 +573,7 @@ func BuildReviewPrompt(in ReviewPromptInput) string {
 	}
 	if useDiffScope && strings.TrimSpace(in.DiffPatch) != "" {
 		patch := strings.TrimSpace(in.DiffPatch)
-		if movedSections := formatMovedBlockSections(analyzeDiffMovedBlocks(patch)); movedSections != "" {
+		if movedSections := formatMovedBlockSections(analyzeDiffMovedBlocks(patch, in.WorkDir)); movedSections != "" {
 			b.WriteString(movedSections)
 		}
 		fence := markdownCodeFence(patch)
