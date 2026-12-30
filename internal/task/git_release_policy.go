@@ -71,7 +71,7 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 	// still resolve and pin the immutable commit OID and enforce remote alignment for
 	// create_release so the control-plane release gate never fails open.
 	if eff.blockReleaseWithDesignDocs || eff.requireBilingualParity || eff.checkBilingualLinks {
-		treeFiles, err := listGitTreeFiles(ctx, repoRoot, resolvedDir, cmdEnv, commitOID)
+		treeFiles, treeOIDs, err := listGitTreeFiles(ctx, repoRoot, resolvedDir, cmdEnv, commitOID)
 		if err != nil {
 			return "", fmt.Errorf("git release policy gate: inspect target tree %q (%s): %w", displayRef, commitOID, err)
 		}
@@ -99,7 +99,7 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 
 		// 2. Full-tree bilingual documentation parity and top-of-file switcher link gate.
 		if eff.requireBilingualParity || eff.checkBilingualLinks {
-			if err := checkReleaseBilingualDocs(ctx, repoRoot, resolvedDir, cmdEnv, displayRef, commitOID, treeFiles, eff); err != nil {
+			if err := checkReleaseBilingualDocs(ctx, repoRoot, resolvedDir, cmdEnv, displayRef, commitOID, treeFiles, treeOIDs, eff); err != nil {
 				return "", err
 			}
 		}
@@ -383,47 +383,65 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 	return nil
 }
 
-func listGitTreeFiles(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, commitOID string) ([]string, error) {
+func listGitTreeFiles(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, commitOID string) ([]string, map[string]string, error) {
 	src := &gitIndexDocSource{ctx: ctx, repoRoot: repoRoot, resolvedDir: resolvedDir, cmdEnv: cmdEnv}
-	cmd := exec.Command("git", src.gitBaseArgs("ls-tree", "-r", "-z", "--name-only", commitOID)...)
+	cmd := exec.Command("git", src.gitBaseArgs("ls-tree", "-r", "-z", commitOID)...)
 	cmd.Dir = repoRoot
 	cmd.Env = gitCLocaleEnv(cmdEnv)
 	out, err := procutil.OutputWithContext(ctx, cmd)
 	if err != nil {
 		if ctx != nil && ctx.Err() != nil {
-			return nil, ctx.Err()
+			return nil, nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("git ls-tree %q: %w", commitOID, err)
+		return nil, nil, fmt.Errorf("git ls-tree %q: %w", commitOID, err)
 	}
 	var files []string
+	fileOIDs := make(map[string]string)
 	for _, raw := range bytes.Split(out, []byte{0}) {
 		if len(raw) == 0 {
 			continue
 		}
-		files = append(files, filepath.ToSlash(string(raw)))
+		meta, pathPart, ok := strings.Cut(string(raw), "\t")
+		if !ok {
+			return nil, nil, fmt.Errorf("unexpected git ls-tree entry %q", string(raw))
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 {
+			return nil, nil, fmt.Errorf("unexpected git ls-tree metadata %q", meta)
+		}
+		mode, objType, oid := fields[0], fields[1], fields[2]
+		//Why: Accept only regular file blobs (100644/100755) so symlinks (120000) and
+		// gitlinks (160000) cannot satisfy release-tree bilingual or link checks.
+		if objType != "blob" || !isRegularGitFileMode(mode) {
+			continue
+		}
+		p := filepath.ToSlash(pathPart)
+		files = append(files, p)
+		fileOIDs[p] = oid
 	}
-	return files, nil
+	return files, fileOIDs, nil
 }
 
-// gitTreeDocSource wraps gitIndexDocSource with an O(1) in-memory tree membership map
-// so full-tree release link checks avoid spawning git cat-file per link target.
+// gitTreeDocSource wraps gitIndexDocSource with an O(1) in-memory regular-file OID map
+// so full-tree release link checks avoid spawning git ls-tree/cat-file per link target.
 type gitTreeDocSource struct {
 	indexSrc *gitIndexDocSource
-	treeSet  map[string]struct{}
+	treeOIDs map[string]string
 }
 
 func (s *gitTreeDocSource) Exists(relPath string) (bool, error) {
-	_, ok := s.treeSet[relPath]
+	_, ok := s.treeOIDs[relPath]
 	return ok, nil
 }
 
 func (s *gitTreeDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
-	if _, ok := s.treeSet[relPath]; !ok {
+	oid, ok := s.treeOIDs[relPath]
+	if !ok {
 		return nil, false, nil
 	}
-	//Why: treeSet already proves relPath exists in the immutable commitOID tree, so read the
-	// blob prefix directly without a redundant gitIndexDocSource.Exists subprocess.
-	data, err := s.indexSrc.readBlobPrefix(relPath, maxBytes)
+	//Why: treeOIDs already proves relPath is a regular-file blob in the immutable commitOID
+	// tree and stores its exact OID, avoiding an extra ls-tree/batch-check per markdown file.
+	data, err := s.indexSrc.readBlobPrefixByOID(oid, maxBytes)
 	if err != nil {
 		return nil, false, err
 	}
@@ -450,12 +468,10 @@ func bilingualRequiredBase(relPath string) (string, bool) {
 	return "", false
 }
 
-func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, displayRef, commitOID string, treeFiles []string, eff effectiveGitCommitPolicy) error {
-	treeSet := make(map[string]struct{}, len(treeFiles))
+func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, displayRef, commitOID string, treeFiles []string, treeOIDs map[string]string, eff effectiveGitCommitPolicy) error {
 	lowerTreeMap := make(map[string]string, len(treeFiles))
 	var bilingualDocs []string
 	for _, f := range treeFiles {
-		treeSet[f] = struct{}{}
 		lowerTreeMap[strings.ToLower(f)] = f
 		//Why: Milestone contracts under docs/design/*.md are internal single-language specs
 		// governed by block_release_with_design_docs rather than bilingual user-facing docs.
@@ -488,7 +504,7 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 				refPrefix:   commitOID,
 				cmdEnv:      cmdEnv,
 			},
-			treeSet: treeSet,
+			treeOIDs: treeOIDs,
 		}
 		var broken []string
 		var missingSwitchers []string

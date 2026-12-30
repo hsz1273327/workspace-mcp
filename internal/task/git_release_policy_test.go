@@ -594,6 +594,37 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if err := checkBilingualDocsOnRef(context.Background(), repoDir, repoDir, nil, "HEAD", []string{"docs/dir_as_md.md"}, enabledPolicy, "github.com/org/mixed-case-parity"); err != nil {
 			t.Fatalf("expected directory named docs/dir_as_md.zh-CN.md not to trigger false parity failure, got %v", err)
 		}
+
+		// Symlink blobs (mode 120000) must NOT be treated as existing regular documents in index, HEAD, or release trees.
+		mustWriteRepoFile(t, repoDir, "docs/sym_doc.md", []byte("[中文](sym_doc.zh-CN.md)\n# Regular\n"))
+		if err := os.Symlink("[English](sym_doc.md)", filepath.Join(repoDir, "docs", "sym_doc.zh-CN.md")); err != nil {
+			t.Fatalf("create doc symlink: %v", err)
+		}
+		mustStageGit(t, repoDir, "add", "docs/sym_doc.md", "docs/sym_doc.zh-CN.md")
+		symIdxSrc := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir}
+		if exists, err := symIdxSrc.Exists("docs/sym_doc.zh-CN.md"); err != nil || exists {
+			t.Fatalf("expected staged symlink docs/sym_doc.zh-CN.md to return exists=false, got (%v, %v)", exists, err)
+		}
+		if _, ok, err := symIdxSrc.ReadPrefix("docs/sym_doc.zh-CN.md", 1024); err != nil || ok {
+			t.Fatalf("expected staged symlink ReadPrefix to return ok=false, got (%v, %v)", ok, err)
+		}
+		mustStageGit(t, repoDir, "commit", "-m", "add symlink doc sibling")
+		symHeadSrc := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir, refPrefix: "HEAD"}
+		if exists, err := symHeadSrc.Exists("docs/sym_doc.zh-CN.md"); err != nil || exists {
+			t.Fatalf("expected committed symlink docs/sym_doc.zh-CN.md to return exists=false, got (%v, %v)", exists, err)
+		}
+		headOut, err := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD").Output()
+		if err != nil {
+			t.Fatalf("rev-parse HEAD failed: %v", err)
+		}
+		headOID := strings.TrimSpace(string(headOut))
+		_, treeOIDs, err := listGitTreeFiles(context.Background(), repoDir, repoDir, nil, headOID)
+		if err != nil {
+			t.Fatalf("listGitTreeFiles failed: %v", err)
+		}
+		if _, ok := treeOIDs["docs/sym_doc.zh-CN.md"]; ok {
+			t.Fatalf("expected listGitTreeFiles to exclude symlink mode 120000 docs/sym_doc.zh-CN.md")
+		}
 	})
 
 	t.Run("commit-policy rejects case-colliding sibling bypass and symlink parent dir", func(t *testing.T) {

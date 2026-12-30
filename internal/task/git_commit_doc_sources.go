@@ -147,15 +147,67 @@ type gitIndexDocSource struct {
 	dirPaths          map[string]map[string][]string
 }
 
-func (s *gitIndexDocSource) objectSpec(relPath string) string {
+func isRegularGitFileMode(mode string) bool {
+	return mode == "100644" || mode == "100755"
+}
+
+// resolveRegularBlobOID resolves a staged index or ref path to its regular-file blob OID,
+// rejecting symlinks (120000), directories/trees (040000), and gitlinks (160000).
+//
+// Why: `git cat-file --batch-check` reports type "blob" for symlinks too, and raw `:<path>`
+// specs are ambiguous for root names like `0:foo.md`. Resolving mode + OID via `--literal-pathspecs`
+// `ls-files --stage` / `ls-tree` enforces regular-file parity with rootDocSource(RegularOnly)
+// and ensures cat-file only ever receives an exact blob OID.
+func (s *gitIndexDocSource) resolveRegularBlobOID(relPath string) (string, bool, error) {
 	slashed := filepath.ToSlash(relPath)
-	if s.refPrefix != "" {
-		return s.refPrefix + ":" + slashed
+	if strings.ContainsAny(slashed, "\r\n\x00") {
+		return "", false, fmt.Errorf("invalid git path %q: contains control character", relPath)
 	}
-	//Why: Always specify explicit stage 0 (":0:<path>") instead of ":<path>" so root-level
-	// filenames starting with "<0-3>:" (e.g., "0:foo.md") or ":/" are treated literally
-	// rather than parsed as Git index stage/search syntax.
-	return ":0:" + slashed
+	if s.refPrefix == "" {
+		entries, err := s.listGitPathsBounded("--literal-pathspecs", "ls-files", "--stage", "-z", "--", slashed)
+		if err != nil {
+			return "", false, fmt.Errorf("git ls-files --stage %q: %w", relPath, err)
+		}
+		for _, entry := range entries {
+			meta, p, ok := strings.Cut(entry, "\t")
+			if !ok || p != slashed {
+				continue
+			}
+			fields := strings.Fields(meta)
+			if len(fields) != 3 {
+				return "", false, fmt.Errorf("unexpected git ls-files --stage entry %q", entry)
+			}
+			mode, oid, stage := fields[0], fields[1], fields[2]
+			if stage != "0" {
+				continue
+			}
+			if !isRegularGitFileMode(mode) {
+				return "", false, nil
+			}
+			return oid, true, nil
+		}
+		return "", false, nil
+	}
+	entries, err := s.listGitPathsBounded("--literal-pathspecs", "ls-tree", "-z", s.refPrefix, "--", slashed)
+	if err != nil {
+		return "", false, fmt.Errorf("git ls-tree %q %q: %w", s.refPrefix, relPath, err)
+	}
+	for _, entry := range entries {
+		meta, p, ok := strings.Cut(entry, "\t")
+		if !ok || p != slashed {
+			continue
+		}
+		fields := strings.Fields(meta)
+		if len(fields) != 3 {
+			return "", false, fmt.Errorf("unexpected git ls-tree entry %q", entry)
+		}
+		mode, objType, oid := fields[0], fields[1], fields[2]
+		if objType != "blob" || !isRegularGitFileMode(mode) {
+			return "", false, nil
+		}
+		return oid, true, nil
+	}
+	return "", false, nil
 }
 
 func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
@@ -193,47 +245,45 @@ func gitCLocaleEnv(base []string) []string {
 // hard-block legitimate `git rm` commits. `--batch-check` is a plumbing protocol that
 // exits 0 and prints `<spec> missing` on stdout regardless of locale; we also force C
 // locale as defense-in-depth.
-func (s *gitIndexDocSource) statObject(relPath string) (int64, bool, error) {
-	spec := s.objectSpec(relPath)
-	if strings.ContainsAny(spec, "\r\n\x00") {
-		return 0, false, fmt.Errorf("invalid git object spec %q: contains control character", relPath)
+func (s *gitIndexDocSource) statObject(relPath string) (int64, string, bool, error) {
+	oid, ok, err := s.resolveRegularBlobOID(relPath)
+	if err != nil || !ok {
+		return 0, "", false, err
 	}
 	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "--batch-check=%(objecttype)\t%(objectsize)")...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = gitCLocaleEnv(s.cmdEnv)
-	cmd.Stdin = strings.NewReader(spec + "\n")
+	cmd.Stdin = strings.NewReader(oid + "\n")
 	out, err := procutil.OutputWithContext(s.ctx, cmd)
 	if err != nil {
 		if s.ctx != nil && s.ctx.Err() != nil {
-			return 0, false, s.ctx.Err()
+			return 0, "", false, s.ctx.Err()
 		}
-		return 0, false, fmt.Errorf("git cat-file --batch-check %q: %w", relPath, err)
+		return 0, "", false, fmt.Errorf("git cat-file --batch-check %q: %w", relPath, err)
 	}
 	line := strings.TrimRight(string(out), "\r\n")
-	if line == spec+" missing" {
-		return 0, false, nil
+	if line == oid+" missing" {
+		return 0, "", false, nil
 	}
 	objType, sizeStr, ok := strings.Cut(line, "\t")
 	if !ok || objType == "" {
-		return 0, false, fmt.Errorf("unexpected git cat-file --batch-check %q output %q", relPath, line)
+		return 0, "", false, fmt.Errorf("unexpected git cat-file --batch-check %q output %q", relPath, line)
 	}
-	//Why: Only blob objects represent document files; reject trees (directories) and
-	// commits (gitlinks/submodules) to match rootDocSource(RegularOnly) and gitTreeDocSource.
 	if objType != "blob" {
-		return 0, false, nil
+		return 0, "", false, nil
 	}
 	n, parseErr := strconv.ParseInt(sizeStr, 10, 64)
 	if parseErr != nil {
-		return 0, false, fmt.Errorf("parse git cat-file --batch-check %q size %q: %w", relPath, sizeStr, parseErr)
+		return 0, "", false, fmt.Errorf("parse git cat-file --batch-check %q size %q: %w", relPath, sizeStr, parseErr)
 	}
-	return n, true, nil
+	return n, oid, true, nil
 }
 
 func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
 	if _, ok := s.worktreeOverrides[relPath]; ok {
 		return (&rootDocSource{root: s.root}).Exists(relPath)
 	}
-	_, exists, err := s.statObject(relPath)
+	_, _, exists, err := s.statObject(relPath)
 	return exists, err
 }
 
@@ -338,35 +388,36 @@ func (s *gitIndexDocSource) Size(relPath string) (int64, bool, error) {
 	if _, ok := s.worktreeOverrides[relPath]; ok {
 		return (&rootDocSource{root: s.root}).Size(relPath)
 	}
-	return s.statObject(relPath)
+	n, _, exists, err := s.statObject(relPath)
+	return n, exists, err
 }
 
 func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
 	if _, ok := s.worktreeOverrides[relPath]; ok {
 		return (&rootDocSource{root: s.root}).ReadPrefix(relPath, maxBytes)
 	}
-	exists, err := s.Exists(relPath)
+	_, oid, exists, err := s.statObject(relPath)
 	if err != nil {
 		return nil, false, err
 	}
 	if !exists {
 		return nil, false, nil
 	}
-	data, err := s.readBlobPrefix(relPath, maxBytes)
+	data, err := s.readBlobPrefixByOID(oid, maxBytes)
 	if err != nil {
 		return nil, false, err
 	}
 	return data, true, nil
 }
 
-func (s *gitIndexDocSource) readBlobPrefix(relPath string, maxBytes int64) ([]byte, error) {
+func (s *gitIndexDocSource) readBlobPrefixByOID(oid string, maxBytes int64) ([]byte, error) {
 	baseCtx := s.ctx
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
 	readCtx, cancel := context.WithCancel(baseCtx)
 	defer cancel()
-	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "blob", s.objectSpec(relPath))...)
+	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "blob", oid)...)
 	cmd.Dir = s.repoRoot
 	cmd.Env = gitCLocaleEnv(s.cmdEnv)
 	//Why: Route stdout through a capped io.Writer with RunWithContext instead of
