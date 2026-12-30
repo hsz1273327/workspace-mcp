@@ -645,3 +645,179 @@ func parseYAMLConfig(raw []byte) (map[string]any, error) {
 		t.Fatalf("expected 1 %s violation on yaml red control, got %v", ruleUnannotatedHandRolled, redRes.violations)
 	}
 }
+
+func TestIfElseAndRangeEnvScoping(t *testing.T) {
+	// Green: if-init shadows outer var; else mutates init-scoped var, which must NOT leak to outer scope.
+	greenIfInitShadow := `package sample
+
+import "os/exec"
+
+func runSafe(cond bool, compute func() string) {
+	sub := "status"
+	if sub := compute(); cond {
+		_ = sub
+	} else {
+		sub = "cat-file"
+		_ = sub
+	}
+	_ = exec.Command("git", sub)
+}
+`
+	res, err := scanSource("internal/sample/if_init_shadow.go", []byte(greenIfInitShadow), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan if-init shadow source: %v", err)
+	}
+	if len(res.violations) != 0 {
+		t.Fatalf("expected 0 violations when else mutates if-init shadowed var, got %v", res.violations)
+	}
+
+	// Red: if-init mutates outer var (no :=); else branch MUST see the mutated plumbing subcommand.
+	redIfInitMutate := `package sample
+
+import "os/exec"
+
+func runLeakyElse(cond bool) {
+	sub := "status"
+	if sub = "cat-file"; cond {
+		_ = sub
+	} else {
+		_ = exec.Command("git", sub)
+	}
+}
+`
+	res, err = scanSource("internal/sample/if_init_mutate.go", []byte(redIfInitMutate), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan if-init mutate source: %v", err)
+	}
+	if len(res.violations) != 1 || res.violations[0].Rule != ruleGitPlumbingCLI {
+		t.Fatalf("expected 1 %s violation when if-init mutates outer var used in else, got %v", ruleGitPlumbingCLI, res.violations)
+	}
+
+	// Green: range-defined loop variable shadows outer var and must NOT leak mutations to outer scope.
+	greenRangeShadow := `package sample
+
+import "os/exec"
+
+func runRangeSafe(items []string) {
+	sub := "status"
+	for _, sub := range items {
+		sub = "cat-file"
+		_ = sub
+	}
+	_ = exec.Command("git", sub)
+}
+`
+	res, err = scanSource("internal/sample/range_shadow.go", []byte(greenRangeShadow), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan range shadow source: %v", err)
+	}
+	if len(res.violations) != 0 {
+		t.Fatalf("expected 0 violations when range-defined var shadows outer var, got %v", res.violations)
+	}
+}
+
+func TestPredicateAndConstructorOnlyDoNotExemptRule3(t *testing.T) {
+	// Red: calling json.Valid or json.NewDecoder without consuming Decode/Token must NOT exempt Rule 3.
+	redSrc := `package sample
+
+import (
+	"bytes"
+	"encoding/json"
+)
+
+func parseJSONWithValidOnly(raw []byte) int {
+	if !json.Valid(raw) {
+		return 0
+	}
+	n := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == ':' {
+			n++
+		}
+	}
+	return n
+}
+
+func parseJSONWithConstructorOnly(raw []byte) int {
+	_ = json.NewDecoder(bytes.NewReader(raw))
+	n := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == ':' {
+			n++
+		}
+	}
+	return n
+}
+`
+	res, err := scanSource("internal/sample/predicate_ctor_red.go", []byte(redSrc), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan predicate/constructor red source: %v", err)
+	}
+	if len(res.violations) != 2 {
+		t.Fatalf("expected 2 %s violations for Valid-only and NewDecoder-only funcs, got %v", ruleUnannotatedHandRolled, res.violations)
+	}
+
+	// Green: genuine constructor + consuming Decode call MUST be exempted.
+	greenSrc := `package sample
+
+import (
+	"bytes"
+	"encoding/json"
+)
+
+func parseJSONWithDecoder(raw []byte) (any, error) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	var out any
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '{' {
+			if err := dec.Decode(&out); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return out, nil
+}
+`
+	res, err = scanSource("internal/sample/decoder_green.go", []byte(greenSrc), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan decoder green source: %v", err)
+	}
+	if len(res.violations) != 0 {
+		t.Fatalf("expected 0 violations for genuine json.NewDecoder + Decode usage, got %v", res.violations)
+	}
+}
+
+func TestIndexAndSelectorAssignedParserClosures(t *testing.T) {
+	redSrc := `package sample
+
+type holder struct {
+	parseJSON func([]byte) bool
+}
+
+func registerParsers(parsers map[string]func([]byte) bool, h *holder) {
+	parsers["json"] = func(raw []byte) bool {
+		for i := 0; i < len(raw); i++ {
+			if raw[i] == ':' {
+				return true
+			}
+		}
+		return false
+	}
+	h.parseJSON = func(raw []byte) bool {
+		for i := 0; i < len(raw); i++ {
+			if raw[i] == '{' {
+				return true
+			}
+		}
+		return false
+	}
+}
+`
+	res, err := scanSource("internal/sample/index_selector_closures.go", []byte(redSrc), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan index/selector closures source: %v", err)
+	}
+	if len(res.violations) != 2 {
+		t.Fatalf("expected 2 %s violations for index and selector assigned parser closures, got %v", ruleUnannotatedHandRolled, res.violations)
+	}
+}

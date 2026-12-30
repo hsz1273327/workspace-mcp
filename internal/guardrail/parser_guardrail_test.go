@@ -6,6 +6,7 @@ import (
 	"go/parser"
 	"go/token"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"sort"
@@ -130,17 +131,20 @@ type formatSpec struct {
 }
 
 var standardFormatSpecs = []formatSpec{
-	{name: "JSON", nameTokens: []string{"json", "jsonc"}, vettedImports: []string{"encoding/json"}, parseFuncs: []string{"Unmarshal", "NewDecoder", "Valid"}, parseMethods: []string{"Decode", "Token"}},
-	{name: "CSV", nameTokens: []string{"csv"}, vettedImports: []string{"encoding/csv"}, parseFuncs: []string{"NewReader"}, parseMethods: []string{"Read", "ReadAll"}},
-	{name: "YAML", nameTokens: []string{"yaml", "yml"}, vettedImports: []string{"gopkg.in/yaml.v3", "gopkg.in/yaml.v2", "sigs.k8s.io/yaml", "github.com/goccy/go-yaml"}, parseFuncs: []string{"Unmarshal", "NewDecoder", "YAMLToJSON"}, parseMethods: []string{"Decode"}},
+	//Why: Only direct parse/decode functions belong in parseFuncs; predicate helpers (e.g.
+	// json.Valid) and constructors (e.g. NewDecoder/NewReader/NewParser) must not exempt a
+	// function unless a consuming method in parseMethods is actually invoked on the value.
+	{name: "JSON", nameTokens: []string{"json", "jsonc"}, vettedImports: []string{"encoding/json"}, parseFuncs: []string{"Unmarshal"}, parseMethods: []string{"Decode", "Token"}},
+	{name: "CSV", nameTokens: []string{"csv"}, vettedImports: []string{"encoding/csv"}, parseMethods: []string{"Read", "ReadAll"}},
+	{name: "YAML", nameTokens: []string{"yaml", "yml"}, vettedImports: []string{"gopkg.in/yaml.v3", "gopkg.in/yaml.v2", "sigs.k8s.io/yaml", "github.com/goccy/go-yaml"}, parseFuncs: []string{"Unmarshal", "YAMLToJSON"}, parseMethods: []string{"Decode"}},
 	{name: "UnifiedDiff", nameTokens: []string{"unifieddiff", "gitdiff", "diffhunk"}, vettedImports: []string{"github.com/bluekeyes/go-gitdiff/gitdiff"}, parseFuncs: []string{"Parse"}},
-	{name: "Markdown", nameTokens: []string{"markdown", "frontmatter"}, vettedImports: []string{"github.com/yuin/goldmark"}, parseFuncs: []string{"New", "Convert", "DefaultParser"}, parseMethods: []string{"Parse", "Convert", "Parser"}},
-	{name: "Shell", nameTokens: []string{"shell", "dotenv"}, vettedImports: []string{"mvdan.cc/sh/v3/syntax", "github.com/google/shlex"}, parseFuncs: []string{"NewParser", "Split"}, parseMethods: []string{"Parse"}},
-	{name: "JWT", nameTokens: []string{"jwt", "jws"}, vettedImports: []string{"github.com/golang-jwt/jwt"}, parseFuncs: []string{"Parse", "ParseWithClaims", "NewParser"}, parseMethods: []string{"Parse", "ParseWithClaims"}},
-	{name: "GitConfig", nameTokens: []string{"gitconfig", "iniconfig"}, vettedImports: []string{"github.com/go-git/go-git/v5"}, parseFuncs: []string{"PlainOpen", "Open", "PlainOpenWithOptions"}, parseMethods: []string{"Config", "CommitObject", "TreeObject", "BlobObject"}},
-	{name: "TOML", nameTokens: []string{"toml"}, vettedImports: []string{"github.com/BurntSushi/toml", "github.com/pelletier/go-toml"}, parseFuncs: []string{"Decode", "DecodeFile", "Unmarshal", "NewDecoder"}, parseMethods: []string{"Decode"}},
-	{name: "XML", nameTokens: []string{"xml"}, vettedImports: []string{"encoding/xml"}, parseFuncs: []string{"Unmarshal", "NewDecoder"}, parseMethods: []string{"Decode", "Token"}},
-	{name: "HTML", nameTokens: []string{"html"}, vettedImports: []string{"golang.org/x/net/html", "html/template"}, parseFuncs: []string{"Parse", "ParseFragment", "NewTokenizer"}, parseMethods: []string{"Next", "Token"}},
+	{name: "Markdown", nameTokens: []string{"markdown", "frontmatter"}, vettedImports: []string{"github.com/yuin/goldmark"}, parseFuncs: []string{"Convert"}, parseMethods: []string{"Parse", "Convert"}},
+	{name: "Shell", nameTokens: []string{"shell", "dotenv"}, vettedImports: []string{"mvdan.cc/sh/v3/syntax", "github.com/google/shlex"}, parseFuncs: []string{"Split"}, parseMethods: []string{"Parse"}},
+	{name: "JWT", nameTokens: []string{"jwt", "jws"}, vettedImports: []string{"github.com/golang-jwt/jwt"}, parseFuncs: []string{"Parse", "ParseWithClaims"}, parseMethods: []string{"Parse", "ParseWithClaims"}},
+	{name: "GitConfig", nameTokens: []string{"gitconfig", "iniconfig"}, vettedImports: []string{"github.com/go-git/go-git/v5"}, parseMethods: []string{"Config", "CommitObject", "TreeObject", "BlobObject"}},
+	{name: "TOML", nameTokens: []string{"toml"}, vettedImports: []string{"github.com/BurntSushi/toml", "github.com/pelletier/go-toml"}, parseFuncs: []string{"Decode", "DecodeFile", "Unmarshal"}, parseMethods: []string{"Decode"}},
+	{name: "XML", nameTokens: []string{"xml"}, vettedImports: []string{"encoding/xml"}, parseFuncs: []string{"Unmarshal"}, parseMethods: []string{"Decode", "Token"}},
+	{name: "HTML", nameTokens: []string{"html"}, vettedImports: []string{"golang.org/x/net/html", "html/template"}, parseFuncs: []string{"Parse", "ParseFragment"}, parseMethods: []string{"Next", "Token"}},
 }
 
 var parserVerbs = []string{
@@ -580,6 +584,19 @@ func combineNameHint(base, suffix string) string {
 	return base + "_" + suffix
 }
 
+func assignTargetNameHint(lhs ast.Expr) string {
+	switch target := lhs.(type) {
+	case *ast.Ident:
+		return target.Name
+	case *ast.SelectorExpr:
+		return combineNameHint(assignTargetNameHint(target.X), target.Sel.Name)
+	case *ast.IndexExpr:
+		return combineNameHint(assignTargetNameHint(target.X), compositeKeyHint(target.Index))
+	default:
+		return ""
+	}
+}
+
 // Why: Walk every Go statement form recursively (including else-if chains, type switches,
 // select/comm clauses, and control-flow headers) while tracking prevEndLine so local
 // parser closures neither escape detection nor lose //Why: hand-rolled comment attribution.
@@ -622,9 +639,7 @@ func checkNestedFuncLitsInStmt(
 		for i, rhs := range st.Rhs {
 			nameHint := ""
 			if i < len(st.Lhs) {
-				if ident, ok := st.Lhs[i].(*ast.Ident); ok {
-					nameHint = ident.Name
-				}
+				nameHint = assignTargetNameHint(st.Lhs[i])
 			}
 			checkFuncLitsInExpr(fset, file, rhs, slashPath, outerName, nameHint, nil, st.Pos(), prevEndLine, imports, opts, res)
 		}
@@ -818,18 +833,25 @@ func (s *gitPlumbingScanner) walkStmt(stmt ast.Stmt, env stringEnv, declared map
 		s.walkExpr(st.Chan, env)
 		s.walkExpr(st.Value, env)
 	case *ast.IfStmt:
-		child := cloneStringEnv(env)
-		childDecl := make(map[string]bool)
-		s.walkStmt(st.Init, child, childDecl)
-		s.walkExpr(st.Cond, child)
-		s.walkStmt(st.Body, child, childDecl)
+		//Why: Go's if-init scope covers both then and else branches; cloning elseEnv and
+		// elseDecl from post-Init state preserves Init mutations to outer vars while
+		// keeping Init-declared locals from leaking into the enclosing scope.
+		initEnv := cloneStringEnv(env)
+		initDecl := make(map[string]bool)
+		s.walkStmt(st.Init, initEnv, initDecl)
+		s.walkExpr(st.Cond, initEnv)
+		thenEnv := cloneStringEnv(initEnv)
+		thenDecl := maps.Clone(initDecl)
+		s.walkStmt(st.Body, thenEnv, thenDecl)
+		propagateOuterMutations(env, thenEnv, thenDecl)
 		if st.Else != nil {
-			elseEnv := cloneStringEnv(env)
-			elseDecl := make(map[string]bool)
+			elseEnv := cloneStringEnv(initEnv)
+			elseDecl := maps.Clone(initDecl)
 			s.walkStmt(st.Else, elseEnv, elseDecl)
 			propagateOuterMutations(env, elseEnv, elseDecl)
+		} else {
+			propagateOuterMutations(env, initEnv, initDecl)
 		}
-		propagateOuterMutations(env, child, childDecl)
 	case *ast.ForStmt:
 		child := cloneStringEnv(env)
 		childDecl := make(map[string]bool)
@@ -842,6 +864,16 @@ func (s *gitPlumbingScanner) walkStmt(stmt ast.Stmt, env stringEnv, declared map
 		child := cloneStringEnv(env)
 		childDecl := make(map[string]bool)
 		s.walkExpr(st.X, child)
+		if st.Tok == token.DEFINE {
+			if ident, ok := st.Key.(*ast.Ident); ok && ident.Name != "_" {
+				childDecl[ident.Name] = true
+				delete(child, ident.Name)
+			}
+			if ident, ok := st.Value.(*ast.Ident); ok && ident.Name != "_" {
+				childDecl[ident.Name] = true
+				delete(child, ident.Name)
+			}
+		}
 		s.walkStmt(st.Body, child, childDecl)
 		propagateOuterMutations(env, child, childDecl)
 	case *ast.SwitchStmt:
@@ -1182,13 +1214,22 @@ func callsVettedParser(ft *ast.FuncType, body *ast.BlockStmt, imports map[string
 	}
 	// Track locals initialized from vetted package calls (e.g. p := goldmark.DefaultParser()).
 	ast.Inspect(body, func(n ast.Node) bool {
-		if assign, ok := n.(*ast.AssignStmt); ok {
-			for i, rhs := range assign.Rhs {
-				if i < len(assign.Lhs) {
-					if ident, ok := assign.Lhs[i].(*ast.Ident); ok {
+		switch node := n.(type) {
+		case *ast.AssignStmt:
+			for i, rhs := range node.Rhs {
+				if i < len(node.Lhs) {
+					if ident, ok := node.Lhs[i].(*ast.Ident); ok {
 						if root := rootIdentOfExpr(rhs); activeAliases[root] || vettedVars[root] {
 							vettedVars[ident.Name] = true
 						}
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for i, rhs := range node.Values {
+				if i < len(node.Names) {
+					if root := rootIdentOfExpr(rhs); activeAliases[root] || vettedVars[root] {
+						vettedVars[node.Names[i].Name] = true
 					}
 				}
 			}
@@ -1286,9 +1327,14 @@ func checkUnannotatedHandRolledFunc(
 func matchStandardFormatParserName(name string) (formatSpec, bool) {
 	lower := strings.ToLower(name)
 	hasVerb := false
-	for _, v := range parserVerbs {
-		if strings.HasPrefix(lower, v) {
-			hasVerb = true
+	for _, seg := range strings.Split(lower, "_") {
+		for _, v := range parserVerbs {
+			if strings.HasPrefix(seg, v) {
+				hasVerb = true
+				break
+			}
+		}
+		if hasVerb {
 			break
 		}
 	}
