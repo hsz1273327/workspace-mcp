@@ -66,16 +66,21 @@ type caseInsensitiveSiblingFinder interface {
 }
 
 type rootDocSource struct {
-	root    *security.SafeRoot
-	baseDir string
+	root       *security.SafeRoot
+	baseDir    string
+	dirEntries map[string]map[string]string
 }
 
-func (s *rootDocSource) Exists(relPath string) (bool, error) {
-	f, err := security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
+func (s *rootDocSource) openSafe(relPath string) (*os.File, error) {
+	return security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
 		RejectSymlinks:  true,
 		DenyGitMetadata: true,
 		RegularOnly:     true,
 	})
+}
+
+func (s *rootDocSource) Exists(relPath string) (bool, error) {
+	f, err := s.openSafe(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return false, nil
@@ -87,11 +92,7 @@ func (s *rootDocSource) Exists(relPath string) (bool, error) {
 }
 
 func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {
-	f, err := security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
-		RejectSymlinks:  true,
-		DenyGitMetadata: true,
-		RegularOnly:     true,
-	})
+	f, err := s.openSafe(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, false, nil
@@ -106,49 +107,51 @@ func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool
 	return b, true, nil
 }
 
-// Why: Mixed-case sibling files on case-sensitive filesystems (e.g., docs/Guide.MD
-// paired with docs/Guide.ZH-CN.MD) must still trigger bilingual parity checks; we check
-// the exact path first so symlink/FIFO fail-closed errors still fire immediately.
+// Why: Cache per-directory lowercase->actual entry maps so (1) repeated sibling lookups
+// stay O(1) instead of rescanning large docs/ dirs, (2) case-insensitive filesystems
+// (macOS/Windows) still report canonical on-disk casing, and (3) every matched entry is
+// still verified via SafeRoot (preserving symlink/FIFO fail-closed behavior).
 func (s *rootDocSource) FindSiblingCaseInsensitive(relPath string) (string, bool, error) {
-	if exists, err := s.Exists(relPath); err != nil || exists {
-		return relPath, exists, err
-	}
 	if s.baseDir == "" {
-		return "", false, nil
+		exists, err := s.Exists(relPath)
+		return relPath, exists, err
 	}
 	slashed := filepath.ToSlash(relPath)
 	dir := path.Dir(slashed)
-	baseLower := strings.ToLower(path.Base(slashed))
-	scanDir := s.baseDir
-	if dir != "." {
-		scanDir = filepath.Join(s.baseDir, filepath.FromSlash(dir))
-	}
-	entries, err := os.ReadDir(scanDir)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "", false, nil
+	entries, cached := s.dirEntries[dir]
+	if !cached {
+		raw, err := os.ReadDir(filepath.Join(s.baseDir, filepath.FromSlash(dir)))
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return "", false, err
 		}
-		return "", false, err
-	}
-	for _, entry := range entries {
-		if strings.ToLower(entry.Name()) == baseLower {
-			candidate := entry.Name()
-			if dir != "." {
-				candidate = dir + "/" + entry.Name()
+		if err == nil {
+			entries = make(map[string]string, len(raw))
+			for _, e := range raw {
+				lower := strings.ToLower(e.Name())
+				if _, ok := entries[lower]; !ok {
+					entries[lower] = e.Name()
+				}
 			}
-			exists, existsErr := s.Exists(candidate)
-			return candidate, exists, existsErr
 		}
+		if s.dirEntries == nil {
+			s.dirEntries = make(map[string]map[string]string)
+		}
+		s.dirEntries[dir] = entries
 	}
-	return "", false, nil
+	actualName, ok := entries[strings.ToLower(path.Base(slashed))]
+	if !ok {
+		return "", false, nil
+	}
+	candidate := actualName
+	if dir != "." {
+		candidate = dir + "/" + actualName
+	}
+	exists, err := s.Exists(candidate)
+	return candidate, exists, err
 }
 
 func (s *rootDocSource) Size(relPath string) (int64, bool, error) {
-	f, err := security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
-		RejectSymlinks:  true,
-		DenyGitMetadata: true,
-		RegularOnly:     true,
-	})
+	f, err := s.openSafe(relPath)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return 0, false, nil

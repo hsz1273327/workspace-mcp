@@ -535,6 +535,20 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if err := checkBilingualDocsWithSource(src, []string{"docs/Guide.MD"}, map[string]struct{}{"docs/Guide.MD": {}}, eff); err == nil || !strings.Contains(err.Error(), "docs/Guide.ZH-CN.MD") {
 			t.Fatalf("expected index gitIndexDocSource parity check to detect mixed-case sibling docs/Guide.ZH-CN.MD, got %v", err)
 		}
+		// Direct rootDocSource check: returns canonical on-disk casing and caches directory entries.
+		root, err := security.OpenSafeRoot(repoDir)
+		if err != nil {
+			t.Fatalf("OpenSafeRoot: %v", err)
+		}
+		defer func() { _ = root.Close() }()
+		rsrc := &rootDocSource{root: root, baseDir: repoDir}
+		gotPath, ok, err := rsrc.FindSiblingCaseInsensitive("docs/Guide.zh-CN.md")
+		if err != nil || !ok || gotPath != "docs/Guide.ZH-CN.MD" {
+			t.Fatalf("expected canonical on-disk path docs/Guide.ZH-CN.MD, got (%q, %v, %v)", gotPath, ok, err)
+		}
+		if _, cached := rsrc.dirEntries["docs"]; !cached {
+			t.Fatalf("expected rootDocSource to cache dirEntries for docs/")
+		}
 	})
 
 	t.Run("ignores global remote.origin.url and enforces remote alignment even when doc flags are false", func(t *testing.T) {
