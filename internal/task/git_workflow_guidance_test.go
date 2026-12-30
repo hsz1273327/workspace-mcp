@@ -286,7 +286,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 		t.Fatalf("expected exact assets switch guidance, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
 	}
 
-	// 4b. doc/* branch omits workflow_guidance until per-phase copy is registered.
+	// 4b. doc/* branch emits distinct branch_create vs switch guidance without design-doc list.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "branch_create",
 		Project: proj,
@@ -296,10 +296,21 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create doc/: %v", err)
 	}
-	if res.ExitCode != 0 || res.WorkflowGuidance != "" {
-		t.Fatalf("expected empty guidance on doc/ without template, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	if res.ExitCode != 0 || res.WorkflowGuidance != workflow.DocBranchCreateGuidance {
+		t.Fatalf("expected exact doc branch_create guidance, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
 	}
-	assertWorkflowGuidanceOmittedInJSON(t, res)
+	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+		Action:  "switch",
+		Project: proj,
+		WorkDir: proj,
+		Branch:  "doc/readme-sync",
+	})
+	if err != nil {
+		t.Fatalf("switch doc/: %v", err)
+	}
+	if res.ExitCode != 0 || res.WorkflowGuidance != workflow.DocBranchSwitchGuidance {
+		t.Fatalf("expected exact doc switch guidance, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	}
 
 	// 5. switch to master (unmatched prefix) returns empty guidance.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
