@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/yuin/goldmark"
@@ -99,6 +100,26 @@ func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool
 	return b, true, nil
 }
 
+func (s *rootDocSource) Size(relPath string) (int64, bool, error) {
+	f, err := security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
+		RejectSymlinks:  true,
+		DenyGitMetadata: true,
+		RegularOnly:     true,
+	})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, false, err
+	}
+	return fi.Size(), true, nil
+}
+
 type gitIndexDocSource struct {
 	ctx               context.Context
 	repoRoot          string
@@ -127,31 +148,73 @@ func (s *gitIndexDocSource) gitBaseArgs(subArgs ...string) []string {
 	return args
 }
 
+func gitCLocaleEnv(base []string) []string {
+	if len(base) == 0 {
+		base = os.Environ()
+	}
+	out := make([]string, 0, len(base)+3)
+	for _, kv := range base {
+		if strings.HasPrefix(kv, "LC_ALL=") ||
+			strings.HasPrefix(kv, "LC_MESSAGES=") ||
+			strings.HasPrefix(kv, "LANGUAGE=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, "LC_ALL=C", "LC_MESSAGES=C", "LANGUAGE=C")
+}
+
+// statObject queries object existence and byte size via `git cat-file --batch-check`.
+//
+// Why: `cat-file -e/-s` emits localized stderr under non-C locales, causing substring
+// matching on stderr to misclassify missing/deleted index paths as fatal errors and
+// hard-block legitimate `git rm` commits. `--batch-check` is a plumbing protocol that
+// exits 0 and prints `<spec> missing` on stdout regardless of locale; we also force C
+// locale as defense-in-depth.
+func (s *gitIndexDocSource) statObject(relPath string) (int64, bool, error) {
+	spec := s.objectSpec(relPath)
+	if strings.ContainsAny(spec, "\r\n\x00") {
+		return 0, false, fmt.Errorf("invalid git object spec %q: contains control character", relPath)
+	}
+	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "--batch-check=%(objecttype)\t%(objectsize)")...)
+	cmd.Dir = s.repoRoot
+	cmd.Env = gitCLocaleEnv(s.cmdEnv)
+	cmd.Stdin = strings.NewReader(spec + "\n")
+	out, err := procutil.OutputWithContext(s.ctx, cmd)
+	if err != nil {
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return 0, false, s.ctx.Err()
+		}
+		return 0, false, fmt.Errorf("git cat-file --batch-check %q: %w", relPath, err)
+	}
+	line := strings.TrimRight(string(out), "\r\n")
+	if line == spec+" missing" {
+		return 0, false, nil
+	}
+	objType, sizeStr, ok := strings.Cut(line, "\t")
+	if !ok || objType == "" {
+		return 0, false, fmt.Errorf("unexpected git cat-file --batch-check %q output %q", relPath, line)
+	}
+	n, parseErr := strconv.ParseInt(sizeStr, 10, 64)
+	if parseErr != nil {
+		return 0, false, fmt.Errorf("parse git cat-file --batch-check %q size %q: %w", relPath, sizeStr, parseErr)
+	}
+	return n, true, nil
+}
+
 func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
 	if _, ok := s.worktreeOverrides[relPath]; ok {
 		return (&rootDocSource{root: s.root}).Exists(relPath)
 	}
-	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "-e", s.objectSpec(relPath))...)
-	cmd.Dir = s.repoRoot
-	cmd.Env = s.cmdEnv
-	_, err := procutil.OutputWithContext(s.ctx, cmd)
-	if err == nil {
-		return true, nil
+	_, exists, err := s.statObject(relPath)
+	return exists, err
+}
+
+func (s *gitIndexDocSource) Size(relPath string) (int64, bool, error) {
+	if _, ok := s.worktreeOverrides[relPath]; ok {
+		return (&rootDocSource{root: s.root}).Size(relPath)
 	}
-	if s.ctx != nil && s.ctx.Err() != nil {
-		return false, s.ctx.Err()
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) {
-		stderr := strings.ToLower(strings.TrimSpace(string(exitErr.Stderr)))
-		if strings.Contains(stderr, "does not exist") ||
-			strings.Contains(stderr, "not a valid object name") ||
-			strings.Contains(stderr, "exists on disk, but not in") ||
-			(exitErr.ExitCode() == 1 && stderr == "") {
-			return false, nil
-		}
-	}
-	return false, fmt.Errorf("git cat-file -e %q: %w", relPath, err)
+	return s.statObject(relPath)
 }
 
 func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {

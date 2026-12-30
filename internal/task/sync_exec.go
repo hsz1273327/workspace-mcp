@@ -103,13 +103,15 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		cmdEnv    []string
 		creds     *ControlCredentials
 	)
+	var policyWarnings []string
 	if trimmedCLI == "git" {
 		finalArgs, cmdEnv, creds, err = m.prepareControlGitExec(project, repoRoot, resolvedDir, args, checkRemotes)
 		if err != nil {
 			return nil, err
 		}
 		if runCommitPolicy {
-			if err := m.evaluateGitCommitPolicy(execCtx, repoRoot, resolvedDir, project, args, cmdEnv); err != nil {
+			policyWarnings, err = m.evaluateGitCommitPolicy(execCtx, repoRoot, resolvedDir, project, args, cmdEnv)
+			if err != nil {
 				return nil, err
 			}
 		}
@@ -223,6 +225,11 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		"duration_ms", duration.Milliseconds(),
 	)
 
+	var warnings []string
+	//Why: Only surface non-blocking commit-policy warnings when the git command itself succeeded so failed commits stay noise-free.
+	if exitCode == 0 && len(policyWarnings) > 0 {
+		warnings = policyWarnings
+	}
 	return &SyncResult{
 		ExitCode:    exitCode,
 		Output:      inline,
@@ -232,6 +239,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		DurationMs:  duration.Milliseconds(),
 		TimedOut:    timedOut,
 		RuntimeMode: runtime.ModeDirect,
+		Warnings:    warnings,
 	}, nil
 }
 
