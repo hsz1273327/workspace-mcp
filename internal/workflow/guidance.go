@@ -170,6 +170,10 @@ func ClassifyBranch(branch string) BranchPhase {
 // refs/remotes/origin/, origin/) and returns a canonical branch name.
 // Non-branch refs such as empty strings, "HEAD", tags, rev expressions
 // (containing ~, ^, :, .., or @{), or raw commit SHAs return "".
+// Why: Stripping "origin/" and rejecting 7-40 hex-only strings is an intentional
+// heuristic trade-off for common branch naming: it normalizes remote-tracking refs
+// without querying Git while preventing detached/raw commit SHAs from polluting
+// per-branch counters (pure 7-40 hex branch names like "deadbeef" fail closed).
 func NormalizeBranchRef(ref string) string {
 	r := strings.TrimSpace(ref)
 	if r == "" || strings.EqualFold(r, "HEAD") || strings.HasPrefix(r, "refs/tags/") {

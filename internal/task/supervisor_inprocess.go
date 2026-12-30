@@ -182,20 +182,40 @@ func (m *Manager) StartInProcessBG(opts InProcessBGOptions) (*BGTaskInfo, error)
 		cleanupOnFailure(BGStatusFailed)
 		return nil, err
 	}
-	//Why: Evaluate WorkflowGuidanceFn only after commitBG succeeds and before
+	// Why: Evaluate WorkflowGuidanceFn only after commitBG succeeds and before
 	// watchInProcessBGTask starts so failed admissions never mutate side-effecting
 	// counters and completion notifications always observe the resolved copy.
-	if opts.WorkflowGuidanceFn != nil {
-		if resolved := opts.WorkflowGuidanceFn(); resolved != "" {
-			bt.mu.Lock()
-			bt.info.WorkflowGuidance = resolved
-			bt.mu.Unlock()
-		}
+	if resolved := evalWorkflowGuidance(id, opts.WorkflowGuidanceFn); resolved != "" {
+		bt.mu.Lock()
+		bt.info.WorkflowGuidance = resolved
+		bt.mu.Unlock()
 	}
 
 	snap := bt.snapshot()
 	go m.watchInProcessBGTask(taskCtx, bt, writer, opts.Run)
 	return &snap, nil
+}
+
+// evalWorkflowGuidance invokes a post-commitBG guidance callback with panic
+// isolation.
+// Why: Once commitBG succeeds, the task is registered in bgWG and (for external
+// commands) the child process has already started; an unrecovered panic before
+// launching the watcher goroutine would leak bgWG, leave doneCh unclosed, and
+// block Drain/Shutdown indefinitely.
+func evalWorkflowGuidance(taskID string, fn func() string) (resolved string) {
+	if fn == nil {
+		return ""
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Warn("WorkflowGuidanceFn panicked; continuing without dynamic guidance",
+				"task_id", taskID,
+				"panic", r,
+			)
+			resolved = ""
+		}
+	}()
+	return fn()
 }
 
 func (m *Manager) watchInProcessBGTask(taskCtx context.Context, bt *bgTask, out io.Writer, run func(context.Context, io.Writer) (int, error)) {

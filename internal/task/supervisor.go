@@ -53,19 +53,19 @@ type bgPreparedCmd struct {
 
 // bgLaunchSpec parameterizes the unified background task supervisor launch primitive.
 type bgLaunchSpec struct {
-	IDPrefix         string
-	Kind             BGTaskKind
-	Project          string
-	RepoRoot         string
-	WorkDir          string
-	CommandLabel     string
+	IDPrefix           string
+	Kind               BGTaskKind
+	Project            string
+	RepoRoot           string
+	WorkDir            string
+	CommandLabel       string
 	WorkflowGuidance   string
 	WorkflowGuidanceFn func() string
-	ReadOnly         bool
-	Timeout          time.Duration
-	DefaultTimeout   time.Duration
-	NotifyOverride   *bool
-	ExtraCheckLocked func() error
+	ReadOnly           bool
+	Timeout            time.Duration
+	DefaultTimeout     time.Duration
+	NotifyOverride     *bool
+	ExtraCheckLocked   func() error
 	// Reserve overrides default reserveBGSlotWithID (used by DevContainer lifecycle tasks
 	// that must atomically acquire activeLifecycle alongside the BG slot).
 	Reserve func(id string) (commit func(id string, bt *bgTask) error, release func(), err error)
@@ -210,15 +210,13 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	if err := commitBG(id, bt); err != nil {
 		return nil, err
 	}
-	//Why: Evaluate WorkflowGuidanceFn only after commitBG succeeds and before
+	// Why: Evaluate WorkflowGuidanceFn only after commitBG succeeds and before
 	// watchBGTask starts so failed admissions/starts never mutate side-effecting
 	// counters and completion notifications always observe the resolved copy.
-	if spec.WorkflowGuidanceFn != nil {
-		if resolved := spec.WorkflowGuidanceFn(); resolved != "" {
-			bt.mu.Lock()
-			bt.info.WorkflowGuidance = resolved
-			bt.mu.Unlock()
-		}
+	if resolved := evalWorkflowGuidance(id, spec.WorkflowGuidanceFn); resolved != "" {
+		bt.mu.Lock()
+		bt.info.WorkflowGuidance = resolved
+		bt.mu.Unlock()
 	}
 
 	snap := bt.snapshot()

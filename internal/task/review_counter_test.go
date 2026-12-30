@@ -3,8 +3,9 @@ package task
 import (
 	"context"
 	"errors"
-	"os/exec"
 	"fmt"
+	"io"
+	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
@@ -154,7 +155,25 @@ func TestWorkflowGuidanceFnNotEvaluatedOnFailedStart(t *testing.T) {
 		t.Fatal("expected StartExternalBG Prepare error")
 	}
 
-	// 2. Shutdown rejection (admission failure) must not invoke WorkflowGuidanceFn either.
+	// 2. Post-Prepare cmd.Start failure must not invoke WorkflowGuidanceFn either.
+	_, err = mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "rev",
+		Project:      proj,
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: start-fail",
+		WorkflowGuidanceFn: func() string {
+			mgr.RecordReviewRound(proj, "feature/fail-no-count")
+			return "should-not-run"
+		},
+		Prepare: func(ctx context.Context) (*exec.Cmd, func(), error) {
+			return exec.CommandContext(ctx, filepath.Join(t.TempDir(), "nonexistent-binary-for-test")), nil, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected StartExternalBG cmd.Start error")
+	}
+
+	// 3. Shutdown rejection on StartExternalBG must not invoke WorkflowGuidanceFn.
 	mgr2, proj2 := newTestManagerWithReminder(t, true, 2)
 	mgr2.Shutdown()
 	_, err = mgr2.StartExternalBG(ExternalBGOptions{
@@ -173,9 +192,87 @@ func TestWorkflowGuidanceFnNotEvaluatedOnFailedStart(t *testing.T) {
 	if err == nil {
 		t.Fatal("expected StartExternalBG rejection after shutdown")
 	}
+	if c, rem := mgr2.RecordReviewRound(proj2, "feature/fail-no-count"); c != 1 || rem {
+		t.Fatalf("expected mgr2 counter unaffected by shutdown rejection, got (%d, %v)", c, rem)
+	}
 
-	// Next genuine round on feature/fail-no-count must still be round 1 (not 2 or 3).
+	// 4. Shutdown rejection on StartInProcessBG must not invoke WorkflowGuidanceFn.
+	mgr3, proj3 := newTestManagerWithReminder(t, true, 2)
+	mgr3.Shutdown()
+	_, err = mgr3.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:     "rev",
+		Project:      proj3,
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: inprocess-shutdown-reject",
+		WorkflowGuidanceFn: func() string {
+			mgr3.RecordReviewRound(proj3, "feature/fail-no-count")
+			return "should-not-run"
+		},
+		Run: func(context.Context, io.Writer) (int, error) {
+			return 0, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected StartInProcessBG rejection after shutdown")
+	}
+	if c, rem := mgr3.RecordReviewRound(proj3, "feature/fail-no-count"); c != 1 || rem {
+		t.Fatalf("expected mgr3 counter unaffected by in-process shutdown rejection, got (%d, %v)", c, rem)
+	}
+
+	// Next genuine round on mgr must still be round 1 (unaffected by Prepare or cmd.Start failures).
 	if c, rem := mgr.RecordReviewRound(proj, "feature/fail-no-count"); c != 1 || rem {
 		t.Fatalf("expected counter unaffected by failed start, got (%d, %v)", c, rem)
 	}
+}
+
+func TestWorkflowGuidanceFnPanicDoesNotLeakTask(t *testing.T) {
+	mgr, proj := newTestManagerWithReminder(t, true, 2)
+	info, err := mgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:         "rev",
+		Project:          proj,
+		WorkDir:          t.TempDir(),
+		CommandLabel:     "review_code[diff]: panic-guidance",
+		WorkflowGuidance: "fallback-guidance",
+		WorkflowGuidanceFn: func() string {
+			panic("simulated guidance panic")
+		},
+		Run: func(context.Context, io.Writer) (int, error) {
+			return 0, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInProcessBG failed: %v", err)
+	}
+	if info.WorkflowGuidance != "fallback-guidance" {
+		t.Fatalf("expected static fallback guidance after panic, got %q", info.WorkflowGuidance)
+	}
+	done, err := mgr.WaitBG(context.Background(), info.ID, 0, 4096, 5*time.Second)
+	if err != nil || done.Task.Status != BGStatusCompleted {
+		t.Fatalf("expected in-process task to complete cleanly after WorkflowGuidanceFn panic, err=%v status=%q", err, done.Task.Status)
+	}
+
+	extInfo, err := mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:         "rev",
+		Project:          proj,
+		WorkDir:          t.TempDir(),
+		CommandLabel:     "review_code[diff]: external-panic-guidance",
+		WorkflowGuidance: "ext-fallback",
+		WorkflowGuidanceFn: func() string {
+			panic("simulated external guidance panic")
+		},
+		Prepare: func(ctx context.Context) (*exec.Cmd, func(), error) {
+			return exec.CommandContext(ctx, "true"), nil, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartExternalBG failed: %v", err)
+	}
+	if extInfo.WorkflowGuidance != "ext-fallback" {
+		t.Fatalf("expected external static fallback guidance after panic, got %q", extInfo.WorkflowGuidance)
+	}
+	extDone, err := mgr.WaitBG(context.Background(), extInfo.ID, 0, 4096, 5*time.Second)
+	if err != nil || extDone.Task.Status != BGStatusCompleted {
+		t.Fatalf("expected external task to complete cleanly after WorkflowGuidanceFn panic, err=%v status=%q", err, extDone.Task.Status)
+	}
+	mgr.Shutdown()
 }
