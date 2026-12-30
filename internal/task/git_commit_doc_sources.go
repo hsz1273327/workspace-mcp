@@ -440,6 +440,9 @@ func (s *gitIndexDocSource) resolveRegularHash(relPath string) (plumbing.Hash, b
 }
 
 func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
+	if err := s.checkCtx(); err != nil {
+		return false, err
+	}
 	if _, ok := s.worktreeOverrides[relPath]; ok {
 		return (&rootDocSource{root: s.root}).Exists(relPath)
 	}

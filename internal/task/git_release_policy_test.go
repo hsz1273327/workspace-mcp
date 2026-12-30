@@ -1096,15 +1096,36 @@ func TestGoGitDocSourcesHonorContextCancellation(t *testing.T) {
 
 	// 1. Pre-warmed index and ref sources honor subsequent context cancellation.
 	ctx, cancel := context.WithCancel(context.Background())
-	idxSrc := &gitIndexDocSource{ctx: ctx, repoRoot: repoDir, resolvedDir: repoDir, cmdEnv: cmdEnv}
+	safeRoot, err := security.OpenSafeRoot(repoDir)
+	if err != nil {
+		t.Fatalf("OpenSafeRoot: %v", err)
+	}
+	defer func() { _ = safeRoot.Close() }()
+	idxSrc := &gitIndexDocSource{
+		ctx:               ctx,
+		repoRoot:          repoDir,
+		resolvedDir:       repoDir,
+		cmdEnv:            cmdEnv,
+		root:              safeRoot,
+		worktreeOverrides: map[string]struct{}{"docs/guide.zh-CN.md": {}},
+	}
 	if _, _, err := idxSrc.ReadPrefix("docs/guide.md", 64); err != nil {
 		t.Fatalf("warm index ReadPrefix: %v", err)
+	}
+	if ok, err := idxSrc.Exists("docs/guide.zh-CN.md"); err != nil || !ok {
+		t.Fatalf("warm overridden Exists = (%v, %v), want (true, nil)", ok, err)
 	}
 	refSrc := &gitIndexDocSource{ctx: ctx, repoRoot: repoDir, resolvedDir: repoDir, refPrefix: "HEAD", cmdEnv: cmdEnv}
 	if _, err := refSrc.FindSiblingsCaseInsensitive("docs/guide.zh-CN.md"); err != nil {
 		t.Fatalf("warm ref FindSiblingsCaseInsensitive: %v", err)
 	}
 	cancel()
+	if _, err := idxSrc.Exists("docs/guide.zh-CN.md"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from overridden Exists, got %v", err)
+	}
+	if _, err := idxSrc.Exists("docs/guide.md"); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled from cached index Exists, got %v", err)
+	}
 	if _, _, err := idxSrc.Size("docs/guide.md"); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled from cached index Size, got %v", err)
 	}
