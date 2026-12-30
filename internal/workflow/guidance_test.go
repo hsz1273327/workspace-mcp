@@ -566,3 +566,39 @@ func TestNormalizeBranchRef(t *testing.T) {
 		}
 	}
 }
+
+func TestBranchGuidanceTemplatesLanguageAgnostic(t *testing.T) {
+	allTemplates := map[string]string{
+		"DesignBranchCreateGuidance":  DesignBranchCreateGuidance,
+		"DesignBranchSwitchGuidance":  DesignBranchSwitchGuidance,
+		"FeatureBranchCreateGuidance": FeatureBranchCreateGuidance,
+		"FeatureBranchSwitchGuidance": FeatureBranchSwitchGuidance,
+		"FixBranchCreateGuidance":     FixBranchCreateGuidance,
+		"FixBranchSwitchGuidance":     FixBranchSwitchGuidance,
+		"ReviewBranchCreateGuidance":  ReviewBranchCreateGuidance,
+		"ReviewBranchSwitchGuidance":  ReviewBranchSwitchGuidance,
+		"DocBranchCreateGuidance":     DocBranchCreateGuidance,
+		"DocBranchSwitchGuidance":     DocBranchSwitchGuidance,
+		"AssetsBranchCreateGuidance":  AssetsBranchCreateGuidance,
+		"AssetsBranchSwitchGuidance":  AssetsBranchSwitchGuidance,
+	}
+	for name, tmpl := range allTemplates {
+		for _, forbidden := range []string{"//Why:", "// Why:", "vet/lint/race"} {
+			if strings.Contains(tmpl, forbidden) {
+				t.Errorf("%s contains Go-specific %q wording: %q", name, forbidden, tmpl)
+			}
+		}
+	}
+
+	for name, tmpl := range map[string]string{
+		"FeatureBranchSwitchGuidance": FeatureBranchSwitchGuidance,
+		"FixBranchSwitchGuidance":     FixBranchSwitchGuidance,
+	} {
+		if !strings.Contains(tmpl, "native-syntax Why:") {
+			t.Errorf("%s missing language-agnostic native-syntax Why: wording: %q", name, tmpl)
+		}
+		if !strings.Contains(tmpl, "static/lint/test checks (including race/concurrency checks where supported)") {
+			t.Errorf("%s missing language-agnostic verification wording: %q", name, tmpl)
+		}
+	}
+}

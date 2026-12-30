@@ -184,7 +184,7 @@ func TestBuildReviewPromptModesAndFilters(t *testing.T) {
 	for _, want := range []string{
 		"Audit for anti-patterns",
 		"- **Anti-Patterns**:",
-		"- **//Why: Dispositions**:",
+		"- **Why: Dispositions**:",
 	} {
 		if !strings.Contains(diffPrompt, want) {
 			t.Fatalf("default diff prompt missing %q:\n%s", want, diffPrompt)
@@ -381,12 +381,25 @@ func TestBuildGitReviewPathspecs(t *testing.T) {
 
 func TestReviewPromptScopeBoundaryGuidance(t *testing.T) {
 	requiredSnippets := []string{
-		"//Why:",
-		"// Non-goal:",
-		"// Security boundary:",
+		"`Why:`",
+		"`Non-goal:`",
+		"`Security boundary:`",
+		"in the target language's native comment syntax",
 		"omit those declared non-goals from `Blocker`/`Medium` findings",
 		"never suppress genuine bugs, data races, or violations of the stated boundary itself",
 		"note any newly added or narrowed boundary comments in `Summary`",
+	}
+
+	for name, tmpl := range map[string]string{
+		"reviewScopeBoundaryRule": reviewScopeBoundaryRule,
+		"DefaultDiffReviewPrompt": DefaultDiffReviewPrompt,
+		"DefaultFullReviewPrompt": DefaultFullReviewPrompt,
+	} {
+		for _, forbidden := range []string{"//Why:", "// Why:", "// Non-goal:", "// Security boundary:"} {
+			if strings.Contains(tmpl, forbidden) {
+				t.Fatalf("%s contains Go-specific %q syntax:\n%s", name, forbidden, tmpl)
+			}
+		}
 	}
 
 	for _, mode := range []ReviewMode{ReviewModeDiff, ReviewModeFull, ReviewModeSecurity, ReviewModeArch} {
@@ -415,7 +428,7 @@ func TestReviewPromptScopeBoundaryGuidance(t *testing.T) {
 		if !strings.Contains(customPrompt, "CUSTOM_ONLY_TEMPLATE") {
 			t.Fatalf("mode %q expected custom template to be preserved:\n%s", mode, customPrompt)
 		}
-		if strings.Contains(customPrompt, "// Security boundary:") {
+		if strings.Contains(customPrompt, "`Security boundary:`") {
 			t.Fatalf("mode %q expected custom template not to be mutated with built-in scope-boundary rule:\n%s", mode, customPrompt)
 		}
 	}

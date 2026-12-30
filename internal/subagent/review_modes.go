@@ -29,7 +29,7 @@ const (
 // and intentional non-goal comments without suppressing real bugs or boundary violations.
 // Why: Maintainer-directed non-goal and threat-model declarations prevent repetitive review
 // churn while surfacing newly added or narrowed boundary comments in Summary for human review.
-const reviewScopeBoundaryRule = "Honor explicit, clearly reasoned inline scope-boundary comments (`//Why:`, `// Non-goal:`, `// Security boundary:`, allowing optional whitespace or language-appropriate comment prefixes such as `#` or `<!-- -->`) declaring intentional non-goals or threat-model boundaries: omit those declared non-goals from `Blocker`/`Medium` findings (never suppress genuine bugs, data races, or violations of the stated boundary itself), and briefly note any newly added or narrowed boundary comments in `Summary` for human confirmation."
+const reviewScopeBoundaryRule = "Honor explicit, clearly reasoned inline rationale and scope-boundary comments (`Why:`, `Non-goal:`, `Security boundary:`, in the target language's native comment syntax such as `//`, `#`, `--`, or `<!-- -->`) declaring intentional trade-offs, non-goals, or threat-model boundaries: omit those declared non-goals from `Blocker`/`Medium` findings (never suppress genuine bugs, data races, or violations of the stated boundary itself), and briefly note any newly added or narrowed boundary comments in `Summary` for human confirmation."
 
 // DefaultSecurityReviewPrompt is the built-in prompt template for mode="security" reviews.
 const DefaultSecurityReviewPrompt = `You are an independent, read-only senior application security reviewer running inside the target repository.

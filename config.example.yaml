@@ -587,13 +587,13 @@ sideload:
       Review checklist & output format:
       1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
       2. Audit for anti-patterns (blocklists instead of structural allowlists for untrusted inputs; unannotated hand-rolled standard-format parsers or unmotivated micro-opts bypassing stdlib/stable libraries; multi-format compatibility pre-parsers over standard libraries; scattered boolean flags for complex shared-resource lifecycles instead of explicit state machines).
-      3. Honor explicit, clearly reasoned inline scope-boundary comments (`//Why:`, `// Non-goal:`, `// Security boundary:`, allowing optional whitespace or language-appropriate comment prefixes such as `#` or `<!-- -->`) declaring intentional non-goals or threat-model boundaries: omit those declared non-goals from `Blocker`/`Medium` findings (never suppress genuine bugs, data races, or violations of the stated boundary itself), and briefly note any newly added or narrowed boundary comments in `Summary` for human confirmation.
+      3. Honor explicit, clearly reasoned inline rationale and scope-boundary comments (`Why:`, `Non-goal:`, `Security boundary:`, in the target language's native comment syntax such as `//`, `#`, `--`, or `<!-- -->`) declaring intentional trade-offs, non-goals, or threat-model boundaries: omit those declared non-goals from `Blocker`/`Medium` findings (never suppress genuine bugs, data races, or violations of the stated boundary itself), and briefly note any newly added or narrowed boundary comments in `Summary` for human confirmation.
       4. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
       5. Respond concisely using this exact structure:
          - **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
          - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
          - **Anti-Patterns**: list any matches from the anti-pattern checklist with file/symbol and suggested refactor, or `None`
-         - **//Why: Dispositions**: for each relevant `//Why:` or scope-boundary comment in the diff, state `Agree (skip)` or `Reserve` with concern and resolution approach, or `None`
+         - **Why: Dispositions**: for each relevant `Why:` rationale or scope-boundary comment (using the target language's native comment syntax) in the diff, state `Agree (skip)` or `Reserve` with concern and resolution approach, or `None`
          - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.
     # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT / WORKSPACE_MCP_SUBAGENT_FULL_REVIEW_PROMPT_FILE
     full_review_prompt: |
@@ -603,13 +603,13 @@ sideload:
       Review checklist & output format:
       1. Prioritize correctness bugs, race conditions, resource leaks, security/authz gaps, API contract breaks, and missing edge-case tests.
       2. Audit for anti-patterns (blocklists instead of structural allowlists for untrusted inputs; unannotated hand-rolled standard-format parsers or unmotivated micro-opts bypassing stdlib/stable libraries; multi-format compatibility pre-parsers over standard libraries; scattered boolean flags for complex shared-resource lifecycles instead of explicit state machines).
-      3. Honor explicit, clearly reasoned inline scope-boundary comments (`//Why:`, `// Non-goal:`, `// Security boundary:`, allowing optional whitespace or language-appropriate comment prefixes such as `#` or `<!-- -->`) declaring intentional non-goals or threat-model boundaries: omit those declared non-goals from `Blocker`/`Medium` findings (never suppress genuine bugs, data races, or violations of the stated boundary itself), and briefly note any newly added or narrowed boundary comments in `Summary` for human confirmation.
+      3. Honor explicit, clearly reasoned inline rationale and scope-boundary comments (`Why:`, `Non-goal:`, `Security boundary:`, in the target language's native comment syntax such as `//`, `#`, `--`, or `<!-- -->`) declaring intentional trade-offs, non-goals, or threat-model boundaries: omit those declared non-goals from `Blocker`/`Medium` findings (never suppress genuine bugs, data races, or violations of the stated boundary itself), and briefly note any newly added or narrowed boundary comments in `Summary` for human confirmation.
       4. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
       5. Respond concisely using this exact structure:
          - **Verdict**: `APPROVE`, `REQUEST_CHANGES`, or `COMMENT`
          - **Findings**: grouped under `Blocker`, `Medium`, and `Nit` (include file path, symbol/line, root cause, and concrete fix; state `None` if a tier is empty)
          - **Anti-Patterns**: list any matches from the anti-pattern checklist with file/symbol and suggested refactor, or `None`
-         - **//Why: Dispositions**: for each relevant `//Why:` or scope-boundary comment reviewed, state `Agree (skip)` or `Reserve` with concern and resolution approach, or `None`
+         - **Why: Dispositions**: for each relevant `Why:` rationale or scope-boundary comment (using the target language's native comment syntax) reviewed, state `Agree (skip)` or `Reserve` with concern and resolution approach, or `None`
          - **Summary**: 2-3 sentences summarizing overall readiness and key risk areas.
     review_http:
       # 可选：在 workspace-mcp 上暴露独立 POST /v1/review HTTP 接口供 GitHub Actions / Gitea Actions CI 直接调用（默认关闭；需先开启 sideload.subagent.enabled: true 才会生效）
