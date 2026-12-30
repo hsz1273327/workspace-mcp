@@ -304,8 +304,11 @@ func TestBuildBranchGuidance_DefaultDiscoveryOnly(t *testing.T) {
 	if got := BuildBranchGuidance("review/demo", repo); got != wantReview {
 		t.Errorf("got %q, want %q", got, wantReview)
 	}
-	if got := BuildBranchGuidance("doc/readme", repo); got != "" {
-		t.Errorf("expected empty guidance for doc/ without template, got %q", got)
+	if got := BuildBranchGuidance("doc/readme", repo); got != DocBranchSwitchGuidance {
+		t.Errorf("got %q, want %q", got, DocBranchSwitchGuidance)
+	}
+	if got := BuildBranchGuidance("master", repo); got != "" {
+		t.Errorf("expected empty guidance for unmanaged branch, got %q", got)
 	}
 }
 
@@ -492,6 +495,32 @@ func TestBuildBranchGuidanceForAction_AssetsDualCopy(t *testing.T) {
 		t.Fatalf("assets/ should not append docs/design/*.md list: create=%q switch=%q", gotCreate, gotSwitch)
 	}
 	if gotUnknown := BuildBranchGuidanceForAction("assets/card-portraits", BranchAction("merge"), repo); gotUnknown != "" {
+		t.Fatalf("expected empty guidance for unknown action, got %q", gotUnknown)
+	}
+}
+
+func TestBuildBranchGuidanceForAction_DocDualCopy(t *testing.T) {
+	repo := t.TempDir()
+	designDir := filepath.Join(repo, "docs", "design")
+	if err := os.MkdirAll(designDir, 0o755); err != nil {
+		t.Fatalf("mkdir design: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(designDir, "v0.6.0.md"), []byte("body"), 0o600); err != nil {
+		t.Fatalf("write design doc: %v", err)
+	}
+
+	gotCreate := BuildBranchGuidanceForAction("doc/readme-sync", ActionBranchCreate, repo)
+	if gotCreate != DocBranchCreateGuidance {
+		t.Fatalf("doc/ branch_create = %q, want %q", gotCreate, DocBranchCreateGuidance)
+	}
+	gotSwitch := BuildBranchGuidanceForAction("doc/readme-sync", ActionBranchSwitch, repo)
+	if gotSwitch != DocBranchSwitchGuidance {
+		t.Fatalf("doc/ switch = %q, want %q", gotSwitch, DocBranchSwitchGuidance)
+	}
+	if strings.Contains(gotCreate, "Design docs:") || strings.Contains(gotSwitch, "Design docs:") {
+		t.Fatalf("doc/ should not append docs/design/*.md list: create=%q switch=%q", gotCreate, gotSwitch)
+	}
+	if gotUnknown := BuildBranchGuidanceForAction("doc/readme-sync", BranchAction("merge"), repo); gotUnknown != "" {
 		t.Fatalf("expected empty guidance for unknown action, got %q", gotUnknown)
 	}
 }

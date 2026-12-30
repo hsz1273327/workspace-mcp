@@ -85,6 +85,12 @@ const (
 	// AssetsBranchCreateGuidance is the Owner-approved one-time initialization
 	// soft-guardrail emitted on git_workflow(action="branch_create") for assets/* branches.
 	AssetsBranchCreateGuidance = "Assets init: confirm target asset scope, canonical IDs, paths, format specs, licensing/provenance, and external staging space (wip/ready); iterate candidates using sideloaded or DevContainer tools, preview and shortlist to external storage, and keep this branch free of unrelated business code."
+	// DocBranchCreateGuidance is the Owner-approved one-time initialization
+	// soft-guardrail emitted on git_workflow(action="branch_create") for doc/* branches.
+	DocBranchCreateGuidance = "Doc init: read the linked issue and verify current code/config behavior first; confirm target docs, paired bilingual files, and language switchers in scope; keep this branch strictly documentation-only (no production code or code-comment edits)."
+	// DocBranchSwitchGuidance is the Owner-approved recurring rule soft-guardrail
+	// emitted on git_workflow(action="switch") for doc/* branches.
+	DocBranchSwitchGuidance = "Doc rules: document only already-landed behavior verified against current code and example configs; edit no production code or code comments (split any discovered code bugs or missing features to fix/ or feature/); keep paired bilingual docs, language switchers, and links in sync; verify git diff --name-only touches docs only, pass [docs] parity check (plus diff review, arch review for architecture-overview docs, or Owner [signoff] as applicable), and wait for Owner approval before merge."
 	// AssetsBranchSwitchGuidance is the Owner-approved recurring rule soft-guardrail
 	// emitted on git_workflow(action="switch") for assets/* branches.
 	AssetsBranchSwitchGuidance = "Assets rules: generate/edit candidates in external staging (save provenance metadata there), compare via side-by-side previews when available for Owner selection, then normalize and commit only final runtime assets plus declarative manifest/registry mappings (no WIP, A/B variants, or unrelated code); verify binary protection (.gitattributes), integrity and runtime load/smoke checks plus visual/audio sanity checks, record Owner [signoff] before merge; split loader bugs/missing code to fix/ or feature/, and run diff review if code/scripts changed."
@@ -124,6 +130,10 @@ var defaultBranchGuidance = map[BranchPhase]BranchGuidanceTemplates{
 	PhaseReview: {
 		OnCreate: ReviewBranchCreateGuidance,
 		OnSwitch: ReviewBranchSwitchGuidance,
+	},
+	PhaseDoc: {
+		OnCreate: DocBranchCreateGuidance,
+		OnSwitch: DocBranchSwitchGuidance,
 	},
 	PhaseAssets: {
 		OnCreate: AssetsBranchCreateGuidance,
