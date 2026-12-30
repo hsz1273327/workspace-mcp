@@ -73,42 +73,104 @@ func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool
 	return b, true, nil
 }
 
+// findCaseInsensitivePathsInDirs walks every directory segment of dir case-insensitively
+// via listDir (returning cached lower->[]actualName direct children of a single directory,
+// or nil, nil when absent/non-directory) and collects all matching actual paths for baseLower.
+//
+// Why: Matching directory components as well as the filename ensures worktree and ref
+// sources match index :(icase,literal) parity so mixed-case directories (e.g. docs/foo.md
+// vs DOCS/foo.zh-CN.md) cannot bypass bilingual checks on case-sensitive filesystems.
+func findCaseInsensitivePathsInDirs(dir, baseLower string, listDir func(curDir string) (map[string][]string, error)) ([]string, error) {
+	candDirs := []string{"."}
+	if dir != "." {
+		for _, seg := range strings.Split(dir, "/") {
+			segLower := strings.ToLower(seg)
+			var nextDirs []string
+			for _, curDir := range candDirs {
+				entries, err := listDir(curDir)
+				if err != nil {
+					return nil, err
+				}
+				for _, name := range entries[segLower] {
+					next := name
+					if curDir != "." {
+						next = curDir + "/" + name
+					}
+					nextDirs = append(nextDirs, next)
+					if len(nextDirs) > maxDocDirEntries {
+						return nil, fmt.Errorf("case-insensitive directory expansion exceeded max entries (%d)", maxDocDirEntries)
+					}
+				}
+			}
+			if len(nextDirs) == 0 {
+				return nil, nil
+			}
+			candDirs = nextDirs
+		}
+	}
+	var out []string
+	for _, curDir := range candDirs {
+		entries, err := listDir(curDir)
+		if err != nil {
+			return nil, err
+		}
+		for _, name := range entries[baseLower] {
+			cand := name
+			if curDir != "." {
+				cand = curDir + "/" + name
+			}
+			out = append(out, cand)
+		}
+	}
+	return out, nil
+}
+
+func (s *rootDocSource) readDirCached(dir string) (map[string][]string, error) {
+	if entries, cached := s.dirEntries[dir]; cached {
+		return entries, nil
+	}
+	names, err := security.ReadDirNamesInRoot(s.root, dir, true, maxDocDirEntries)
+	if err != nil {
+		//Why: Skip absent paths or regular files encountered while probing case-variant
+		// directory candidates, while failing closed on symlinks (ErrPathPolicyBlocked),
+		// entry-cap overflows, or permission errors.
+		if errors.Is(err, os.ErrNotExist) || errors.Is(err, security.ErrPathInvalidInput) {
+			if s.dirEntries == nil {
+				s.dirEntries = make(map[string]map[string][]string)
+			}
+			s.dirEntries[dir] = nil
+			return nil, nil
+		}
+		return nil, err
+	}
+	slices.Sort(names)
+	entries := make(map[string][]string, len(names))
+	for _, name := range names {
+		lower := strings.ToLower(name)
+		entries[lower] = append(entries[lower], name)
+	}
+	if s.dirEntries == nil {
+		s.dirEntries = make(map[string]map[string][]string)
+	}
+	s.dirEntries[dir] = entries
+	return entries, nil
+}
+
 // Why: List directories exclusively through SafeRoot (O_DIRECTORY|O_NOFOLLOW|O_NONBLOCK,
-// bounded by maxDocDirEntries), sort entry names deterministically, and return EVERY
-// case-insensitive match so duplicate casing variants cannot bypass parity checks and
-// case-insensitive filesystems still report canonical on-disk casing.
+// bounded by maxDocDirEntries), resolve directory segments and filenames case-insensitively,
+// and return EVERY match in deterministic sorted order so duplicate casing variants cannot
+// bypass parity checks and case-insensitive filesystems still report canonical on-disk casing.
 func (s *rootDocSource) FindSiblingsCaseInsensitive(relPath string) ([]string, error) {
 	slashed := filepath.ToSlash(relPath)
 	dir, baseLower := path.Dir(slashed), strings.ToLower(path.Base(slashed))
-	entries, cached := s.dirEntries[dir]
-	if !cached {
-		names, err := security.ReadDirNamesInRoot(s.root, dir, true, maxDocDirEntries)
-		if err != nil && !errors.Is(err, os.ErrNotExist) {
-			return nil, err
-		}
-		if err == nil {
-			slices.Sort(names)
-			entries = make(map[string][]string, len(names))
-			for _, name := range names {
-				lower := strings.ToLower(name)
-				entries[lower] = append(entries[lower], name)
-			}
-		}
-		if s.dirEntries == nil {
-			s.dirEntries = make(map[string]map[string][]string)
-		}
-		s.dirEntries[dir] = entries
+	cands, err := findCaseInsensitivePathsInDirs(dir, baseLower, s.readDirCached)
+	if err != nil {
+		return nil, err
 	}
-	matches := entries[baseLower]
-	if len(matches) == 0 {
-		return nil, nil
-	}
-	out := make([]string, 0, len(matches))
-	for _, name := range matches {
-		cand := name
-		if dir != "." {
-			cand = dir + "/" + name
-		}
+	slices.Sort(cands)
+	cands = slices.Compact(cands)
+	out := make([]string, 0, len(cands))
+	for _, cand := range cands {
 		exists, err := s.Exists(cand)
 		if err != nil {
 			return nil, err
@@ -338,31 +400,12 @@ func (s *gitIndexDocSource) FindSiblingsCaseInsensitive(relPath string) ([]strin
 			return nil, err
 		}
 	} else {
-		dir := path.Dir(slashed)
-		m, cached := s.dirPaths[dir]
-		if !cached {
-			//Why: Pass --literal-pathspecs so glob/pathspec metacharacters in nested docs
-			// directories (e.g., docs/[ab]/, docs/foo?bar/) are matched literally rather than
-			// interpreted as pathspec globs that could miss siblings or cache unrelated dirs.
-			subArgs := []string{"--literal-pathspecs", "ls-tree", "-z", "--name-only", s.refPrefix}
-			if dir != "." {
-				subArgs = append(subArgs, "--", dir+"/")
-			}
-			paths, err := s.listGitPathsBounded(subArgs...)
-			if err != nil {
-				return nil, err
-			}
-			m = make(map[string][]string, len(paths))
-			for _, p := range paths {
-				lower := strings.ToLower(p)
-				m[lower] = append(m[lower], p)
-			}
-			if s.dirPaths == nil {
-				s.dirPaths = make(map[string]map[string][]string)
-			}
-			s.dirPaths[dir] = m
+		dir, baseLower := path.Dir(slashed), strings.ToLower(path.Base(slashed))
+		var err error
+		cands, err = findCaseInsensitivePathsInDirs(dir, baseLower, s.readRefDirCached)
+		if err != nil {
+			return nil, err
 		}
-		cands = append(cands, m[lowerTarget]...)
 	}
 	for k := range s.worktreeOverrides {
 		if slashed := filepath.ToSlash(k); strings.ToLower(slashed) == lowerTarget {
@@ -382,6 +425,46 @@ func (s *gitIndexDocSource) FindSiblingsCaseInsensitive(relPath string) ([]strin
 		}
 	}
 	return out, nil
+}
+
+func (s *gitIndexDocSource) readRefDirCached(dir string) (map[string][]string, error) {
+	if m, cached := s.dirPaths[dir]; cached {
+		return m, nil
+	}
+	//Why: Pass --literal-pathspecs so glob/pathspec metacharacters in nested docs
+	// directories (e.g., docs/[ab]/, docs/foo?bar/) are matched literally rather than
+	// interpreted as pathspec globs; walking directory segments via readRefDirCached
+	// gives full-path case-insensitive parity with index :(icase,literal) even on git
+	// versions where ls-tree rejects :(icase) pathspec magic.
+	subArgs := []string{"--literal-pathspecs", "ls-tree", "-z", "--name-only", s.refPrefix}
+	if dir != "." {
+		subArgs = append(subArgs, "--", dir+"/")
+	}
+	paths, err := s.listGitPathsBounded(subArgs...)
+	if err != nil {
+		return nil, err
+	}
+	prefix := ""
+	if dir != "." {
+		prefix = dir + "/"
+	}
+	m := make(map[string][]string, len(paths))
+	for _, p := range paths {
+		name := strings.TrimPrefix(p, prefix)
+		if name == "" || strings.Contains(name, "/") {
+			continue
+		}
+		lower := strings.ToLower(name)
+		m[lower] = append(m[lower], name)
+	}
+	for k := range m {
+		slices.Sort(m[k])
+	}
+	if s.dirPaths == nil {
+		s.dirPaths = make(map[string]map[string][]string)
+	}
+	s.dirPaths[dir] = m
+	return m, nil
 }
 
 func (s *gitIndexDocSource) Size(relPath string) (int64, bool, error) {
@@ -467,4 +550,164 @@ func (w *cappedPrefixWriter) Write(p []byte) (int, error) {
 	}
 	_, _ = w.buf.Write(p)
 	return len(p), nil
+}
+
+var maxReleaseBatchStreamBytes int64 = 64 << 20
+
+const (
+	batchStateHeader = iota
+	batchStateBody
+	batchStateTrailNL
+)
+
+type batchBlobPrefixWriter struct {
+	maxPrefixBytes int64
+	maxTotalBytes  int64
+	totalBytes     int64
+	state          int
+	headerBuf      bytes.Buffer
+	curOID         string
+	remaining      int64
+	curBuf         []byte
+	prefixes       map[string][]byte
+	err            error
+	onAbort        func()
+}
+
+func (w *batchBlobPrefixWriter) fail(err error) {
+	if w.err == nil {
+		w.err = err
+		if w.onAbort != nil {
+			w.onAbort()
+		}
+	}
+}
+
+func (w *batchBlobPrefixWriter) Write(p []byte) (int, error) {
+	n := len(p)
+	if w.err != nil {
+		return n, nil
+	}
+	w.totalBytes += int64(n)
+	if w.maxTotalBytes > 0 && w.totalBytes > w.maxTotalBytes {
+		w.fail(fmt.Errorf("git cat-file --batch stream exceeded %d byte cap", w.maxTotalBytes))
+		return n, nil
+	}
+	for len(p) > 0 && w.err == nil {
+		switch w.state {
+		case batchStateHeader:
+			nl := bytes.IndexByte(p, '\n')
+			if nl < 0 {
+				if w.headerBuf.Len()+len(p) > 512 {
+					w.fail(fmt.Errorf("git cat-file --batch header line exceeded limit"))
+					return n, nil
+				}
+				_, _ = w.headerBuf.Write(p)
+				return n, nil
+			}
+			if w.headerBuf.Len()+nl > 512 {
+				w.fail(fmt.Errorf("git cat-file --batch header line exceeded limit"))
+				return n, nil
+			}
+			_, _ = w.headerBuf.Write(p[:nl])
+			p = p[nl+1:]
+			line := w.headerBuf.String()
+			w.headerBuf.Reset()
+			fields := strings.Fields(line)
+			if len(fields) != 3 || fields[1] != "blob" {
+				w.fail(fmt.Errorf("git cat-file --batch unexpected header %q", line))
+				return n, nil
+			}
+			sz, err := strconv.ParseInt(fields[2], 10, 64)
+			if err != nil || sz < 0 {
+				w.fail(fmt.Errorf("git cat-file --batch invalid size in header %q", line))
+				return n, nil
+			}
+			w.curOID = fields[0]
+			w.remaining = sz
+			w.curBuf = w.curBuf[:0]
+			if sz == 0 {
+				w.prefixes[w.curOID] = []byte{}
+				w.state = batchStateTrailNL
+			} else {
+				w.state = batchStateBody
+			}
+		case batchStateBody:
+			take := int64(len(p))
+			if take > w.remaining {
+				take = w.remaining
+			}
+			need := w.maxPrefixBytes - int64(len(w.curBuf))
+			if need > 0 {
+				cp := take
+				if cp > need {
+					cp = need
+				}
+				w.curBuf = append(w.curBuf, p[:cp]...)
+			}
+			p = p[take:]
+			w.remaining -= take
+			if w.remaining == 0 {
+				w.prefixes[w.curOID] = append([]byte(nil), w.curBuf...)
+				w.curBuf = w.curBuf[:0]
+				w.state = batchStateTrailNL
+			}
+		case batchStateTrailNL:
+			if p[0] != '\n' {
+				w.fail(fmt.Errorf("git cat-file --batch missing trailing newline for %s", w.curOID))
+				return n, nil
+			}
+			p = p[1:]
+			w.state = batchStateHeader
+		}
+	}
+	return n, nil
+}
+
+// batchReadBlobPrefixes reads up to maxPrefixBytes from each unique blob OID in a single
+// `git cat-file --batch` invocation, streaming stdout through batchBlobPrefixWriter so
+// full-tree release checks avoid spawning one git subprocess per markdown document.
+func (s *gitIndexDocSource) batchReadBlobPrefixes(oids []string, maxPrefixBytes int64) (map[string][]byte, error) {
+	unique := slices.Clone(oids)
+	slices.Sort(unique)
+	unique = slices.Compact(unique)
+	if len(unique) == 0 {
+		return map[string][]byte{}, nil
+	}
+	baseCtx := s.ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	readCtx, cancel := context.WithCancel(baseCtx)
+	defer cancel()
+	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "--batch")...)
+	cmd.Dir = s.repoRoot
+	cmd.Env = gitCLocaleEnv(s.cmdEnv)
+	cmd.Stdin = strings.NewReader(strings.Join(unique, "\n") + "\n")
+	w := &batchBlobPrefixWriter{
+		maxPrefixBytes: maxPrefixBytes,
+		maxTotalBytes:  maxReleaseBatchStreamBytes,
+		prefixes:       make(map[string][]byte, len(unique)),
+		onAbort:        cancel,
+	}
+	cmd.Stdout = w
+	waitErr := procutil.RunWithContext(readCtx, cmd)
+	if s.ctx != nil && s.ctx.Err() != nil {
+		return nil, s.ctx.Err()
+	}
+	if w.err != nil {
+		return nil, w.err
+	}
+	if waitErr != nil {
+		return nil, waitErr
+	}
+	if w.state != batchStateHeader || w.headerBuf.Len() != 0 {
+		return nil, fmt.Errorf("git cat-file --batch returned truncated output")
+	}
+	for _, oid := range unique {
+		if _, ok := w.prefixes[oid]; !ok {
+			return nil, fmt.Errorf("git cat-file --batch missing object %s", oid)
+		}
+	}
+	return w.prefixes, nil
 }

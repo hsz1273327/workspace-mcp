@@ -2,9 +2,11 @@ package task
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -826,5 +828,159 @@ func TestManagerReleasePolicyIntegration(t *testing.T) {
 	_, err = mgr.RunForgeWorkflow(dryRunCtx, releaseReq)
 	if err == nil || !strings.Contains(err.Error(), "origin remote is not configured") {
 		t.Fatalf("expected create_release dry_run to bypass write lock and fail closed on missing origin, got err=%v", err)
+	}
+}
+
+func TestReleasePolicyBoundedTreeListAndBatchBlobRead(t *testing.T) {
+	repoDir := filepath.Join(t.TempDir(), "github.com", "o", "r")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	initReleasePolicyRepo(t, repoDir)
+	mustWriteRepoFile(t, repoDir, "docs/empty.md", []byte(""))
+	mustWriteRepoFile(t, repoDir, "docs/large.md", []byte("[中文](large.zh-CN.md)\n"+strings.Repeat("x", 128*1024)))
+	mustWriteRepoFile(t, repoDir, "docs/large.zh-CN.md", []byte("[English](large.md)\n# 大文档\n"))
+	mustStageGit(t, repoDir, "add", "-A")
+	mustStageGit(t, repoDir, "commit", "-m", "add release docs")
+	headOut, err := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("rev-parse HEAD: %v", err)
+	}
+	headOID := strings.TrimSpace(string(headOut))
+	cmdEnv := sanitizedTestEnv()
+
+	// 1. Clean release policy passes with single batched git cat-file --batch read
+	// covering empty, normal, and >64KiB markdown blobs.
+	pol := GitCommitPolicy{Enabled: true}
+	if _, err := evaluateGitReleasePolicyWithEnv(context.Background(), repoDir, repoDir, "github.com/o/r", "HEAD", "", cmdEnv, pol, nil); err != nil {
+		t.Fatalf("expected clean release gate with batch blob read to pass, got %v", err)
+	}
+
+	// 2. Byte cap on full-tree ls-tree fails closed.
+	origBytes := maxReleaseTreeListBytes
+	maxReleaseTreeListBytes = 64
+	t.Cleanup(func() { maxReleaseTreeListBytes = origBytes })
+	if _, err := evaluateGitReleasePolicyWithEnv(context.Background(), repoDir, repoDir, "github.com/o/r", headOID, "", cmdEnv, pol, nil); err == nil || !strings.Contains(err.Error(), "byte cap") {
+		t.Fatalf("expected byte-cap fail closed on listGitTreeFiles, got %v", err)
+	}
+	maxReleaseTreeListBytes = origBytes
+
+	// 3. Entry cap on full-tree ls-tree fails closed.
+	origEntries := maxReleaseTreeEntries
+	maxReleaseTreeEntries = 2
+	t.Cleanup(func() { maxReleaseTreeEntries = origEntries })
+	if _, err := evaluateGitReleasePolicyWithEnv(context.Background(), repoDir, repoDir, "github.com/o/r", headOID, "", cmdEnv, pol, nil); err == nil || !strings.Contains(err.Error(), "exceeded max entries") {
+		t.Fatalf("expected entry-cap fail closed on listGitTreeFiles, got %v", err)
+	}
+	maxReleaseTreeEntries = origEntries
+
+	// 4. Bilingual markdown document count cap fails closed.
+	origDocs := maxReleaseBilingualDocs
+	maxReleaseBilingualDocs = 2
+	t.Cleanup(func() { maxReleaseBilingualDocs = origDocs })
+	if _, err := evaluateGitReleasePolicyWithEnv(context.Background(), repoDir, repoDir, "github.com/o/r", headOID, "", cmdEnv, pol, nil); err == nil || !strings.Contains(err.Error(), "bilingual markdown document count") {
+		t.Fatalf("expected bilingual doc count cap fail closed, got %v", err)
+	}
+	maxReleaseBilingualDocs = origDocs
+}
+
+func TestRunGitLsRemoteBoundedTruncatesFailClosed(t *testing.T) {
+	bareOrigin := t.TempDir()
+	cmd := exec.Command("git", "init", "--bare", bareOrigin)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init --bare failed: %v\n%s", err, out)
+	}
+
+	mgr, proj := newTestManager(t, 4)
+	defer mgr.Shutdown()
+	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
+	initReleasePolicyRepo(t, repoDir)
+	headOut, err := exec.Command("git", "-C", repoDir, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("rev-parse HEAD: %v", err)
+	}
+	headOID := strings.TrimSpace(string(headOut))
+	mustStageGit(t, repoDir, "remote", "add", "origin", bareOrigin)
+	for i := 0; i < 15; i++ {
+		mustStageGit(t, repoDir, "tag", fmt.Sprintf("v0.0.%d", i))
+	}
+	mustStageGit(t, repoDir, "push", "origin", "--all")
+	mustStageGit(t, repoDir, "push", "origin", "--tags")
+
+	cmdEnv := security.SetEnvPairs(sanitizedTestEnv(), [][2]string{{"GIT_ALLOW_PROTOCOL", "file"}})
+	lsArgs := []string{"ls-remote", "--", "origin", "refs/tags/*"}
+
+	// 1. Under cap: succeeds and returns all remote tags cleanly from stdout only.
+	refs, err := execGitLsRemoteBounded(context.Background(), repoDir, lsArgs, cmdEnv, nil, 10*time.Second)
+	if err != nil {
+		t.Fatalf("expected execGitLsRemoteBounded under cap to succeed, got %v", err)
+	}
+	if refs["refs/tags/v0.0.14"] != headOID {
+		t.Fatalf("expected refs/tags/v0.0.14=%s, got %+v", headOID, refs)
+	}
+
+	// 2. Over cap: fails closed instead of silently parsing truncated output.
+	origCap := maxReleaseLsRemoteBytes
+	maxReleaseLsRemoteBytes = 128
+	t.Cleanup(func() { maxReleaseLsRemoteBytes = origCap })
+	if _, err := execGitLsRemoteBounded(context.Background(), repoDir, lsArgs, cmdEnv, nil, 10*time.Second); err == nil || !strings.Contains(err.Error(), "exceeded") {
+		t.Fatalf("expected execGitLsRemoteBounded over cap to fail closed, got %v", err)
+	}
+}
+
+func TestFindSiblingsCaseInsensitiveMixedCaseDirectoryComponents(t *testing.T) {
+	probeDir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(probeDir, "docs"), 0o755); err != nil {
+		t.Fatalf("mkdir probe docs: %v", err)
+	}
+	if err := os.Mkdir(filepath.Join(probeDir, "DOCS"), 0o755); err != nil {
+		t.Skip("skipping mixed-case directory collision test on case-insensitive filesystem")
+	}
+
+	repoDir := filepath.Join(t.TempDir(), "github.com", "o", "r")
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	initReleasePolicyRepo(t, repoDir)
+	mustWriteRepoFile(t, repoDir, "docs/guide.md", []byte("[中文](../DOCS/guide.zh-CN.md)\n# Guide\n"))
+	mustWriteRepoFile(t, repoDir, "DOCS/guide.zh-CN.md", []byte("[English](../docs/guide.md)\n# 指南\n"))
+	mustStageGit(t, repoDir, "add", "-A")
+	mustStageGit(t, repoDir, "commit", "-m", "add mixed-case dir bilingual pair")
+	cmdEnv := sanitizedTestEnv()
+
+	// 1. Index source finds DOCS/guide.zh-CN.md when querying docs/guide.zh-CN.md.
+	idxSrc := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir, cmdEnv: cmdEnv}
+	idxMatches, err := idxSrc.FindSiblingsCaseInsensitive("docs/guide.zh-CN.md")
+	if err != nil {
+		t.Fatalf("index FindSiblingsCaseInsensitive: %v", err)
+	}
+	if !slices.Contains(idxMatches, "DOCS/guide.zh-CN.md") {
+		t.Fatalf("expected index source to find DOCS/guide.zh-CN.md, got %v", idxMatches)
+	}
+
+	// 2. Ref source (HEAD) finds DOCS/guide.zh-CN.md when querying docs/guide.zh-CN.md.
+	refSrc := &gitIndexDocSource{ctx: context.Background(), repoRoot: repoDir, resolvedDir: repoDir, refPrefix: "HEAD", cmdEnv: cmdEnv}
+	refMatches, err := refSrc.FindSiblingsCaseInsensitive("docs/guide.zh-CN.md")
+	if err != nil {
+		t.Fatalf("ref FindSiblingsCaseInsensitive: %v", err)
+	}
+	if !slices.Contains(refMatches, "DOCS/guide.zh-CN.md") {
+		t.Fatalf("expected ref source to find DOCS/guide.zh-CN.md, got %v", refMatches)
+	}
+
+	// 3. Worktree rootDocSource finds DOCS/guide.zh-CN.md and skips colliding regular files.
+	mustWriteRepoFile(t, repoDir, "Docs", []byte("regular file colliding with dir name\n"))
+	safeRoot, err := security.OpenSafeRoot(repoDir)
+	if err != nil {
+		t.Fatalf("OpenSafeRoot: %v", err)
+	}
+	defer func() { _ = safeRoot.Close() }()
+	wtSrc := &rootDocSource{root: safeRoot}
+	wtMatches, err := wtSrc.FindSiblingsCaseInsensitive("docs/guide.zh-CN.md")
+	if err != nil {
+		t.Fatalf("worktree FindSiblingsCaseInsensitive: %v", err)
+	}
+	if !slices.Contains(wtMatches, "DOCS/guide.zh-CN.md") {
+		t.Fatalf("expected worktree source to find DOCS/guide.zh-CN.md, got %v", wtMatches)
 	}
 }

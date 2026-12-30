@@ -19,6 +19,13 @@ import (
 
 type remoteRefResolverFunc func(ctx context.Context, refs ...string) (map[string]string, error)
 
+var (
+	maxReleaseTreeListBytes int64 = 16 << 20
+	maxReleaseTreeEntries         = 100000
+	maxReleaseBilingualDocs       = 2000
+	maxReleaseLsRemoteBytes int64 = 8 << 20
+)
+
 func isDesignDocPath(relPath string) bool {
 	lower := strings.ToLower(filepath.ToSlash(relPath))
 	return strings.HasPrefix(lower, "docs/design/") && strings.HasSuffix(lower, ".md")
@@ -36,18 +43,57 @@ func (m *Manager) evaluateGitReleasePolicy(ctx context.Context, repoRoot, resolv
 	var lsRemoteFn remoteRefResolverFunc
 	if strings.TrimSpace(tag) != "" {
 		lsRemoteFn = func(lsCtx context.Context, refs ...string) (map[string]string, error) {
-			args := append([]string{"ls-remote", "origin"}, refs...)
-			res, err := m.execControlCLI(lsCtx, project, resolvedDir, "git", args, 30*time.Second, true, false)
-			if err != nil {
-				return nil, err
-			}
-			if res.ExitCode != 0 {
-				return nil, fmt.Errorf("git ls-remote origin exited %d: %s", res.ExitCode, strings.TrimSpace(res.Output))
-			}
-			return parseGitLsRemoteOutput(res.Output), nil
+			return m.runGitLsRemoteBounded(lsCtx, project, repoRoot, resolvedDir, refs...)
 		}
 	}
 	return evaluateGitReleasePolicyWithEnv(ctx, repoRoot, resolvedDir, project, targetRef, tag, cmdEnv, m.controlPolicy.gitCommitPolicy, lsRemoteFn)
+}
+
+func (m *Manager) runGitLsRemoteBounded(ctx context.Context, project, repoRoot, resolvedDir string, refs ...string) (map[string]string, error) {
+	args := append([]string{"ls-remote", "--", "origin"}, refs...)
+	finalArgs, cmdEnv, creds, err := m.prepareControlGitExec(project, repoRoot, resolvedDir, args, true)
+	if err != nil {
+		return nil, err
+	}
+	effTimeout := clampTimeout(30*time.Second, m.limits.DefaultSyncTimeout, m.limits.MaxSyncTimeout)
+	return execGitLsRemoteBounded(ctx, resolvedDir, finalArgs, cmdEnv, creds, effTimeout)
+}
+
+func execGitLsRemoteBounded(ctx context.Context, resolvedDir string, finalArgs, cmdEnv []string, creds *ControlCredentials, timeout time.Duration) (map[string]string, error) {
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	lsCtx, cancel := context.WithTimeout(baseCtx, timeout)
+	defer cancel()
+	cmd := exec.Command("git", finalArgs...)
+	cmd.Dir = resolvedDir
+	cmd.Env = gitCLocaleEnv(cmdEnv)
+	//Why: Capture stdout separately from stderr through a strict bounded writer and fail
+	// closed on truncation so large remote ref listings never drop matching refs silently
+	// or mix stderr diagnostics into machine-parsed ls-remote lines.
+	stdoutBuf := &cappedPrefixWriter{maxBytes: maxReleaseLsRemoteBytes, onLimit: cancel}
+	stderrBuf := &cappedPrefixWriter{maxBytes: 8 << 10}
+	cmd.Stdout = stdoutBuf
+	cmd.Stderr = stderrBuf
+	waitErr := procutil.RunWithContext(lsCtx, cmd)
+	if baseCtx.Err() != nil {
+		return nil, baseCtx.Err()
+	}
+	if stdoutBuf.reachedLimit {
+		return nil, fmt.Errorf("git ls-remote origin output exceeded %d byte cap", maxReleaseLsRemoteBytes)
+	}
+	if waitErr != nil {
+		errBytes := bytes.TrimSpace(stderrBuf.buf.Bytes())
+		if creds != nil && len(errBytes) > 0 {
+			errBytes = creds.RedactSecrets(errBytes)
+		}
+		if len(errBytes) > 0 {
+			return nil, fmt.Errorf("git ls-remote origin failed: %s", string(errBytes))
+		}
+		return nil, fmt.Errorf("git ls-remote origin failed: %w", waitErr)
+	}
+	return parseGitLsRemoteOutput(stdoutBuf.buf.String()), nil
 }
 
 func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir, project, targetRef, tag string, cmdEnv []string, policy GitCommitPolicy, lsRemoteFn remoteRefResolverFunc) (string, error) {
@@ -384,20 +430,33 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 }
 
 func listGitTreeFiles(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, commitOID string) ([]string, map[string]string, error) {
-	src := &gitIndexDocSource{ctx: ctx, repoRoot: repoRoot, resolvedDir: resolvedDir, cmdEnv: cmdEnv}
+	baseCtx := ctx
+	if baseCtx == nil {
+		baseCtx = context.Background()
+	}
+	readCtx, cancel := context.WithCancel(baseCtx)
+	defer cancel()
+	src := &gitIndexDocSource{ctx: baseCtx, repoRoot: repoRoot, resolvedDir: resolvedDir, cmdEnv: cmdEnv}
 	cmd := exec.Command("git", src.gitBaseArgs("ls-tree", "-r", "-z", commitOID)...)
 	cmd.Dir = repoRoot
 	cmd.Env = gitCLocaleEnv(cmdEnv)
-	out, err := procutil.OutputWithContext(ctx, cmd)
-	if err != nil {
-		if ctx != nil && ctx.Err() != nil {
-			return nil, nil, ctx.Err()
-		}
-		return nil, nil, fmt.Errorf("git ls-tree %q: %w", commitOID, err)
+	//Why: Bound full-tree ls-tree stdout bytes and entry count fail-closed so oversized or
+	// hostile repositories cannot exhaust control-plane memory during release/tag checks.
+	stdoutBuf := &cappedPrefixWriter{maxBytes: maxReleaseTreeListBytes, onLimit: cancel}
+	cmd.Stdout = stdoutBuf
+	waitErr := procutil.RunWithContext(readCtx, cmd)
+	if ctx != nil && ctx.Err() != nil {
+		return nil, nil, ctx.Err()
+	}
+	if stdoutBuf.reachedLimit {
+		return nil, nil, fmt.Errorf("git ls-tree %q exceeded %d byte cap", commitOID, maxReleaseTreeListBytes)
+	}
+	if waitErr != nil {
+		return nil, nil, fmt.Errorf("git ls-tree %q: %w", commitOID, waitErr)
 	}
 	var files []string
 	fileOIDs := make(map[string]string)
-	for _, raw := range bytes.Split(out, []byte{0}) {
+	for _, raw := range bytes.Split(stdoutBuf.buf.Bytes(), []byte{0}) {
 		if len(raw) == 0 {
 			continue
 		}
@@ -417,16 +476,20 @@ func listGitTreeFiles(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 		}
 		p := filepath.ToSlash(pathPart)
 		files = append(files, p)
+		if len(files) > maxReleaseTreeEntries {
+			return nil, nil, fmt.Errorf("git ls-tree %q exceeded max entries (%d)", commitOID, maxReleaseTreeEntries)
+		}
 		fileOIDs[p] = oid
 	}
 	return files, fileOIDs, nil
 }
 
 // gitTreeDocSource wraps gitIndexDocSource with an O(1) in-memory regular-file OID map
-// so full-tree release link checks avoid spawning git ls-tree/cat-file per link target.
+// and batched blob prefix cache so full-tree release link checks avoid per-file git spawns.
 type gitTreeDocSource struct {
-	indexSrc *gitIndexDocSource
-	treeOIDs map[string]string
+	indexSrc   *gitIndexDocSource
+	treeOIDs   map[string]string
+	prefetched map[string][]byte
 }
 
 func (s *gitTreeDocSource) Exists(relPath string) (bool, error) {
@@ -438,6 +501,14 @@ func (s *gitTreeDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, b
 	oid, ok := s.treeOIDs[relPath]
 	if !ok {
 		return nil, false, nil
+	}
+	if s.prefetched != nil {
+		if data, hit := s.prefetched[oid]; hit {
+			if int64(len(data)) > maxBytes {
+				return data[:maxBytes], true, nil
+			}
+			return data, true, nil
+		}
 	}
 	//Why: treeOIDs already proves relPath is a regular-file blob in the immutable commitOID
 	// tree and stores its exact OID, avoiding an extra ls-tree/batch-check per markdown file.
@@ -496,15 +567,32 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 	}
 
 	if eff.checkBilingualLinks {
+		if len(bilingualDocs) > maxReleaseBilingualDocs {
+			return fmt.Errorf("git release policy gate blocked release/tag for ref %q: bilingual markdown document count (%d) exceeds cap (%d)", displayRef, len(bilingualDocs), maxReleaseBilingualDocs)
+		}
+		indexSrc := &gitIndexDocSource{
+			ctx:         ctx,
+			repoRoot:    repoRoot,
+			resolvedDir: resolvedDir,
+			refPrefix:   commitOID,
+			cmdEnv:      cmdEnv,
+		}
+		oids := make([]string, 0, len(bilingualDocs))
+		for _, f := range bilingualDocs {
+			if oid := treeOIDs[f]; oid != "" {
+				oids = append(oids, oid)
+			}
+		}
+		//Why: Prefetch all inspected markdown blob prefixes in a single `git cat-file --batch`
+		// subprocess so release-gate latency stays O(1) processes instead of O(N docs).
+		prefetched, err := indexSrc.batchReadBlobPrefixes(oids, 64*1024)
+		if err != nil {
+			return fmt.Errorf("git release policy gate: batch-read markdown docs for ref %q: %w", displayRef, err)
+		}
 		treeSrc := &gitTreeDocSource{
-			indexSrc: &gitIndexDocSource{
-				ctx:         ctx,
-				repoRoot:    repoRoot,
-				resolvedDir: resolvedDir,
-				refPrefix:   commitOID,
-				cmdEnv:      cmdEnv,
-			},
-			treeOIDs: treeOIDs,
+			indexSrc:   indexSrc,
+			treeOIDs:   treeOIDs,
+			prefetched: prefetched,
 		}
 		var broken []string
 		var missingSwitchers []string
