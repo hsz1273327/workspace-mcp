@@ -239,7 +239,10 @@ func TestPatchCanonicalContract_RejectsNonCanonicalAndAmbiguous(t *testing.T) {
 			wantErr: ErrPatchPolicyBlocked,
 		},
 		{
-			name: "unsafe_absolute_path",
+			//Why: go-gitdiff rejects a//etc/passwd and b//etc/passwd as an inconsistent
+			// git file header (ErrPatchParse) before sanitizePatchRelPath runs; direct
+			// policy-layer rejection of absolute paths is asserted separately below.
+			name: "malformed_double_slash_absolute_header",
 			patch: strings.Join([]string{
 				"diff --git a//etc/passwd b//etc/passwd",
 				"new file mode 100644",
@@ -321,5 +324,13 @@ func TestNormalizeHunkHeaderCounts_LeavesNonCanonicalVerbatim(t *testing.T) {
 				t.Fatalf("%s: expected verbatim output, got:\n%s", tc.name, got)
 			}
 		})
+	}
+}
+
+func TestSanitizePatchRelPath_RejectsAbsoluteAndUnsafePaths(t *testing.T) {
+	for _, raw := range []string{"/etc/passwd", `\etc\passwd`, "../escape.txt", ".git/config"} {
+		if _, err := sanitizePatchRelPath(raw); !errors.Is(err, ErrPatchPolicyBlocked) {
+			t.Fatalf("sanitizePatchRelPath(%q): got err=%v, want ErrPatchPolicyBlocked", raw, err)
+		}
 	}
 }
