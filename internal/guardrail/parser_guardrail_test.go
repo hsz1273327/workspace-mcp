@@ -42,26 +42,77 @@ type allowKey struct {
 	Func string
 }
 
+type gitPlumbingAllowEntry struct {
+	subcommands []string
+	reason      string
+}
+
+func (e gitPlumbingAllowEntry) allows(cmd string) bool {
+	for _, s := range e.subcommands {
+		if s == cmd {
+			return true
+		}
+	}
+	return false
+}
+
+type stateMachineAllowEntry struct {
+	maxLines int
+	reason   string
+}
+
 // reviewedGitPlumbingAllowlist lists the only production scopes permitted to invoke
-// banned git plumbing subcommands (cat-file, ls-tree, ls-files) via CLI. Local //Why:
-// comments cannot bypass ruleGitPlumbingCLI; any new entry requires review approval here.
-var reviewedGitPlumbingAllowlist = map[allowKey]string{
-	{File: "internal/subagent/review_shards.go", Func: "Engine.CollectReviewTargetFiles"}:     "working-tree tracked/untracked file discovery via ls-files -z",
-	{File: "internal/subagent/review_git.go", Func: "Engine.collectFullRepoInventory"}:        "tracked file inventory for full-repo review",
-	{File: "internal/task/git_commit_policy.go", Func: "evaluateGitCommitPolicyWithWarnings"}: "index pathspec inspection for commit policy gate",
-	{File: "internal/task/forge_workflow_gate.go", Func: "Manager.verifyCheckpointEvidence"}:  "untracked file check for checkpoint evidence verification",
+// specific banned git plumbing subcommands (cat-file, ls-tree, ls-files) via CLI.
+// Local //Why: comments cannot bypass ruleGitPlumbingCLI, and adding any subcommand
+// outside an entry's subcommands list still fails.
+var reviewedGitPlumbingAllowlist = map[allowKey]gitPlumbingAllowEntry{
+	{File: "internal/subagent/review_shards.go", Func: "Engine.CollectReviewTargetFiles"}: {
+		subcommands: []string{"ls-files"},
+		reason:      "working-tree tracked/untracked file discovery via ls-files -z",
+	},
+	{File: "internal/subagent/review_git.go", Func: "Engine.collectFullRepoInventory"}: {
+		subcommands: []string{"ls-files"},
+		reason:      "tracked file inventory for full-repo review",
+	},
+	{File: "internal/task/git_commit_policy.go", Func: "evaluateGitCommitPolicyWithWarnings"}: {
+		subcommands: []string{"ls-files"},
+		reason:      "index pathspec inspection for commit policy gate",
+	},
+	{File: "internal/task/forge_workflow_gate.go", Func: "Manager.verifyCheckpointEvidence"}: {
+		subcommands: []string{"ls-files"},
+		reason:      "untracked file check for checkpoint evidence verification",
+	},
 }
 
 // reviewedByteStateMachineAllowlist lists reviewed production functions permitted to
 // exceed oversizedStateMachineMinLines while performing byte-level state-machine scanning.
-// Local //Why: comments cannot bypass ruleOversizedByteStateMachine.
-var reviewedByteStateMachineAllowlist = map[allowKey]string{
-	{File: "internal/preview/resp_guard.go", Func: "boundedRedisConn.observeReplyBytes"}: "bounded RESP reply byte-cap guard on raw Redis TCP stream",
-	{File: "internal/runtime/devcontainer_env.go", Func: "expandLocalEnvInStringDepth"}:  "devcontainer ${localEnv:VAR:default} bounded placeholder expander",
-	{File: "internal/security/globpolicy.go", Func: "parseSegmentGlob"}:                  "gitignore-style path segment glob compiler",
-	{File: "internal/subagent/driver.go", Func: "decodeJSONEscapeLayer"}:                 "byte-offset-preserving JSON escape decoder for secret redaction",
-	{File: "internal/task/git_commit_msg.go", Func: "extractCommitMessage"}:              "git commit argv message extractor",
-	{File: "internal/workspace/patch_parse.go", Func: "normalizeHunkHeaderCounts"}:       "unified diff hunk-header count normalizer prior to go-gitdiff",
+// Local //Why: comments cannot bypass ruleOversizedByteStateMachine, and each entry pins
+// a maxLines budget so an allowlisted function cannot silently grow new parsers.
+var reviewedByteStateMachineAllowlist = map[allowKey]stateMachineAllowEntry{
+	{File: "internal/preview/resp_guard.go", Func: "boundedRedisConn.observeReplyBytes"}: {
+		maxLines: 95,
+		reason:   "bounded RESP reply byte-cap guard on raw Redis TCP stream",
+	},
+	{File: "internal/runtime/devcontainer_env.go", Func: "expandLocalEnvInStringDepth"}: {
+		maxLines: 75,
+		reason:   "devcontainer ${localEnv:VAR:default} bounded placeholder expander",
+	},
+	{File: "internal/security/globpolicy.go", Func: "parseSegmentGlob"}: {
+		maxLines: 70,
+		reason:   "gitignore-style path segment glob compiler",
+	},
+	{File: "internal/subagent/driver.go", Func: "decodeJSONEscapeLayer"}: {
+		maxLines: 95,
+		reason:   "byte-offset-preserving JSON escape decoder for secret redaction",
+	},
+	{File: "internal/task/git_commit_msg.go", Func: "extractCommitMessage"}: {
+		maxLines: 200,
+		reason:   "git commit argv message extractor",
+	},
+	{File: "internal/workspace/patch_parse.go", Func: "normalizeHunkHeaderCounts"}: {
+		maxLines: 160,
+		reason:   "unified diff hunk-header count normalizer prior to go-gitdiff",
+	},
 }
 
 var bannedGitPlumbingSubcommands = map[string]struct{}{
@@ -75,6 +126,7 @@ type formatSpec struct {
 	nameTokens    []string
 	vettedImports []string
 	parseFuncs    []string
+	parseMethods  []string
 }
 
 var standardFormatSpecs = []formatSpec{
@@ -85,7 +137,7 @@ var standardFormatSpecs = []formatSpec{
 	{name: "Markdown", nameTokens: []string{"markdown", "frontmatter"}, vettedImports: []string{"github.com/yuin/goldmark"}, parseFuncs: []string{"New", "Convert", "Parser"}},
 	{name: "Shell", nameTokens: []string{"shell", "dotenv"}, vettedImports: []string{"mvdan.cc/sh/v3/syntax", "github.com/google/shlex"}, parseFuncs: []string{"NewParser", "Split"}},
 	{name: "JWT", nameTokens: []string{"jwt", "jws"}, vettedImports: []string{"github.com/golang-jwt/jwt"}, parseFuncs: []string{"Parse", "ParseWithClaims", "NewParser"}},
-	{name: "GitConfig", nameTokens: []string{"gitconfig", "iniconfig"}, vettedImports: []string{"github.com/go-git/go-git/v5"}, parseFuncs: []string{"PlainOpen", "Open", "Config", "CommitObject", "TreeObject", "BlobObject"}},
+	{name: "GitConfig", nameTokens: []string{"gitconfig", "iniconfig"}, vettedImports: []string{"github.com/go-git/go-git/v5"}, parseFuncs: []string{"PlainOpen", "Open", "PlainOpenWithOptions"}, parseMethods: []string{"Config", "CommitObject", "TreeObject", "BlobObject"}},
 	{name: "TOML", nameTokens: []string{"toml"}, vettedImports: []string{"github.com/BurntSushi/toml", "github.com/pelletier/go-toml"}, parseFuncs: []string{"Decode", "DecodeFile", "Unmarshal", "NewDecoder"}},
 	{name: "XML", nameTokens: []string{"xml"}, vettedImports: []string{"encoding/xml"}, parseFuncs: []string{"Unmarshal", "NewDecoder"}},
 	{name: "HTML", nameTokens: []string{"html"}, vettedImports: []string{"golang.org/x/net/html", "html/template"}, parseFuncs: []string{"Parse", "ParseFragment", "NewTokenizer"}},
@@ -103,14 +155,24 @@ var nonCommandCallImportPaths = map[string]struct{}{
 }
 
 type scanOptions struct {
-	gitAllowlist          map[allowKey]string
-	stateMachineAllowlist map[allowKey]string
+	gitAllowlist          map[allowKey]gitPlumbingAllowEntry
+	stateMachineAllowlist map[allowKey]stateMachineAllowEntry
 }
 
 type scanResult struct {
 	violations        []violation
 	matchedGitAllow   map[allowKey]bool
 	matchedStateAllow map[allowKey]bool
+}
+
+type funcTarget struct {
+	name            string
+	funcType        *ast.FuncType
+	body            *ast.BlockStmt
+	doc             *ast.CommentGroup
+	startPos        token.Pos
+	prevDeclEndLine int
+	isWriterMethod  bool
 }
 
 func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error) {
@@ -127,7 +189,7 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 	slashPath := filepath.ToSlash(relPath)
 	imports := collectImportPaths(file)
 	pkgStrings := collectPackageStringBindings(file)
-	checkPackageDeclGitPlumbing(fset, file, slashPath, imports, pkgStrings, opts.gitAllowlist, &res)
+	checkPackageDecls(fset, file, slashPath, imports, pkgStrings, opts, &res)
 
 	prevDeclEndLine := 0
 	for _, decl := range file.Decls {
@@ -136,10 +198,22 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 			prevDeclEndLine = fset.Position(decl.End()).Line
 			continue
 		}
-		key := allowKey{File: slashPath, Func: formatFuncName(fn)}
+		funcName := formatFuncName(fn)
+		key := allowKey{File: slashPath, Func: funcName}
 		checkGitPlumbingRule(fset, fn.Body, key, imports, pkgStrings, opts.gitAllowlist, &res)
-		checkOversizedByteStateMachineRule(fset, fn, key, imports, opts.stateMachineAllowlist, &res)
-		checkUnannotatedHandRolledRule(fset, file, fn, prevDeclEndLine, key, imports, &res)
+
+		target := funcTarget{
+			name:            fn.Name.Name,
+			funcType:        fn.Type,
+			body:            fn.Body,
+			doc:             fn.Doc,
+			startPos:        fn.Type.Func,
+			prevDeclEndLine: prevDeclEndLine,
+			isWriterMethod:  isIOWriterWriteMethod(fn),
+		}
+		checkOversizedByteStateMachineFunc(fset, target, key, imports, opts.stateMachineAllowlist, &res)
+		checkUnannotatedHandRolledFunc(fset, file, target, key, imports, &res)
+		checkNestedFuncLits(fset, file, fn.Body, slashPath, funcName, imports, opts, &res)
 		prevDeclEndLine = fset.Position(fn.End()).Line
 	}
 	return res, nil
@@ -233,35 +307,12 @@ func collectPackageStringBindings(file *ast.File) map[string]string {
 	return bindings
 }
 
-func collectLocalStringBindings(body *ast.BlockStmt, base map[string]string) map[string]string {
-	bindings := make(map[string]string, len(base)+8)
-	for k, v := range base {
-		bindings[k] = v
+func cloneStringEnv(src map[string]string) map[string]string {
+	dst := make(map[string]string, len(src)+4)
+	for k, v := range src {
+		dst[k] = v
 	}
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch stmt := n.(type) {
-		case *ast.ValueSpec:
-			for i, name := range stmt.Names {
-				if i < len(stmt.Values) {
-					if val, ok := evalStaticString(stmt.Values[i], bindings, 0); ok {
-						bindings[name.Name] = val
-					}
-				}
-			}
-		case *ast.AssignStmt:
-			for i, lhs := range stmt.Lhs {
-				ident, ok := lhs.(*ast.Ident)
-				if !ok || i >= len(stmt.Rhs) {
-					continue
-				}
-				if val, ok := evalStaticString(stmt.Rhs[i], bindings, 0); ok {
-					bindings[ident.Name] = val
-				}
-			}
-		}
-		return true
-	})
-	return bindings
+	return dst
 }
 
 // Why: Fold string literal concatenation (e.g. "ls-" + "files") and simple local/package
@@ -301,18 +352,20 @@ func evalStaticString(expr ast.Expr, bindings map[string]string, depth int) (str
 	}
 }
 
-func checkPackageDeclGitPlumbing(
+func checkPackageDecls(
 	fset *token.FileSet,
 	file *ast.File,
 	slashPath string,
 	imports map[string]string,
 	pkgStrings map[string]string,
-	allowlist map[allowKey]string,
+	opts scanOptions,
 	res *scanResult,
 ) {
+	prevEndLine := 0
 	for _, decl := range file.Decls {
 		gd, ok := decl.(*ast.GenDecl)
 		if !ok || (gd.Tok != token.CONST && gd.Tok != token.VAR) {
+			prevEndLine = fset.Position(decl.End()).Line
 			continue
 		}
 		for _, spec := range gd.Specs {
@@ -328,19 +381,291 @@ func checkPackageDeclGitPlumbing(
 				valExpr := vs.Values[i]
 				if val, ok := evalStaticString(valExpr, pkgStrings, 0); ok {
 					if _, banned := bannedGitPlumbingSubcommands[val]; banned {
-						recordGitPlumbingHits(key, []gitPlumbingHit{{line: fset.Position(valExpr.Pos()).Line, cmd: val}}, allowlist, res)
+						recordGitPlumbingHits(key, []gitPlumbingHit{{line: fset.Position(valExpr.Pos()).Line, cmd: val}}, opts.gitAllowlist, res)
 						continue
 					}
 				}
-				checkGitPlumbingRule(fset, valExpr, key, imports, pkgStrings, allowlist, res)
+				checkGitPlumbingRule(fset, valExpr, key, imports, pkgStrings, opts.gitAllowlist, res)
+
+				if lit, ok := valExpr.(*ast.FuncLit); ok && lit.Body != nil {
+					doc := vs.Doc
+					if doc == nil {
+						doc = gd.Doc
+					}
+					target := funcTarget{
+						name:            name.Name,
+						funcType:        lit.Type,
+						body:            lit.Body,
+						doc:             doc,
+						startPos:        gd.Pos(),
+						prevDeclEndLine: prevEndLine,
+					}
+					checkOversizedByteStateMachineFunc(fset, target, key, imports, opts.stateMachineAllowlist, res)
+					checkUnannotatedHandRolledFunc(fset, file, target, key, imports, res)
+					checkNestedFuncLits(fset, file, lit.Body, slashPath, key.Func, imports, opts, res)
+				}
 			}
 		}
+		prevEndLine = fset.Position(gd.End()).Line
 	}
+}
+
+// Why: Check function literals inside functions (e.g. local parser closures or long
+// inline state machines) so moving a parser into a closure cannot bypass Rules 2 & 3.
+func checkNestedFuncLits(
+	fset *token.FileSet,
+	file *ast.File,
+	body *ast.BlockStmt,
+	slashPath string,
+	outerName string,
+	imports map[string]string,
+	opts scanOptions,
+	res *scanResult,
+) {
+	namedLits := make(map[*ast.FuncLit]string)
+	ast.Inspect(body, func(n ast.Node) bool {
+		switch stmt := n.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range stmt.Lhs {
+				if ident, ok := lhs.(*ast.Ident); ok && i < len(stmt.Rhs) {
+					if lit, ok := stmt.Rhs[i].(*ast.FuncLit); ok {
+						namedLits[lit] = ident.Name
+					}
+				}
+			}
+		case *ast.ValueSpec:
+			for i, name := range stmt.Names {
+				if i < len(stmt.Values) {
+					if lit, ok := stmt.Values[i].(*ast.FuncLit); ok {
+						namedLits[lit] = name.Name
+					}
+				}
+			}
+		}
+		return true
+	})
+
+	ast.Inspect(body, func(n ast.Node) bool {
+		lit, ok := n.(*ast.FuncLit)
+		if !ok || lit.Body == nil {
+			return true
+		}
+		line := fset.Position(lit.Pos()).Line
+		localName := namedLits[lit]
+		keyFunc := fmt.Sprintf("%s.funcLit@L%d", outerName, line)
+		if localName != "" {
+			keyFunc = outerName + "." + localName
+		}
+		key := allowKey{File: slashPath, Func: keyFunc}
+		target := funcTarget{
+			name:            localName,
+			funcType:        lit.Type,
+			body:            lit.Body,
+			startPos:        lit.Pos(),
+			prevDeclEndLine: line - 1,
+		}
+		checkOversizedByteStateMachineFunc(fset, target, key, imports, opts.stateMachineAllowlist, res)
+		if localName != "" {
+			checkUnannotatedHandRolledFunc(fset, file, target, key, imports, res)
+		}
+		return true
+	})
 }
 
 type gitPlumbingHit struct {
 	line int
 	cmd  string
+}
+
+type gitPlumbingScanner struct {
+	fset          *token.FileSet
+	nonCmdAliases map[string]bool
+	hits          []gitPlumbingHit
+	seen          map[string]bool
+}
+
+func (s *gitPlumbingScanner) checkExprValue(expr ast.Expr, env map[string]string) {
+	val, ok := evalStaticString(expr, env, 0)
+	if !ok {
+		return
+	}
+	if _, banned := bannedGitPlumbingSubcommands[val]; !banned {
+		return
+	}
+	line := s.fset.Position(expr.Pos()).Line
+	dedup := fmt.Sprintf("%d:%s", line, val)
+	if !s.seen[dedup] {
+		s.seen[dedup] = true
+		s.hits = append(s.hits, gitPlumbingHit{line: line, cmd: val})
+	}
+}
+
+// Why: Walk statements and expressions in lexical source order with block-scoped string
+// environments so `+=`, reassignments after use, slice-element mutations (`args[0] = "cat-file"`),
+// and nested closures are evaluated accurately without flow-insensitive conflation.
+func (s *gitPlumbingScanner) walkStmt(stmt ast.Stmt, env map[string]string) {
+	if stmt == nil {
+		return
+	}
+	switch st := stmt.(type) {
+	case *ast.BlockStmt:
+		child := cloneStringEnv(env)
+		for _, sub := range st.List {
+			s.walkStmt(sub, child)
+		}
+	case *ast.DeclStmt:
+		if gd, ok := st.Decl.(*ast.GenDecl); ok {
+			for _, spec := range gd.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					for i, name := range vs.Names {
+						if i < len(vs.Values) {
+							s.walkExpr(vs.Values[i], env)
+							if val, ok := evalStaticString(vs.Values[i], env, 0); ok {
+								env[name.Name] = val
+							} else {
+								delete(env, name.Name)
+							}
+						}
+					}
+				}
+			}
+		}
+	case *ast.AssignStmt:
+		for _, rhs := range st.Rhs {
+			s.walkExpr(rhs, env)
+		}
+		for i, lhs := range st.Lhs {
+			if i >= len(st.Rhs) {
+				break
+			}
+			rhs := st.Rhs[i]
+			switch target := lhs.(type) {
+			case *ast.Ident:
+				rhsVal, ok := evalStaticString(rhs, env, 0)
+				if st.Tok == token.ADD_ASSIGN {
+					if prev, hasPrev := env[target.Name]; hasPrev && ok {
+						env[target.Name] = prev + rhsVal
+					} else {
+						delete(env, target.Name)
+					}
+				} else if ok {
+					env[target.Name] = rhsVal
+				} else {
+					delete(env, target.Name)
+				}
+			case *ast.IndexExpr:
+				// Mutating a slice/map element directly to a banned git plumbing subcommand.
+				s.checkExprValue(rhs, env)
+			}
+		}
+	case *ast.ExprStmt:
+		s.walkExpr(st.X, env)
+	case *ast.ReturnStmt:
+		for _, r := range st.Results {
+			s.walkExpr(r, env)
+		}
+	case *ast.GoStmt:
+		s.walkExpr(st.Call, env)
+	case *ast.DeferStmt:
+		s.walkExpr(st.Call, env)
+	case *ast.SendStmt:
+		s.walkExpr(st.Chan, env)
+		s.walkExpr(st.Value, env)
+	case *ast.IfStmt:
+		child := cloneStringEnv(env)
+		s.walkStmt(st.Init, child)
+		s.walkExpr(st.Cond, child)
+		s.walkStmt(st.Body, child)
+		s.walkStmt(st.Else, child)
+	case *ast.ForStmt:
+		child := cloneStringEnv(env)
+		s.walkStmt(st.Init, child)
+		s.walkExpr(st.Cond, child)
+		s.walkStmt(st.Post, child)
+		s.walkStmt(st.Body, child)
+	case *ast.RangeStmt:
+		child := cloneStringEnv(env)
+		s.walkExpr(st.X, child)
+		s.walkStmt(st.Body, child)
+	case *ast.SwitchStmt:
+		child := cloneStringEnv(env)
+		s.walkStmt(st.Init, child)
+		s.walkExpr(st.Tag, child)
+		s.walkStmt(st.Body, child)
+	case *ast.TypeSwitchStmt:
+		child := cloneStringEnv(env)
+		s.walkStmt(st.Init, child)
+		s.walkStmt(st.Assign, child)
+		s.walkStmt(st.Body, child)
+	case *ast.CaseClause:
+		// Intentionally skip st.List so switch allowlists like `case "ls-files":` are not flagged.
+		child := cloneStringEnv(env)
+		for _, sub := range st.Body {
+			s.walkStmt(sub, child)
+		}
+	case *ast.SelectStmt:
+		s.walkStmt(st.Body, env)
+	case *ast.CommClause:
+		child := cloneStringEnv(env)
+		s.walkStmt(st.Comm, child)
+		for _, sub := range st.Body {
+			s.walkStmt(sub, child)
+		}
+	case *ast.LabeledStmt:
+		s.walkStmt(st.Stmt, env)
+	}
+}
+
+func (s *gitPlumbingScanner) walkExpr(expr ast.Expr, env map[string]string) {
+	if expr == nil {
+		return
+	}
+	switch e := expr.(type) {
+	case *ast.CompositeLit:
+		for _, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				s.checkExprValue(kv.Value, env)
+				s.walkExpr(kv.Key, env)
+				s.walkExpr(kv.Value, env)
+			} else {
+				s.checkExprValue(elt, env)
+				s.walkExpr(elt, env)
+			}
+		}
+	case *ast.CallExpr:
+		s.walkExpr(e.Fun, env)
+		checkArgs := !isNonCommandCall(e, s.nonCmdAliases)
+		for _, arg := range e.Args {
+			if checkArgs {
+				s.checkExprValue(arg, env)
+			}
+			s.walkExpr(arg, env)
+		}
+	case *ast.FuncLit:
+		// Isolate closure scope so inner assignments cannot bleed into outer statements.
+		s.walkStmt(e.Body, cloneStringEnv(env))
+	case *ast.UnaryExpr:
+		s.walkExpr(e.X, env)
+	case *ast.BinaryExpr:
+		s.walkExpr(e.X, env)
+		s.walkExpr(e.Y, env)
+	case *ast.ParenExpr:
+		s.walkExpr(e.X, env)
+	case *ast.SelectorExpr:
+		s.walkExpr(e.X, env)
+	case *ast.IndexExpr:
+		s.walkExpr(e.X, env)
+		s.walkExpr(e.Index, env)
+	case *ast.SliceExpr:
+		s.walkExpr(e.X, env)
+		s.walkExpr(e.Low, env)
+		s.walkExpr(e.High, env)
+		s.walkExpr(e.Max, env)
+	case *ast.TypeAssertExpr:
+		s.walkExpr(e.X, env)
+	case *ast.StarExpr:
+		s.walkExpr(e.X, env)
+	}
 }
 
 func checkGitPlumbingRule(
@@ -349,66 +674,34 @@ func checkGitPlumbingRule(
 	key allowKey,
 	imports map[string]string,
 	pkgStrings map[string]string,
-	allowlist map[allowKey]string,
+	allowlist map[allowKey]gitPlumbingAllowEntry,
 	res *scanResult,
 ) {
-	bindings := pkgStrings
-	if body, ok := root.(*ast.BlockStmt); ok {
-		bindings = collectLocalStringBindings(body, pkgStrings)
+	scanner := &gitPlumbingScanner{
+		fset:          fset,
+		nonCmdAliases: resolveNonCommandAliases(imports),
+		seen:          make(map[string]bool),
 	}
-	nonCmdAliases := resolveNonCommandAliases(imports)
-
-	var hits []gitPlumbingHit
-	seen := make(map[string]bool)
-	recordExpr := func(expr ast.Expr) {
-		val, ok := evalStaticString(expr, bindings, 0)
-		if !ok {
-			return
-		}
-		if _, banned := bannedGitPlumbingSubcommands[val]; !banned {
-			return
-		}
-		line := fset.Position(expr.Pos()).Line
-		dedup := fmt.Sprintf("%d:%s", line, val)
-		if !seen[dedup] {
-			seen[dedup] = true
-			hits = append(hits, gitPlumbingHit{line: line, cmd: val})
-		}
+	env := cloneStringEnv(pkgStrings)
+	switch node := root.(type) {
+	case ast.Stmt:
+		scanner.walkStmt(node, env)
+	case ast.Expr:
+		scanner.walkExpr(node, env)
 	}
-
-	ast.Inspect(root, func(n ast.Node) bool {
-		switch node := n.(type) {
-		case *ast.CompositeLit:
-			for _, elt := range node.Elts {
-				if kv, ok := elt.(*ast.KeyValueExpr); ok {
-					recordExpr(kv.Value)
-				} else {
-					recordExpr(elt)
-				}
-			}
-		case *ast.CallExpr:
-			if isNonCommandCall(node, nonCmdAliases) {
-				return true
-			}
-			for _, arg := range node.Args {
-				recordExpr(arg)
-			}
-		}
-		return true
-	})
-
-	recordGitPlumbingHits(key, hits, allowlist, res)
+	recordGitPlumbingHits(key, scanner.hits, allowlist, res)
 }
 
-func recordGitPlumbingHits(key allowKey, hits []gitPlumbingHit, allowlist map[allowKey]string, res *scanResult) {
+func recordGitPlumbingHits(key allowKey, hits []gitPlumbingHit, allowlist map[allowKey]gitPlumbingAllowEntry, res *scanResult) {
 	if len(hits) == 0 {
 		return
 	}
-	if _, allowed := allowlist[key]; allowed {
-		res.matchedGitAllow[key] = true
-		return
-	}
+	entry, hasEntry := allowlist[key]
 	for _, h := range hits {
+		if hasEntry && entry.allows(h.cmd) {
+			res.matchedGitAllow[key] = true
+			continue
+		}
 		res.violations = append(res.violations, violation{
 			Rule: ruleGitPlumbingCLI,
 			File: key.File,
@@ -438,25 +731,23 @@ func isNonCommandCall(call *ast.CallExpr, nonCmdAliases map[string]bool) bool {
 	return ok && nonCmdAliases[pkgIdent.Name]
 }
 
-func checkOversizedByteStateMachineRule(
+func checkOversizedByteStateMachineFunc(
 	fset *token.FileSet,
-	fn *ast.FuncDecl,
+	target funcTarget,
 	key allowKey,
 	imports map[string]string,
-	allowlist map[allowKey]string,
+	allowlist map[allowKey]stateMachineAllowEntry,
 	res *scanResult,
 ) {
-	startLine := fset.Position(fn.Body.Lbrace).Line
-	endLine := fset.Position(fn.Body.Rbrace).Line
+	startLine := fset.Position(target.body.Lbrace).Line
+	endLine := fset.Position(target.body.Rbrace).Line
 	lineSpan := endLine - startLine + 1
 	if lineSpan < oversizedStateMachineMinLines {
 		return
 	}
 
-	isWriterMethod := isIOWriterWriteMethod(fn)
-	stats := inspectByteScanningStats(fn.Body, imports)
-
-	if isWriterMethod {
+	stats := inspectByteScanningStats(target.body, imports)
+	if target.isWriterMethod {
 		if stats.forLoops == 0 && stats.numericIndexOps == 0 && stats.bytesIndexCalls == 0 {
 			return
 		}
@@ -464,20 +755,30 @@ func checkOversizedByteStateMachineRule(
 		//Why: Require explicit character/byte literal comparisons (>= 3) plus numeric indexing
 		// and a loop to distinguish genuine byte-indexing state-machine parsers from normal
 		// business logic that happens to loop over slices or maps.
-		if !hasByteOrStringParam(fn) || stats.forLoops == 0 || stats.numericIndexOps == 0 || stats.charLiterals < 3 {
+		if !hasByteOrStringParam(target.funcType) || stats.forLoops == 0 || stats.numericIndexOps == 0 || stats.charLiterals < 3 {
 			return
 		}
-		if callsAnyVettedParser(fn.Body, imports) {
+		if callsAnyVettedParser(target.funcType, target.body, imports) {
 			return
 		}
 	}
 
-	if _, allowed := allowlist[key]; allowed {
+	if entry, allowed := allowlist[key]; allowed {
 		res.matchedStateAllow[key] = true
+		if lineSpan <= entry.maxLines {
+			return
+		}
+		res.violations = append(res.violations, violation{
+			Rule: ruleOversizedByteStateMachine,
+			File: key.File,
+			Line: startLine,
+			Func: key.Func,
+			Msg:  fmt.Sprintf("allowlisted byte state machine grew to %d lines (budget %d); split/replace with stdlib/vetted library or re-review budget in reviewedByteStateMachineAllowlist", lineSpan, entry.maxLines),
+		})
 		return
 	}
 	kind := "byte-indexing state machine"
-	if isWriterMethod {
+	if target.isWriterMethod {
 		kind = "io.Writer.Write byte state machine"
 	}
 	res.violations = append(res.violations, violation{
@@ -513,11 +814,11 @@ func isByteSliceType(expr ast.Expr) bool {
 	return ok && ident.Name == "byte"
 }
 
-func hasByteOrStringParam(fn *ast.FuncDecl) bool {
-	if fn.Type.Params == nil {
+func hasByteOrStringParam(ft *ast.FuncType) bool {
+	if ft == nil || ft.Params == nil {
 		return false
 	}
-	for _, field := range fn.Type.Params.List {
+	for _, field := range ft.Params.List {
 		if isByteSliceType(field.Type) {
 			return true
 		}
@@ -576,18 +877,19 @@ func inspectByteScanningStats(body *ast.BlockStmt, imports map[string]string) by
 	return s
 }
 
-func callsAnyVettedParser(body *ast.BlockStmt, imports map[string]string) bool {
+func callsAnyVettedParser(ft *ast.FuncType, body *ast.BlockStmt, imports map[string]string) bool {
 	for _, spec := range standardFormatSpecs {
-		if callsVettedParser(body, imports, spec) {
+		if callsVettedParser(ft, body, imports, spec) {
 			return true
 		}
 	}
 	return false
 }
 
-// Why: Match only known parse/decode entrypoints on vetted imports so calling an
+// Why: Match only known parse/decode entrypoints on vetted imports (and methods on
+// parameters typed from those vetted packages, such as *git.Repository) so calling an
 // unrelated helper (e.g. json.Marshal for logging) cannot exempt a hand-rolled parser.
-func callsVettedParser(body *ast.BlockStmt, imports map[string]string, spec formatSpec) bool {
+func callsVettedParser(ft *ast.FuncType, body *ast.BlockStmt, imports map[string]string, spec formatSpec) bool {
 	activeAliases := make(map[string]bool)
 	for impPath, alias := range imports {
 		for _, vetted := range spec.vettedImports {
@@ -603,6 +905,21 @@ func callsVettedParser(body *ast.BlockStmt, imports map[string]string, spec form
 	for _, name := range spec.parseFuncs {
 		allowedFuncs[name] = true
 	}
+	allowedMethods := make(map[string]bool, len(spec.parseMethods))
+	for _, name := range spec.parseMethods {
+		allowedMethods[name] = true
+	}
+
+	vettedParamVars := make(map[string]bool)
+	if len(allowedMethods) > 0 && ft != nil && ft.Params != nil {
+		for _, field := range ft.Params.List {
+			if exprUsesPackageAlias(field.Type, activeAliases) {
+				for _, name := range field.Names {
+					vettedParamVars[name.Name] = true
+				}
+			}
+		}
+	}
 
 	found := false
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -614,9 +931,15 @@ func callsVettedParser(body *ast.BlockStmt, imports map[string]string, spec form
 			return true
 		}
 		if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-			if ident, ok := sel.X.(*ast.Ident); ok && activeAliases[ident.Name] && allowedFuncs[sel.Sel.Name] {
-				found = true
-				return false
+			if ident, ok := sel.X.(*ast.Ident); ok {
+				if activeAliases[ident.Name] && allowedFuncs[sel.Sel.Name] {
+					found = true
+					return false
+				}
+				if vettedParamVars[ident.Name] && allowedMethods[sel.Sel.Name] {
+					found = true
+					return false
+				}
 			}
 		}
 		return true
@@ -624,29 +947,40 @@ func callsVettedParser(body *ast.BlockStmt, imports map[string]string, spec form
 	return found
 }
 
-func checkUnannotatedHandRolledRule(
+func exprUsesPackageAlias(expr ast.Expr, aliases map[string]bool) bool {
+	switch t := expr.(type) {
+	case *ast.StarExpr:
+		return exprUsesPackageAlias(t.X, aliases)
+	case *ast.SelectorExpr:
+		if ident, ok := t.X.(*ast.Ident); ok {
+			return aliases[ident.Name]
+		}
+	}
+	return false
+}
+
+func checkUnannotatedHandRolledFunc(
 	fset *token.FileSet,
 	file *ast.File,
-	fn *ast.FuncDecl,
-	prevDeclEndLine int,
+	target funcTarget,
 	key allowKey,
 	imports map[string]string,
 	res *scanResult,
 ) {
-	spec, matched := matchStandardFormatParserName(fn.Name.Name)
-	if !matched || callsVettedParser(fn.Body, imports, spec) {
+	spec, matched := matchStandardFormatParserName(target.name)
+	if !matched || callsVettedParser(target.funcType, target.body, imports, spec) {
 		return
 	}
-	stats := inspectByteScanningStats(fn.Body, imports)
+	stats := inspectByteScanningStats(target.body, imports)
 	hasManualParsing := stats.forLoops >= 1 && (stats.numericIndexOps > 0 || stats.charLiterals > 0 || stats.bytesIndexCalls > 0 || stats.stringScanCalls > 0)
-	if !hasManualParsing || hasHandRolledWhyComment(fset, file, fn, prevDeclEndLine) {
+	if !hasManualParsing || hasHandRolledWhyComment(fset, file, target) {
 		return
 	}
 
 	res.violations = append(res.violations, violation{
 		Rule: ruleUnannotatedHandRolled,
 		File: key.File,
-		Line: fset.Position(fn.Pos()).Line,
+		Line: fset.Position(target.startPos).Line,
 		Func: key.Func,
 		Msg:  fmt.Sprintf("possible hand-rolled %s parser without vetted library (%s) or explicit //Why: hand-rolled justification", spec.name, strings.Join(spec.vettedImports, ", ")),
 	})
@@ -678,25 +1012,25 @@ func matchStandardFormatParserName(name string) (formatSpec, bool) {
 // preceding detached comment strictly after the previous declaration's end line, or a
 // leading body comment before the first statement — preventing comments from adjacent
 // functions or deep nested closures from accidentally exempting a parser.
-func hasHandRolledWhyComment(fset *token.FileSet, file *ast.File, fn *ast.FuncDecl, prevDeclEndLine int) bool {
-	if fn.Doc != nil {
-		for _, c := range fn.Doc.List {
+func hasHandRolledWhyComment(fset *token.FileSet, file *ast.File, target funcTarget) bool {
+	if target.doc != nil {
+		for _, c := range target.doc.List {
 			if isHandRolledWhyText(c.Text) {
 				return true
 			}
 		}
 	}
-	fnLine := fset.Position(fn.Type.Func).Line
-	bodyOpenLine := fset.Position(fn.Body.Lbrace).Line
-	firstStmtLine := fset.Position(fn.Body.Rbrace).Line
-	if len(fn.Body.List) > 0 {
-		firstStmtLine = fset.Position(fn.Body.List[0].Pos()).Line
+	fnLine := fset.Position(target.startPos).Line
+	bodyOpenLine := fset.Position(target.body.Lbrace).Line
+	firstStmtLine := fset.Position(target.body.Rbrace).Line
+	if len(target.body.List) > 0 {
+		firstStmtLine = fset.Position(target.body.List[0].Pos()).Line
 	}
 
 	for _, cg := range file.Comments {
 		cgStart := fset.Position(cg.Pos()).Line
 		cgEnd := fset.Position(cg.End()).Line
-		isPreceding := cgStart > prevDeclEndLine && cgEnd < fnLine && fnLine-cgEnd <= 2
+		isPreceding := cgStart > target.prevDeclEndLine && cgEnd < fnLine && fnLine-cgEnd <= 2
 		isLeadingBody := cgStart >= bodyOpenLine && cgEnd <= firstStmtLine
 		if !isPreceding && !isLeadingBody {
 			continue

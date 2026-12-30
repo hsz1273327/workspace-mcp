@@ -43,6 +43,7 @@ func scanJSONStringEnd(raw []byte, start int) int {
 		}
 	}
 
+	// Green seed includes loop + byte indexing so it would fail without json.NewDecoder recognition.
 	greenSrc := `package sample
 
 import (
@@ -52,15 +53,18 @@ import (
 
 func decodeJSONEventTypePrefix(line []byte) string {
 	dec := json.NewDecoder(bytes.NewReader(line))
-	for {
-		tok, err := dec.Token()
-		if err != nil {
-			return ""
-		}
-		if s, ok := tok.(string); ok {
-			return s
+	for i := 0; i < len(line); i++ {
+		if line[i] == '{' {
+			tok, err := dec.Token()
+			if err != nil {
+				return ""
+			}
+			if s, ok := tok.(string); ok {
+				return s
+			}
 		}
 	}
+	return ""
 }
 `
 	greenRes, err := scanSource("internal/sample/json_green.go", []byte(greenSrc), scanOptions{})
@@ -105,6 +109,7 @@ func parseGitConfig(raw string) map[string]string {
 		t.Fatalf("expected 2 violations for #257 Red seed (with aliased strings import), got %d: %v", len(redRes.violations), redRes.violations)
 	}
 
+	// Green seed includes a loop + prefix check so gitdiff.Parse recognition is genuinely exercised.
 	greenSrc := `package sample
 
 import (
@@ -118,7 +123,13 @@ func parseUnifiedDiff(raw string) (int, error) {
 	if err != nil {
 		return 0, err
 	}
-	return len(files), nil
+	count := 0
+	for _, f := range files {
+		if strings.HasPrefix(f.NewName, "internal/") {
+			count++
+		}
+	}
+	return count, nil
 }
 
 //Why: hand-rolled NUL-record splitter for git config --list -z machine-readable output.
@@ -212,23 +223,23 @@ func (w *batchBlobPrefixWriter) Write(p []byte) (int, error) {
 		t.Errorf("expected 1 %s violation despite //Why: comment, got %d (%v)", ruleOversizedByteStateMachine, gotStateMachine, redRes.violations)
 	}
 
+	// Green seed exercises go-git/v5 method call on *git.Repository with a parser-shaped name + loop.
 	greenSrc := `package sample
 
-import (
-	"github.com/go-git/go-git/v5"
-	"github.com/go-git/go-git/v5/plumbing"
-)
+import "github.com/go-git/go-git/v5"
 
-func listTreeBlobs(repo *git.Repository, hash plumbing.Hash) (int, error) {
-	c, err := repo.CommitObject(hash)
+func readGitConfigFromRepo(repo *git.Repository, raw []byte) (int, error) {
+	cfg, err := repo.Config()
 	if err != nil {
 		return 0, err
 	}
-	tree, err := c.Tree()
-	if err != nil {
-		return 0, err
+	n := len(cfg.Remotes)
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '=' {
+			n++
+		}
 	}
-	return len(tree.Entries), nil
+	return n, nil
 }
 `
 	greenRes, err := scanSource("internal/sample/git_plumbing_green.go", []byte(greenSrc), scanOptions{})
@@ -236,12 +247,12 @@ func listTreeBlobs(repo *git.Repository, hash plumbing.Hash) (int, error) {
 		t.Fatalf("scan #284 green seed: %v", err)
 	}
 	if len(greenRes.violations) != 0 {
-		t.Fatalf("expected 0 violations for #284 Green seed, got %v", greenRes.violations)
+		t.Fatalf("expected 0 violations for #284 Green seed using go-git/v5, got %v", greenRes.violations)
 	}
 }
 
 func TestGuardrailBypassResistance(t *testing.T) {
-	t.Run("git plumbing package const, concatenation, and indirection", func(t *testing.T) {
+	t.Run("git plumbing package const, +=, reassignment after use, and slice element write", func(t *testing.T) {
 		src := `package sample
 
 import "os/exec"
@@ -249,9 +260,19 @@ import "os/exec"
 const pkgSubcmd = "cat-file"
 
 func sneakyPlumbing() {
-	sub := "ls-" + "files"
+	sub := "ls-"
+	sub += "files"
 	_ = exec.Command("git", sub)
-	_ = []any{"ls-" + "tree"}
+
+	reassigned := "cat-file"
+	_ = exec.Command("git", reassigned)
+	reassigned = "status"
+	_ = exec.Command("git", reassigned)
+
+	args := []string{"status"}
+	args[0] = "ls-tree"
+	_ = exec.Command("git", args...)
+
 	_ = exec.Command("git", pkgSubcmd)
 }
 `
@@ -259,8 +280,75 @@ func sneakyPlumbing() {
 		if err != nil {
 			t.Fatalf("scan sneaky git: %v", err)
 		}
-		if len(res.violations) < 3 {
-			t.Fatalf("expected >= 3 %s violations for const/concat/indirection bypasses, got %d: %v", ruleGitPlumbingCLI, len(res.violations), res.violations)
+		if len(res.violations) < 5 {
+			t.Fatalf("expected >= 5 %s violations (pkg const, +=, pre-reassign, slice write, const use), got %d: %v", ruleGitPlumbingCLI, len(res.violations), res.violations)
+		}
+	})
+
+	t.Run("nested closure assignment does not bleed into outer safe command", func(t *testing.T) {
+		src := `package sample
+
+import "os/exec"
+
+func outerSafe() {
+	arg := "status"
+	_ = func() {
+		arg = "cat-file"
+		_ = arg
+	}
+	_ = exec.Command("git", arg)
+}
+`
+		res, err := scanSource("internal/sample/closure_scope.go", []byte(src), scanOptions{})
+		if err != nil {
+			t.Fatalf("scan closure scope: %v", err)
+		}
+		if len(res.violations) != 0 {
+			t.Fatalf("expected 0 violations when outer arg is safe and closure never executes command, got %v", res.violations)
+		}
+	})
+
+	t.Run("package-level and nested function literals are checked for parser rules", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString(`package sample
+
+var parseJSONPayload = func(raw []byte) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '{' {
+			return true
+		}
+	}
+	return false
+}
+
+func wrapper() {
+	_ = func(raw []byte) int {
+		n := 0
+		for i := 0; i < len(raw); i++ {
+			if raw[i] == '"' || raw[i] == '\\' || raw[i] == '\n' {
+				n++
+			}
+`)
+		for i := 0; i < 55; i++ {
+			sb.WriteString("\t\t\t_ = n\n")
+		}
+		sb.WriteString("\t\t}\n\t\treturn n\n\t}\n}\n")
+
+		res, err := scanSource("internal/sample/funclit_bypass.go", []byte(sb.String()), scanOptions{})
+		if err != nil {
+			t.Fatalf("scan funclit bypass: %v", err)
+		}
+		var gotHandRolled, gotStateMachine int
+		for _, v := range res.violations {
+			switch v.Rule {
+			case ruleUnannotatedHandRolled:
+				gotHandRolled++
+			case ruleOversizedByteStateMachine:
+				gotStateMachine++
+			}
+		}
+		if gotHandRolled != 1 || gotStateMachine != 1 {
+			t.Fatalf("expected 1 %s + 1 %s violation for func literals, got %v", ruleUnannotatedHandRolled, ruleOversizedByteStateMachine, res.violations)
 		}
 	})
 
@@ -326,7 +414,7 @@ func probeJSONPayload(raw []byte) bool {
 	})
 }
 
-func TestAllowlistMatchingAndStaleDetection(t *testing.T) {
+func TestAllowlistMatchingBudgetAndStaleDetection(t *testing.T) {
 	var sb strings.Builder
 	sb.WriteString(`package sample
 
@@ -355,13 +443,13 @@ func scanStream(raw []byte) int {
 	staleState := allowKey{File: "internal/sample/removed.go", Func: "oldScanner"}
 
 	opts := scanOptions{
-		gitAllowlist: map[allowKey]string{
-			allowedGit: "reviewed",
-			staleGit:   "stale",
+		gitAllowlist: map[allowKey]gitPlumbingAllowEntry{
+			allowedGit: {subcommands: []string{"ls-files"}, reason: "reviewed"},
+			staleGit:   {subcommands: []string{"ls-files"}, reason: "stale"},
 		},
-		stateMachineAllowlist: map[allowKey]string{
-			allowedState: "reviewed",
-			staleState:   "stale",
+		stateMachineAllowlist: map[allowKey]stateMachineAllowEntry{
+			allowedState: {maxLines: 70, reason: "reviewed"},
+			staleState:   {maxLines: 70, reason: "stale"},
 		},
 	}
 	res, err := scanSource(allowedGit.File, []byte(sb.String()), opts)
@@ -369,7 +457,7 @@ func scanStream(raw []byte) int {
 		t.Fatalf("scan allowed source: %v", err)
 	}
 	if len(res.violations) != 0 {
-		t.Fatalf("expected 0 violations when allowlisted, got %v", res.violations)
+		t.Fatalf("expected 0 violations when allowlisted within budget, got %v", res.violations)
 	}
 	if !res.matchedGitAllow[allowedGit] || res.matchedGitAllow[staleGit] {
 		t.Errorf("unexpected git allowlist match map: %v", res.matchedGitAllow)
@@ -377,28 +465,93 @@ func scanStream(raw []byte) int {
 	if !res.matchedStateAllow[allowedState] || res.matchedStateAllow[staleState] {
 		t.Errorf("unexpected state-machine allowlist match map: %v", res.matchedStateAllow)
 	}
+
+	// Negative check 1: adding cat-file to an ls-files-allowlisted function MUST fail.
+	extraCmdSrc := `package sample
+
+import "os/exec"
+
+func listFiles() error {
+	_ = exec.Command("git", "ls-files", "-z")
+	_ = exec.Command("git", "cat-file", "--batch")
+	return nil
+}
+`
+	extraRes, err := scanSource(allowedGit.File, []byte(extraCmdSrc), opts)
+	if err != nil {
+		t.Fatalf("scan extra cmd source: %v", err)
+	}
+	if len(extraRes.violations) != 1 || extraRes.violations[0].Rule != ruleGitPlumbingCLI {
+		t.Fatalf("expected 1 %s violation for unapproved cat-file inside ls-files-allowlisted func, got %v", ruleGitPlumbingCLI, extraRes.violations)
+	}
+
+	// Negative check 2: exceeding pinned maxLines budget on an allowlisted state machine MUST fail.
+	tightOpts := scanOptions{
+		gitAllowlist: opts.gitAllowlist,
+		stateMachineAllowlist: map[allowKey]stateMachineAllowEntry{
+			allowedState: {maxLines: 60, reason: "tight budget"},
+		},
+	}
+	budgetRes, err := scanSource(allowedGit.File, []byte(sb.String()), tightOpts)
+	if err != nil {
+		t.Fatalf("scan tight budget source: %v", err)
+	}
+	if len(budgetRes.violations) != 1 || budgetRes.violations[0].Rule != ruleOversizedByteStateMachine {
+		t.Fatalf("expected 1 %s violation when allowlisted state machine exceeds maxLines budget, got %v", ruleOversizedByteStateMachine, budgetRes.violations)
+	}
 }
 
 func TestVersionedVettedImportRecognition(t *testing.T) {
-	src := `package sample
+	if got := defaultImportAlias("gopkg.in/yaml.v3"); got != "yaml" {
+		t.Fatalf("defaultImportAlias(gopkg.in/yaml.v3) = %q, want yaml", got)
+	}
+	if got := defaultImportAlias("github.com/go-git/go-git/v5"); got != "git" {
+		t.Fatalf("defaultImportAlias(github.com/go-git/go-git/v5) = %q, want git", got)
+	}
+
+	// Includes byte indexing + char literal so Rule 3 would fail if gopkg.in/yaml.v3 were not recognized.
+	greenSrc := `package sample
 
 import "gopkg.in/yaml.v3"
 
 func parseYAMLConfig(raw []byte) (map[string]any, error) {
 	out := make(map[string]any)
-	for i := 0; i < 1; i++ {
-		if err := yaml.Unmarshal(raw, &out); err != nil {
-			return nil, err
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == ':' {
+			if err := yaml.Unmarshal(raw, &out); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return out, nil
 }
 `
-	res, err := scanSource("internal/sample/yaml_green.go", []byte(src), scanOptions{})
+	res, err := scanSource("internal/sample/yaml_green.go", []byte(greenSrc), scanOptions{})
 	if err != nil {
 		t.Fatalf("scan yaml green source: %v", err)
 	}
 	if len(res.violations) != 0 {
 		t.Fatalf("expected 0 violations for versioned vetted import gopkg.in/yaml.v3, got %v", res.violations)
+	}
+
+	// Control: removing yaml.Unmarshal from the same function MUST trigger Rule 3.
+	redSrc := `package sample
+
+func parseYAMLConfig(raw []byte) (map[string]any, error) {
+	out := make(map[string]any)
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == ':' {
+			out["k"] = string(raw[i+1:])
+		}
+	}
+	return out, nil
+}
+`
+	redRes, err := scanSource("internal/sample/yaml_red.go", []byte(redSrc), scanOptions{})
+	if err != nil {
+		t.Fatalf("scan yaml red control: %v", err)
+	}
+	if len(redRes.violations) != 1 || redRes.violations[0].Rule != ruleUnannotatedHandRolled {
+		t.Fatalf("expected 1 %s violation on yaml red control, got %v", ruleUnannotatedHandRolled, redRes.violations)
 	}
 }
