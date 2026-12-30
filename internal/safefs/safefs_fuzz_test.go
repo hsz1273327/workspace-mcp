@@ -159,22 +159,31 @@ func FuzzCanonicalDirRootAndPinnedTraversal(f *testing.F) {
 
 	for _, seed := range []string{
 		"", ".", "..", "valid", "valid/sub", "escape", "escape/sub",
-		"missing", "missing/sub", "file.txt", ".git/hooks", "a/../b",
-		"a/b.", "a/b ", "a\\b", "a\x00b", "/abs", "a//b",
+		"missing", "missing/sub", "valid/missing", "valid/missing/sub",
+		"file.txt", ".git/hooks", "a/../b", "a/b.", "a/b ", "a\\b", "a\x00b", "/abs", "a//b",
 	} {
 		f.Add(seed)
 	}
 
-	preExistingDirs := map[string]struct{}{
-		"":          {},
-		".":         {},
-		"valid":     {},
-		"valid/sub": {},
+	//Why: Capture inode-backed FileInfo snapshots and compare via os.SameFile
+	// rather than exact-case string maps so case-insensitive filesystems
+	// (Windows/macOS) never false-fail on casing variants like "VALID".
+	mustLstat := func(rel string) os.FileInfo {
+		fi, lErr := baseRoot.Lstat(rel)
+		if lErr != nil {
+			f.Fatalf("baseRoot.Lstat(%q): %v", rel, lErr)
+		}
+		return fi
 	}
-	preExistingTop := map[string]struct{}{
-		"valid":    {},
-		"escape":   {},
-		"file.txt": {},
+	preExistingDirs := []os.FileInfo{
+		mustLstat("."),
+		mustLstat("valid"),
+		mustLstat(filepath.Join("valid", "sub")),
+	}
+	preExistingEntries := append([]os.FileInfo(nil), preExistingDirs...)
+	preExistingEntries = append(preExistingEntries, mustLstat("file.txt"))
+	if hasEscapeSymlink {
+		preExistingEntries = append(preExistingEntries, mustLstat("escape"))
 	}
 
 	f.Fuzz(func(t *testing.T, rel string) {
@@ -192,24 +201,30 @@ func FuzzCanonicalDirRootAndPinnedTraversal(f *testing.F) {
 		}
 
 		if sub, err := OpenPinnedSubdirNoCreate(baseRoot, rel); err == nil {
+			subInfo, statErr := sub.Stat(".")
 			_ = sub.Close()
+			if statErr != nil {
+				t.Fatalf("OpenPinnedSubdirNoCreate(%q) returned unstatable root: %v", rel, statErr)
+			}
 			if rel != "" && rel != "." {
-				segs, pErr := ParseSafeRelSegments(rel, true)
-				if pErr != nil {
+				if _, pErr := ParseSafeRelSegments(rel, true); pErr != nil {
 					t.Fatalf("OpenPinnedSubdirNoCreate accepted invalid relDir %q: %v", rel, pErr)
 				}
-				normRel := strings.Join(segs, "/")
-				if _, existed := preExistingDirs[normRel]; !existed {
-					t.Fatalf("OpenPinnedSubdirNoCreate(%q) succeeded for non-existent directory (no-create invariant violated)", rel)
-				}
+			}
+			if !matchesAnyFileInfo(subInfo, preExistingDirs) {
+				t.Fatalf("OpenPinnedSubdirNoCreate(%q) succeeded for non-preexisting directory (no-create invariant violated)", rel)
 			}
 		} else if segs, pErr := ParseSafeRelSegments(rel, true); pErr == nil {
-			//Why: Verify failed OpenPinnedSubdirNoCreate calls never create a new
-			// top-level entry under baseRoot (ENAMETOOLONG/ENOENT both confirm
-			// absence, whereas lstatErr == nil proves an unexpected entry exists).
-			if _, existed := preExistingTop[segs[0]]; !existed {
-				if _, lstatErr := baseRoot.Lstat(segs[0]); lstatErr == nil {
-					t.Fatalf("OpenPinnedSubdirNoCreate(%q) created unexpected entry %q", rel, segs[0])
+			//Why: Walk every parsed prefix depth so partial nested directory creation
+			// (e.g. valid/missing) is detected alongside top-level creation.
+			for i := range segs {
+				prefix := filepath.Join(segs[:i+1]...)
+				fi, lstatErr := baseRoot.Lstat(prefix)
+				if lstatErr != nil {
+					break
+				}
+				if !matchesAnyFileInfo(fi, preExistingEntries) {
+					t.Fatalf("OpenPinnedSubdirNoCreate(%q) created unexpected entry %q", rel, prefix)
 				}
 			}
 		}
@@ -220,4 +235,13 @@ func FuzzCanonicalDirRootAndPinnedTraversal(f *testing.F) {
 			}
 		}
 	})
+}
+
+func matchesAnyFileInfo(fi os.FileInfo, allowed []os.FileInfo) bool {
+	for _, a := range allowed {
+		if os.SameFile(fi, a) {
+			return true
+		}
+	}
+	return false
 }
