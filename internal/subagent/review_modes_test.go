@@ -384,9 +384,22 @@ func TestReviewPromptScopeBoundaryGuidance(t *testing.T) {
 		"`Why:`",
 		"`Non-goal:`",
 		"`Security boundary:`",
+		"in the target language's native comment syntax",
 		"omit those declared non-goals from `Blocker`/`Medium` findings",
 		"never suppress genuine bugs, data races, or violations of the stated boundary itself",
 		"note any newly added or narrowed boundary comments in `Summary`",
+	}
+
+	for name, tmpl := range map[string]string{
+		"reviewScopeBoundaryRule": reviewScopeBoundaryRule,
+		"DefaultDiffReviewPrompt": DefaultDiffReviewPrompt,
+		"DefaultFullReviewPrompt": DefaultFullReviewPrompt,
+	} {
+		for _, forbidden := range []string{"//Why:", "// Why:", "// Non-goal:", "// Security boundary:"} {
+			if strings.Contains(tmpl, forbidden) {
+				t.Fatalf("%s contains Go-specific %q syntax:\n%s", name, forbidden, tmpl)
+			}
+		}
 	}
 
 	for _, mode := range []ReviewMode{ReviewModeDiff, ReviewModeFull, ReviewModeSecurity, ReviewModeArch} {
