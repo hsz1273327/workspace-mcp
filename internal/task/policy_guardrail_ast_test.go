@@ -28,10 +28,87 @@ func (v localGitConfigViolation) String() string {
 }
 
 // reviewedGitConfigAllowlist lists the only reviewed production functions permitted to
-// invoke `git config` without `--local` or `--file`/`-f` (keyed by `<repo-relative-slash-path>:<funcName>`).
-// Every entry is asserted to remain live so stale exemptions fail closed.
+// invoke or build `git config` args without `--local` or `--file`/`-f` (keyed by
+// `<repo-relative-slash-path>:<funcName>`). Every entry is asserted to remain live so
+// stale exemptions fail closed.
 var reviewedGitConfigAllowlist = map[string]string{
 	"internal/task/git_commit_msg.go:resolveGitCommentPrefix": "mirrors `git commit` effective core.commentString/core.commentChar stripping (non-security)",
+}
+
+// argFact is a 2-bit flow-sensitive join-semilattice tracking whether a slice/argv
+// expression may contain `"config"` and whether any path leaves that `"config"` without
+// a subsequent `--local`, `--file`, `--file=`, or `-f` scope flag.
+type argFact struct {
+	mayConfig   bool
+	mayUnscoped bool
+}
+
+func (f argFact) appendToken(tok string) argFact {
+	if tok == "config" {
+		return argFact{mayConfig: true, mayUnscoped: true}
+	}
+	if f.mayConfig && isConfigScopeFlag(tok) {
+		return argFact{mayConfig: true, mayUnscoped: false}
+	}
+	return f
+}
+
+func (f argFact) appendFact(other argFact) argFact {
+	if other.mayConfig {
+		return argFact{
+			mayConfig:   true,
+			mayUnscoped: f.mayUnscoped || other.mayUnscoped,
+		}
+	}
+	return f
+}
+
+func joinFact(a, b argFact) argFact {
+	return argFact{
+		mayConfig:   a.mayConfig || b.mayConfig,
+		mayUnscoped: a.mayUnscoped || b.mayUnscoped,
+	}
+}
+
+func cloneFacts(m map[string]argFact) map[string]argFact {
+	cp := make(map[string]argFact, len(m))
+	for k, v := range m {
+		cp[k] = v
+	}
+	return cp
+}
+
+func joinFacts(a, b map[string]argFact) map[string]argFact {
+	out := make(map[string]argFact, len(a)+len(b))
+	for k, va := range a {
+		out[k] = joinFact(va, b[k])
+	}
+	for k, vb := range b {
+		if _, ok := a[k]; !ok {
+			out[k] = vb
+		}
+	}
+	return out
+}
+
+func isConfigScopeFlag(tok string) bool {
+	return tok == "--local" || tok == "--file" || tok == "-f" || strings.HasPrefix(tok, "--file=")
+}
+
+func funcReturnsStringSlice(ft *ast.FuncType) bool {
+	if ft == nil || ft.Results == nil {
+		return false
+	}
+	for _, field := range ft.Results.List {
+		arr, ok := field.Type.(*ast.ArrayType)
+		if !ok || arr.Len != nil {
+			continue
+		}
+		if ident, ok := arr.Elt.(*ast.Ident); ok && ident.Name == "string" {
+			return true
+		}
+	}
+	return false
 }
 
 func scanBareGitConfigReadSource(relFile string, src any, allowlist map[string]string) ([]localGitConfigViolation, map[string]bool, error) {
@@ -43,35 +120,18 @@ func scanBareGitConfigReadSource(relFile string, src any, allowlist map[string]s
 	matchedAllow := make(map[string]bool)
 	var violations []localGitConfigViolation
 
-	// Blanket per-invocation allowlist rule: every `git config` invocation in production
-	// code (regardless of flags, subcommands, or key literals) must explicitly carry
-	// `--local`, `--file`, `--file=`, or `-f` after `"config"` within that same invocation,
-	// or belong to reviewedGitConfigAllowlist.
-	var checkFunc func(funcName string, body *ast.BlockStmt)
-	checkFunc = func(funcName string, body *ast.BlockStmt) {
+	// Blanket per-invocation & builder-return allowlist rule: every `git config` invocation
+	// or `[]string` arg builder in production code (regardless of flags, subcommands, or
+	// variable keys) must explicitly carry `--local`, `--file`, `--file=`, or `-f` after
+	// `"config"` on ALL control-flow paths, or belong to reviewedGitConfigAllowlist.
+	var checkFunc func(funcName string, returnsSlice bool, body *ast.BlockStmt, initFacts map[string]argFact)
+	checkFunc = func(funcName string, returnsSlice bool, body *ast.BlockStmt, initFacts map[string]argFact) {
 		if body == nil {
 			return
 		}
 		key := filepath.ToSlash(relFile) + ":" + funcName
-		varTokens := make(map[string][]string)
-		var walkExpr func(e ast.Expr)
-		var walkStmt func(s ast.Stmt)
 
-		checkCall := func(call *ast.CallExpr) {
-			tokens := evalArgTokensList(call.Args, varTokens)
-			cfgIdx := -1
-			for i, tok := range tokens {
-				if tok == "config" {
-					cfgIdx = i
-					break
-				}
-			}
-			if cfgIdx < 0 {
-				return
-			}
-			if hasConfigScopeFlag(tokens[cfgIdx+1:]) {
-				return
-			}
+		recordViolation := func(pos token.Pos, reason string) {
 			if allowlist != nil {
 				if _, ok := allowlist[key]; ok {
 					matchedAllow[key] = true
@@ -80,24 +140,30 @@ func scanBareGitConfigReadSource(relFile string, src any, allowlist map[string]s
 			}
 			violations = append(violations, localGitConfigViolation{
 				File:     filepath.ToSlash(relFile),
-				Line:     fset.Position(call.Pos()).Line,
+				Line:     fset.Position(pos).Line,
 				FuncName: funcName,
-				Reason:   "unscoped `git config` invocation",
+				Reason:   reason,
 			})
 		}
 
-		walkExpr = func(e ast.Expr) {
+		var walkExpr func(e ast.Expr, facts map[string]argFact)
+		var walkStmt func(s ast.Stmt, facts map[string]argFact) map[string]argFact
+
+		walkExpr = func(e ast.Expr, facts map[string]argFact) {
 			if e == nil {
 				return
 			}
 			ast.Inspect(e, func(n ast.Node) bool {
 				switch node := n.(type) {
 				case *ast.FuncLit:
-					checkFunc(funcName, node.Body)
+					// Propagate outer lexical facts into closures so captured unscoped slices are caught.
+					checkFunc(funcName, funcReturnsStringSlice(node.Type), node.Body, cloneFacts(facts))
 					return false
 				case *ast.CallExpr:
 					if isGitInvocationCall(node) {
-						checkCall(node)
+						if fact := evalArgFactList(node.Args, facts); fact.mayUnscoped {
+							recordViolation(node.Pos(), "unscoped `git config` invocation")
+						}
 						// Outer invocation already flattened nested helpers (e.g. gitBaseArgs).
 						return false
 					}
@@ -106,87 +172,104 @@ func scanBareGitConfigReadSource(relFile string, src any, allowlist map[string]s
 			})
 		}
 
-		walkStmt = func(s ast.Stmt) {
+		walkStmt = func(s ast.Stmt, facts map[string]argFact) map[string]argFact {
 			if s == nil {
-				return
+				return facts
 			}
 			switch stmt := s.(type) {
 			case *ast.BlockStmt:
+				cur := facts
 				for _, sub := range stmt.List {
-					walkStmt(sub)
+					cur = walkStmt(sub, cur)
 				}
+				return cur
 			case *ast.AssignStmt:
 				for _, rhs := range stmt.Rhs {
-					walkExpr(rhs)
+					walkExpr(rhs, facts)
 				}
 				if len(stmt.Lhs) == len(stmt.Rhs) {
+					next := cloneFacts(facts)
 					for i, lhs := range stmt.Lhs {
 						if ident, ok := lhs.(*ast.Ident); ok && ident.Name != "_" {
-							varTokens[ident.Name] = evalArgTokens(stmt.Rhs[i], varTokens)
+							next[ident.Name] = evalArgFact(stmt.Rhs[i], facts)
 						}
 					}
+					return next
 				}
+				return facts
 			case *ast.DeclStmt:
 				if gen, ok := stmt.Decl.(*ast.GenDecl); ok {
+					next := cloneFacts(facts)
 					for _, spec := range gen.Specs {
 						if vs, ok := spec.(*ast.ValueSpec); ok {
 							for i, val := range vs.Values {
-								walkExpr(val)
+								walkExpr(val, next)
 								if i < len(vs.Names) && vs.Names[i].Name != "_" {
-									varTokens[vs.Names[i].Name] = evalArgTokens(val, varTokens)
+									next[vs.Names[i].Name] = evalArgFact(val, next)
 								}
 							}
 						}
 					}
+					return next
 				}
+				return facts
 			case *ast.ExprStmt:
-				walkExpr(stmt.X)
+				walkExpr(stmt.X, facts)
+				return facts
 			case *ast.ReturnStmt:
 				for _, r := range stmt.Results {
-					walkExpr(r)
+					walkExpr(r, facts)
+					if returnsSlice {
+						if fact := evalArgFact(r, facts); fact.mayUnscoped {
+							recordViolation(r.Pos(), "unscoped `git config` arg builder return")
+						}
+					}
 				}
+				return facts
 			case *ast.DeferStmt:
-				walkExpr(stmt.Call)
+				walkExpr(stmt.Call, facts)
+				return facts
 			case *ast.GoStmt:
-				walkExpr(stmt.Call)
+				walkExpr(stmt.Call, facts)
+				return facts
 			case *ast.IfStmt:
-				walkStmt(stmt.Init)
-				walkExpr(stmt.Cond)
-				walkStmt(stmt.Body)
-				walkStmt(stmt.Else)
+				base := walkStmt(stmt.Init, cloneFacts(facts))
+				walkExpr(stmt.Cond, base)
+				thenFacts := walkStmt(stmt.Body, cloneFacts(base))
+				elseFacts := cloneFacts(base)
+				if stmt.Else != nil {
+					elseFacts = walkStmt(stmt.Else, elseFacts)
+				}
+				return joinFacts(thenFacts, elseFacts)
 			case *ast.ForStmt:
-				walkStmt(stmt.Init)
-				walkExpr(stmt.Cond)
-				walkStmt(stmt.Post)
-				walkStmt(stmt.Body)
+				// Statement order: Init -> Cond -> Body -> Post (never apply Post before Body).
+				base := walkStmt(stmt.Init, cloneFacts(facts))
+				walkExpr(stmt.Cond, base)
+				afterBody := walkStmt(stmt.Body, cloneFacts(base))
+				afterPost := walkStmt(stmt.Post, cloneFacts(afterBody))
+				// Merge 0-iteration path (`base`) with 1+-iteration path (`afterPost`).
+				return joinFacts(base, afterPost)
 			case *ast.RangeStmt:
-				walkExpr(stmt.X)
-				walkStmt(stmt.Body)
+				walkExpr(stmt.X, facts)
+				afterBody := walkStmt(stmt.Body, cloneFacts(facts))
+				return joinFacts(facts, afterBody)
 			case *ast.SwitchStmt:
-				walkStmt(stmt.Init)
-				walkExpr(stmt.Tag)
-				walkStmt(stmt.Body)
+				base := walkStmt(stmt.Init, cloneFacts(facts))
+				walkExpr(stmt.Tag, base)
+				return walkSwitchCases(stmt.Body, base, walkStmt)
 			case *ast.TypeSwitchStmt:
-				walkStmt(stmt.Init)
-				walkStmt(stmt.Assign)
-				walkStmt(stmt.Body)
-			case *ast.CaseClause:
-				for _, sub := range stmt.Body {
-					walkStmt(sub)
-				}
+				base := walkStmt(stmt.Init, cloneFacts(facts))
+				base = walkStmt(stmt.Assign, base)
+				return walkSwitchCases(stmt.Body, base, walkStmt)
 			case *ast.SelectStmt:
-				walkStmt(stmt.Body)
-			case *ast.CommClause:
-				walkStmt(stmt.Comm)
-				for _, sub := range stmt.Body {
-					walkStmt(sub)
-				}
+				return walkSelectCases(stmt.Body, facts, walkStmt)
 			case *ast.LabeledStmt:
-				walkStmt(stmt.Stmt)
+				return walkStmt(stmt.Stmt, facts)
 			}
+			return facts
 		}
 
-		walkStmt(body)
+		walkStmt(body, cloneFacts(initFacts))
 	}
 
 	for _, decl := range file.Decls {
@@ -194,18 +277,68 @@ func scanBareGitConfigReadSource(relFile string, src any, allowlist map[string]s
 		if !ok || fn.Body == nil {
 			continue
 		}
-		checkFunc(fn.Name.Name, fn.Body)
+		checkFunc(fn.Name.Name, funcReturnsStringSlice(fn.Type), fn.Body, nil)
 	}
 	return violations, matchedAllow, nil
 }
 
-func hasConfigScopeFlag(afterConfig []string) bool {
-	for _, tok := range afterConfig {
-		if tok == "--local" || tok == "--file" || tok == "-f" || strings.HasPrefix(tok, "--file=") {
-			return true
+func walkSwitchCases(body *ast.BlockStmt, base map[string]argFact, walkStmt func(ast.Stmt, map[string]argFact) map[string]argFact) map[string]argFact {
+	if body == nil || len(body.List) == 0 {
+		return base
+	}
+	var merged map[string]argFact
+	hasDefault := false
+	for _, s := range body.List {
+		cc, ok := s.(*ast.CaseClause)
+		if !ok {
+			continue
+		}
+		if len(cc.List) == 0 {
+			hasDefault = true
+		}
+		branch := cloneFacts(base)
+		for _, sub := range cc.Body {
+			branch = walkStmt(sub, branch)
+		}
+		if merged == nil {
+			merged = branch
+		} else {
+			merged = joinFacts(merged, branch)
 		}
 	}
-	return false
+	if merged == nil {
+		return base
+	}
+	if !hasDefault {
+		merged = joinFacts(base, merged)
+	}
+	return merged
+}
+
+func walkSelectCases(body *ast.BlockStmt, base map[string]argFact, walkStmt func(ast.Stmt, map[string]argFact) map[string]argFact) map[string]argFact {
+	if body == nil || len(body.List) == 0 {
+		return base
+	}
+	var merged map[string]argFact
+	for _, s := range body.List {
+		cc, ok := s.(*ast.CommClause)
+		if !ok {
+			continue
+		}
+		branch := walkStmt(cc.Comm, cloneFacts(base))
+		for _, sub := range cc.Body {
+			branch = walkStmt(sub, branch)
+		}
+		if merged == nil {
+			merged = branch
+		} else {
+			merged = joinFacts(merged, branch)
+		}
+	}
+	if merged == nil {
+		return base
+	}
+	return merged
 }
 
 func isGitInvocationCall(call *ast.CallExpr) bool {
@@ -227,45 +360,56 @@ func isGitInvocationCall(call *ast.CallExpr) bool {
 	return false
 }
 
-func evalArgTokensList(exprs []ast.Expr, varTokens map[string][]string) []string {
-	var out []string
+func evalArgFactList(exprs []ast.Expr, facts map[string]argFact) argFact {
+	var cur argFact
 	for _, e := range exprs {
-		out = append(out, evalArgTokens(e, varTokens)...)
+		cur = appendExprFact(cur, e, facts)
 	}
-	return out
+	return cur
 }
 
-func evalArgTokens(expr ast.Expr, varTokens map[string][]string) []string {
+func evalArgFact(expr ast.Expr, facts map[string]argFact) argFact {
+	return appendExprFact(argFact{}, expr, facts)
+}
+
+func appendExprFact(cur argFact, expr ast.Expr, facts map[string]argFact) argFact {
 	switch x := expr.(type) {
 	case *ast.BasicLit:
 		if x.Kind == token.STRING {
 			if val, err := strconv.Unquote(x.Value); err == nil {
-				return []string{val}
+				return cur.appendToken(val)
 			}
 		}
 	case *ast.BinaryExpr:
 		if x.Op == token.ADD {
 			if s, ok := evalStringConcat(x); ok {
-				return []string{s}
+				return cur.appendToken(s)
 			}
 		}
 	case *ast.Ident:
-		if toks, ok := varTokens[x.Name]; ok {
-			cp := make([]string, len(toks))
-			copy(cp, toks)
-			return cp
+		if f, ok := facts[x.Name]; ok {
+			return cur.appendFact(f)
 		}
 	case *ast.CompositeLit:
-		return evalArgTokensList(x.Elts, varTokens)
+		for _, elt := range x.Elts {
+			cur = appendExprFact(cur, elt, facts)
+		}
+		return cur
 	case *ast.CallExpr:
 		if ident, ok := x.Fun.(*ast.Ident); ok && ident.Name == "append" {
-			return evalArgTokensList(x.Args, varTokens)
+			for _, a := range x.Args {
+				cur = appendExprFact(cur, a, facts)
+			}
+			return cur
 		}
 		if isGitInvocationCall(x) {
-			return evalArgTokensList(x.Args, varTokens)
+			for _, a := range x.Args {
+				cur = appendExprFact(cur, a, facts)
+			}
+			return cur
 		}
 	}
-	return nil
+	return cur
 }
 
 func evalStringConcat(expr ast.Expr) (string, bool) {
@@ -423,6 +567,64 @@ func bad() {
 }
 `,
 		},
+		{
+			name: "for-loop post-statement --local does not retroactively scope body call",
+			src: `package sample
+import "os/exec"
+func bad() {
+	args := []string{"config"}
+	for i := 0; i < 1; i, args = i+1, append(args, "--local") {
+		_ = exec.Command("git", args...)
+	}
+}
+`,
+		},
+		{
+			name: "conditional branch-local --local does not exempt fallthrough call",
+			src: `package sample
+import "os/exec"
+func bad(cond bool) {
+	args := []string{"config"}
+	if cond {
+		args = append(args, "--local")
+	}
+	_ = exec.Command("git", args...)
+}
+`,
+		},
+		{
+			name: "closure capturing outer unscoped config slice",
+			src: `package sample
+import "os/exec"
+func bad() {
+	args := []string{"config", "user.email"}
+	run := func() {
+		_ = exec.Command("git", args...)
+	}
+	run()
+}
+`,
+		},
+		{
+			name: "helper returning unscoped git config args",
+			src: `package sample
+import "os/exec"
+func gitConfigArgs(key string) []string {
+	return []string{"config", "--get", key}
+}
+func bad() {
+	_ = exec.Command("git", gitConfigArgs("user.email")...)
+}
+`,
+		},
+		{
+			name: "execControlCLI path with unscoped git config",
+			src: `package sample
+func bad(m interface{ execControlCLI(string, []string) }) {
+	m.execControlCLI("git", []string{"config", "--get", "user.email"})
+}
+`,
+		},
 	}
 	for _, tc := range redCases {
 		t.Run("red/"+tc.name, func(t *testing.T) {
@@ -460,6 +662,21 @@ import "os/exec"
 func good(key string) {
 	args := []string{"config", "--local"}
 	args = append(args, "--get", key)
+	_ = exec.Command("git", args...)
+}
+`,
+		},
+		{
+			name: "if-else scoping on every branch",
+			src: `package sample
+import "os/exec"
+func good(cond bool, path string) {
+	args := []string{"config"}
+	if cond {
+		args = append(args, "--local")
+	} else {
+		args = append(args, "--file", path)
+	}
 	_ = exec.Command("git", args...)
 }
 `,
