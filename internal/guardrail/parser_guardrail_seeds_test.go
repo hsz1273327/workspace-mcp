@@ -6,7 +6,6 @@ import (
 )
 
 func TestRedToGreenSeeds_Issue259_JSONScanner(t *testing.T) {
-	// Red seed modeled on commit da6a3bd: hand-rolled JSON byte scanner without encoding/json or //Why: hand-rolled.
 	redSrc := `package sample
 
 func probeJSONEventType(line []byte) string {
@@ -44,7 +43,6 @@ func scanJSONStringEnd(raw []byte, start int) int {
 		}
 	}
 
-	// Green seed modeled on commit 432dca9: uses stdlib encoding/json.NewDecoder.
 	greenSrc := `package sample
 
 import (
@@ -75,16 +73,15 @@ func decodeJSONEventTypePrefix(line []byte) string {
 }
 
 func TestRedToGreenSeeds_Issue257_DiffAndGitConfig(t *testing.T) {
-	// Red seed modeled on commits 724235b / a749bd9: hand-rolled unified diff & git config parsers.
 	redSrc := `package sample
 
-import "strings"
+import s "strings"
 
 func parseUnifiedDiff(raw string) []string {
 	var files []string
-	for _, line := range strings.Split(raw, "\n") {
-		if strings.HasPrefix(line, "+++ b/") {
-			files = append(files, strings.TrimPrefix(line, "+++ b/"))
+	for _, line := range s.Split(raw, "\n") {
+		if s.HasPrefix(line, "+++ b/") {
+			files = append(files, s.TrimPrefix(line, "+++ b/"))
 		}
 	}
 	return files
@@ -92,9 +89,9 @@ func parseUnifiedDiff(raw string) []string {
 
 func parseGitConfig(raw string) map[string]string {
 	out := make(map[string]string)
-	for _, line := range strings.Split(raw, "\n") {
-		if idx := strings.IndexByte(line, '='); idx > 0 {
-			out[strings.TrimSpace(line[:idx])] = strings.TrimSpace(line[idx+1:])
+	for _, line := range s.Split(raw, "\n") {
+		if idx := s.IndexByte(line, '='); idx > 0 {
+			out[s.TrimSpace(line[:idx])] = s.TrimSpace(line[idx+1:])
 		}
 	}
 	return out
@@ -105,10 +102,9 @@ func parseGitConfig(raw string) map[string]string {
 		t.Fatalf("scan red seed: %v", err)
 	}
 	if len(redRes.violations) != 2 {
-		t.Fatalf("expected 2 violations for #257 Red seed, got %d: %v", len(redRes.violations), redRes.violations)
+		t.Fatalf("expected 2 violations for #257 Red seed (with aliased strings import), got %d: %v", len(redRes.violations), redRes.violations)
 	}
 
-	// Green seed: go-gitdiff for unified diff + explicit //Why: hand-rolled for NUL-delimited git config --list -z.
 	greenSrc := `package sample
 
 import (
@@ -146,9 +142,6 @@ func parseGitConfig(raw string) map[string]string {
 }
 
 func TestRedToGreenSeeds_Issue284_GitPlumbingAndOversizedWriterNoLocalBypass(t *testing.T) {
-	// Red seed modeled on commit a044b2f: invokes ls-tree / cat-file via CLI and defines an
-	// oversized (>=60-line) io.Writer.Write byte state machine. Even with //Why: hand-rolled,
-	// Rules 1 & 2 MUST still fail (no local //Why: bypass).
 	var sb strings.Builder
 	sb.WriteString(`package sample
 
@@ -219,7 +212,6 @@ func (w *batchBlobPrefixWriter) Write(p []byte) (int, error) {
 		t.Errorf("expected 1 %s violation despite //Why: comment, got %d (%v)", ruleOversizedByteStateMachine, gotStateMachine, redRes.violations)
 	}
 
-	// Green seed modeled on commit d517a85: uses go-git/v5 in-process tree/blob API.
 	greenSrc := `package sample
 
 import (
@@ -248,8 +240,95 @@ func listTreeBlobs(repo *git.Repository, hash plumbing.Hash) (int, error) {
 	}
 }
 
+func TestGuardrailBypassResistance(t *testing.T) {
+	t.Run("git plumbing package const, concatenation, and indirection", func(t *testing.T) {
+		src := `package sample
+
+import "os/exec"
+
+const pkgSubcmd = "cat-file"
+
+func sneakyPlumbing() {
+	sub := "ls-" + "files"
+	_ = exec.Command("git", sub)
+	_ = []any{"ls-" + "tree"}
+	_ = exec.Command("git", pkgSubcmd)
+}
+`
+		res, err := scanSource("internal/sample/sneaky_git.go", []byte(src), scanOptions{})
+		if err != nil {
+			t.Fatalf("scan sneaky git: %v", err)
+		}
+		if len(res.violations) < 3 {
+			t.Fatalf("expected >= 3 %s violations for const/concat/indirection bypasses, got %d: %v", ruleGitPlumbingCLI, len(res.violations), res.violations)
+		}
+	})
+
+	t.Run("unrelated vetted package call json.Marshal does not exempt hand-rolled parser", func(t *testing.T) {
+		var sb strings.Builder
+		sb.WriteString(`package sample
+
+import "encoding/json"
+
+//Why: hand-rolled cannot bypass oversized byte state machine even when calling json.Marshal.
+func scanCustomJSON(raw []byte) []byte {
+	_, _ = json.Marshal(len(raw))
+	var out []byte
+	for i := 0; i < len(raw); i++ {
+		switch raw[i] {
+		case '"', '\\', '\n':
+			out = append(out, raw[i])
+		}
+`)
+		for i := 0; i < 55; i++ {
+			sb.WriteString("\t\t_ = len(out)\n")
+		}
+		sb.WriteString("\t}\n\treturn out\n}\n")
+
+		res, err := scanSource("internal/sample/marshal_bypass.go", []byte(sb.String()), scanOptions{})
+		if err != nil {
+			t.Fatalf("scan marshal bypass: %v", err)
+		}
+		var gotStateMachine int
+		for _, v := range res.violations {
+			if v.Rule == ruleOversizedByteStateMachine {
+				gotStateMachine++
+			}
+		}
+		if gotStateMachine != 1 {
+			t.Fatalf("expected 1 %s violation when only json.Marshal is called, got %v", ruleOversizedByteStateMachine, res.violations)
+		}
+	})
+
+	t.Run("adjacent function trailing //Why: hand-rolled comment does not exempt next function", func(t *testing.T) {
+		src := `package sample
+
+func helper() {
+	//Why: hand-rolled comment inside previous function must not bleed to next function.
+}
+
+func probeJSONPayload(raw []byte) bool {
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '{' {
+			return true
+		}
+	}
+	return false
+}
+`
+		res, err := scanSource("internal/sample/comment_bleed.go", []byte(src), scanOptions{})
+		if err != nil {
+			t.Fatalf("scan comment bleed: %v", err)
+		}
+		if len(res.violations) != 1 || res.violations[0].Rule != ruleUnannotatedHandRolled {
+			t.Fatalf("expected 1 %s violation despite previous function comment, got %v", ruleUnannotatedHandRolled, res.violations)
+		}
+	})
+}
+
 func TestAllowlistMatchingAndStaleDetection(t *testing.T) {
-	src := `package sample
+	var sb strings.Builder
+	sb.WriteString(`package sample
 
 import "os/exec"
 
@@ -257,27 +336,46 @@ func listFiles() error {
 	_ = exec.Command("git", "ls-files", "-z")
 	return nil
 }
-`
-	allowedKey := allowKey{File: "internal/sample/allowed.go", Func: "listFiles"}
-	staleKey := allowKey{File: "internal/sample/removed.go", Func: "oldHelper"}
+
+func scanStream(raw []byte) int {
+	n := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '"' || raw[i] == '\\' || raw[i] == '\n' {
+			n++
+		}
+`)
+	for i := 0; i < 55; i++ {
+		sb.WriteString("\t\t_ = n\n")
+	}
+	sb.WriteString("\t}\n\treturn n\n}\n")
+
+	allowedGit := allowKey{File: "internal/sample/allowed.go", Func: "listFiles"}
+	staleGit := allowKey{File: "internal/sample/removed.go", Func: "oldHelper"}
+	allowedState := allowKey{File: "internal/sample/allowed.go", Func: "scanStream"}
+	staleState := allowKey{File: "internal/sample/removed.go", Func: "oldScanner"}
+
 	opts := scanOptions{
 		gitAllowlist: map[allowKey]string{
-			allowedKey: "reviewed",
-			staleKey:   "stale",
+			allowedGit: "reviewed",
+			staleGit:   "stale",
+		},
+		stateMachineAllowlist: map[allowKey]string{
+			allowedState: "reviewed",
+			staleState:   "stale",
 		},
 	}
-	res, err := scanSource(allowedKey.File, []byte(src), opts)
+	res, err := scanSource(allowedGit.File, []byte(sb.String()), opts)
 	if err != nil {
 		t.Fatalf("scan allowed source: %v", err)
 	}
 	if len(res.violations) != 0 {
 		t.Fatalf("expected 0 violations when allowlisted, got %v", res.violations)
 	}
-	if !res.matchedGitAllow[allowedKey] {
-		t.Errorf("expected allowedKey %v to be recorded as matched", allowedKey)
+	if !res.matchedGitAllow[allowedGit] || res.matchedGitAllow[staleGit] {
+		t.Errorf("unexpected git allowlist match map: %v", res.matchedGitAllow)
 	}
-	if res.matchedGitAllow[staleKey] {
-		t.Errorf("expected staleKey %v to remain unmatched", staleKey)
+	if !res.matchedStateAllow[allowedState] || res.matchedStateAllow[staleState] {
+		t.Errorf("unexpected state-machine allowlist match map: %v", res.matchedStateAllow)
 	}
 }
 
