@@ -130,28 +130,32 @@ type formatSpec struct {
 }
 
 var standardFormatSpecs = []formatSpec{
-	{name: "JSON", nameTokens: []string{"json", "jsonc"}, vettedImports: []string{"encoding/json"}, parseFuncs: []string{"Unmarshal", "NewDecoder", "Valid"}},
-	{name: "CSV", nameTokens: []string{"csv"}, vettedImports: []string{"encoding/csv"}, parseFuncs: []string{"NewReader"}},
-	{name: "YAML", nameTokens: []string{"yaml", "yml"}, vettedImports: []string{"gopkg.in/yaml.v3", "gopkg.in/yaml.v2", "sigs.k8s.io/yaml", "github.com/goccy/go-yaml"}, parseFuncs: []string{"Unmarshal", "NewDecoder", "YAMLToJSON"}},
+	{name: "JSON", nameTokens: []string{"json", "jsonc"}, vettedImports: []string{"encoding/json"}, parseFuncs: []string{"Unmarshal", "NewDecoder", "Valid"}, parseMethods: []string{"Decode", "Token"}},
+	{name: "CSV", nameTokens: []string{"csv"}, vettedImports: []string{"encoding/csv"}, parseFuncs: []string{"NewReader"}, parseMethods: []string{"Read", "ReadAll"}},
+	{name: "YAML", nameTokens: []string{"yaml", "yml"}, vettedImports: []string{"gopkg.in/yaml.v3", "gopkg.in/yaml.v2", "sigs.k8s.io/yaml", "github.com/goccy/go-yaml"}, parseFuncs: []string{"Unmarshal", "NewDecoder", "YAMLToJSON"}, parseMethods: []string{"Decode"}},
 	{name: "UnifiedDiff", nameTokens: []string{"unifieddiff", "gitdiff", "diffhunk"}, vettedImports: []string{"github.com/bluekeyes/go-gitdiff/gitdiff"}, parseFuncs: []string{"Parse"}},
-	{name: "Markdown", nameTokens: []string{"markdown", "frontmatter"}, vettedImports: []string{"github.com/yuin/goldmark"}, parseFuncs: []string{"New", "Convert", "Parser"}},
-	{name: "Shell", nameTokens: []string{"shell", "dotenv"}, vettedImports: []string{"mvdan.cc/sh/v3/syntax", "github.com/google/shlex"}, parseFuncs: []string{"NewParser", "Split"}},
-	{name: "JWT", nameTokens: []string{"jwt", "jws"}, vettedImports: []string{"github.com/golang-jwt/jwt"}, parseFuncs: []string{"Parse", "ParseWithClaims", "NewParser"}},
+	{name: "Markdown", nameTokens: []string{"markdown", "frontmatter"}, vettedImports: []string{"github.com/yuin/goldmark"}, parseFuncs: []string{"New", "Convert", "DefaultParser"}, parseMethods: []string{"Parse", "Convert", "Parser"}},
+	{name: "Shell", nameTokens: []string{"shell", "dotenv"}, vettedImports: []string{"mvdan.cc/sh/v3/syntax", "github.com/google/shlex"}, parseFuncs: []string{"NewParser", "Split"}, parseMethods: []string{"Parse"}},
+	{name: "JWT", nameTokens: []string{"jwt", "jws"}, vettedImports: []string{"github.com/golang-jwt/jwt"}, parseFuncs: []string{"Parse", "ParseWithClaims", "NewParser"}, parseMethods: []string{"Parse", "ParseWithClaims"}},
 	{name: "GitConfig", nameTokens: []string{"gitconfig", "iniconfig"}, vettedImports: []string{"github.com/go-git/go-git/v5"}, parseFuncs: []string{"PlainOpen", "Open", "PlainOpenWithOptions"}, parseMethods: []string{"Config", "CommitObject", "TreeObject", "BlobObject"}},
-	{name: "TOML", nameTokens: []string{"toml"}, vettedImports: []string{"github.com/BurntSushi/toml", "github.com/pelletier/go-toml"}, parseFuncs: []string{"Decode", "DecodeFile", "Unmarshal", "NewDecoder"}},
-	{name: "XML", nameTokens: []string{"xml"}, vettedImports: []string{"encoding/xml"}, parseFuncs: []string{"Unmarshal", "NewDecoder"}},
-	{name: "HTML", nameTokens: []string{"html"}, vettedImports: []string{"golang.org/x/net/html", "html/template"}, parseFuncs: []string{"Parse", "ParseFragment", "NewTokenizer"}},
+	{name: "TOML", nameTokens: []string{"toml"}, vettedImports: []string{"github.com/BurntSushi/toml", "github.com/pelletier/go-toml"}, parseFuncs: []string{"Decode", "DecodeFile", "Unmarshal", "NewDecoder"}, parseMethods: []string{"Decode"}},
+	{name: "XML", nameTokens: []string{"xml"}, vettedImports: []string{"encoding/xml"}, parseFuncs: []string{"Unmarshal", "NewDecoder"}, parseMethods: []string{"Decode", "Token"}},
+	{name: "HTML", nameTokens: []string{"html"}, vettedImports: []string{"golang.org/x/net/html", "html/template"}, parseFuncs: []string{"Parse", "ParseFragment", "NewTokenizer"}, parseMethods: []string{"Next", "Token"}},
 }
 
 var parserVerbs = []string{
 	"parse", "scan", "probe", "lex", "tokenize", "decode", "unmarshal", "extract", "read",
 }
 
-// nonCommandCallImportPaths are stdlib formatting/string/error packages whose call arguments
-// are diagnostic strings rather than subprocess argv invocations.
-var nonCommandCallImportPaths = map[string]struct{}{
-	"fmt": {}, "errors": {}, "log": {}, "log/slog": {}, "strings": {},
-	"strconv": {}, "regexp": {}, "path": {}, "path/filepath": {},
+// diagnosticSinkCalls maps stdlib import paths to specific diagnostic/predicate functions
+// whose arguments cannot construct subprocess argv (never blanket-suppressing string-building
+// calls like fmt.Sprintf or strings.TrimSpace).
+var diagnosticSinkCalls = map[string]map[string]bool{
+	"fmt":      {"Errorf": true, "Print": true, "Printf": true, "Println": true, "Fprint": true, "Fprintf": true, "Fprintln": true},
+	"errors":   {"New": true},
+	"log":      {"Print": true, "Printf": true, "Println": true, "Fatal": true, "Fatalf": true, "Fatalln": true, "Panic": true, "Panicf": true, "Panicln": true},
+	"log/slog": {"Debug": true, "Info": true, "Warn": true, "Error": true, "DebugContext": true, "InfoContext": true, "WarnContext": true, "ErrorContext": true},
+	"strings":  {"Contains": true, "HasPrefix": true, "HasSuffix": true, "EqualFold": true, "Index": true, "LastIndex": true, "Count": true},
 }
 
 type scanOptions struct {
@@ -290,6 +294,10 @@ type stringEnv map[string][]string
 func cloneStringEnv(src stringEnv) stringEnv {
 	dst := make(stringEnv, len(src)+4)
 	for k, vals := range src {
+		if vals == nil {
+			dst[k] = nil
+			continue
+		}
 		cp := make([]string, len(vals))
 		copy(cp, vals)
 		dst[k] = cp
@@ -342,9 +350,10 @@ func collectPackageStringBindings(file *ast.File) stringEnv {
 	return bindings
 }
 
-// Why: Fold string literal concatenation (e.g. "ls-" + "files") and conservatively expand
-// possible string values across branch/loop assignments so banned git plumbing subcommands
-// cannot evade detection via string splitting, variable indirection, or conditional mutation.
+// Why: Fold string literal concatenation (e.g. "ls-" + "files"), simple string-normalizing
+// calls (strings.TrimSpace, fmt.Sprintf with literal), and conservatively expand possible
+// string values across branch/loop assignments so banned git plumbing subcommands cannot
+// evade detection via string splitting, formatting wrappers, or conditional mutation.
 func evalStaticStrings(expr ast.Expr, bindings stringEnv, depth int) []string {
 	if expr == nil || depth > 8 {
 		return nil
@@ -382,6 +391,34 @@ func evalStaticStrings(expr ast.Expr, bindings stringEnv, depth int) []string {
 			}
 		}
 		return out
+	case *ast.CallExpr:
+		if sel, ok := e.Fun.(*ast.SelectorExpr); ok {
+			switch sel.Sel.Name {
+			case "TrimSpace":
+				if len(e.Args) == 1 {
+					vals := evalStaticStrings(e.Args[0], bindings, depth+1)
+					out := make([]string, 0, len(vals))
+					for _, v := range vals {
+						out = mergeStringSet(out, []string{strings.TrimSpace(v)})
+					}
+					return out
+				}
+			case "ToLower":
+				if len(e.Args) == 1 {
+					vals := evalStaticStrings(e.Args[0], bindings, depth+1)
+					out := make([]string, 0, len(vals))
+					for _, v := range vals {
+						out = mergeStringSet(out, []string{strings.ToLower(v)})
+					}
+					return out
+				}
+			case "Sprintf":
+				if len(e.Args) == 1 {
+					return evalStaticStrings(e.Args[0], bindings, depth+1)
+				}
+			}
+		}
+		return nil
 	default:
 		return nil
 	}
@@ -506,6 +543,16 @@ func checkFuncLitsInExpr(
 		checkFuncLitsInExpr(fset, file, e.X, slashPath, outerScope, enclosingName, doc, declStartPos, prevEndLine, imports, opts, res)
 	case *ast.UnaryExpr:
 		checkFuncLitsInExpr(fset, file, e.X, slashPath, outerScope, enclosingName, doc, declStartPos, prevEndLine, imports, opts, res)
+	case *ast.BinaryExpr:
+		checkFuncLitsInExpr(fset, file, e.X, slashPath, outerScope, enclosingName, nil, token.NoPos, prevEndLine, imports, opts, res)
+		checkFuncLitsInExpr(fset, file, e.Y, slashPath, outerScope, enclosingName, nil, token.NoPos, prevEndLine, imports, opts, res)
+	case *ast.SelectorExpr:
+		checkFuncLitsInExpr(fset, file, e.X, slashPath, outerScope, enclosingName, nil, token.NoPos, prevEndLine, imports, opts, res)
+	case *ast.IndexExpr:
+		checkFuncLitsInExpr(fset, file, e.X, slashPath, outerScope, enclosingName, nil, token.NoPos, prevEndLine, imports, opts, res)
+		checkFuncLitsInExpr(fset, file, e.Index, slashPath, outerScope, enclosingName, nil, token.NoPos, prevEndLine, imports, opts, res)
+	case *ast.TypeAssertExpr:
+		checkFuncLitsInExpr(fset, file, e.X, slashPath, outerScope, enclosingName, nil, token.NoPos, prevEndLine, imports, opts, res)
 	}
 }
 
@@ -533,8 +580,9 @@ func combineNameHint(base, suffix string) string {
 	return base + "_" + suffix
 }
 
-// Why: Walk statements sequentially inside each block so local parser closures inherit the
-// exact preceding statement's end line for //Why: hand-rolled comment attribution.
+// Why: Walk every Go statement form recursively (including else-if chains, type switches,
+// select/comm clauses, and control-flow headers) while tracking prevEndLine so local
+// parser closures neither escape detection nor lose //Why: hand-rolled comment attribution.
 func checkNestedFuncLitsInBlock(
 	fset *token.FileSet,
 	file *ast.File,
@@ -550,58 +598,98 @@ func checkNestedFuncLitsInBlock(
 	}
 	prevEndLine := fset.Position(body.Lbrace).Line
 	for _, stmt := range body.List {
-		switch st := stmt.(type) {
-		case *ast.AssignStmt:
-			for i, rhs := range st.Rhs {
-				nameHint := ""
-				if i < len(st.Lhs) {
-					if ident, ok := st.Lhs[i].(*ast.Ident); ok {
-						nameHint = ident.Name
-					}
-				}
-				checkFuncLitsInExpr(fset, file, rhs, slashPath, outerName, nameHint, nil, st.Pos(), prevEndLine, imports, opts, res)
-			}
-		case *ast.DeclStmt:
-			if gd, ok := st.Decl.(*ast.GenDecl); ok {
-				for _, spec := range gd.Specs {
-					if vs, ok := spec.(*ast.ValueSpec); ok {
-						for i, val := range vs.Values {
-							nameHint := ""
-							if i < len(vs.Names) {
-								nameHint = vs.Names[i].Name
-							}
-							checkFuncLitsInExpr(fset, file, val, slashPath, outerName, nameHint, vs.Doc, st.Pos(), prevEndLine, imports, opts, res)
-						}
-					}
-				}
-			}
-		case *ast.ExprStmt:
-			checkFuncLitsInExpr(fset, file, st.X, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
-		case *ast.ReturnStmt:
-			for _, r := range st.Results {
-				checkFuncLitsInExpr(fset, file, r, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
-			}
-		case *ast.GoStmt:
-			checkFuncLitsInExpr(fset, file, st.Call, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
-		case *ast.DeferStmt:
-			checkFuncLitsInExpr(fset, file, st.Call, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
-		case *ast.BlockStmt:
-			checkNestedFuncLitsInBlock(fset, file, st, slashPath, outerName, imports, opts, res)
-		case *ast.IfStmt:
-			checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
-			if elseBlock, ok := st.Else.(*ast.BlockStmt); ok {
-				checkNestedFuncLitsInBlock(fset, file, elseBlock, slashPath, outerName, imports, opts, res)
-			}
-		case *ast.ForStmt:
-			checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
-		case *ast.RangeStmt:
-			checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
-		case *ast.SwitchStmt:
-			checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
-		case *ast.CaseClause:
-			checkNestedFuncLitsInBlock(fset, file, &ast.BlockStmt{Lbrace: st.Colon, List: st.Body}, slashPath, outerName, imports, opts, res)
-		}
+		checkNestedFuncLitsInStmt(fset, file, stmt, prevEndLine, slashPath, outerName, imports, opts, res)
 		prevEndLine = fset.Position(stmt.End()).Line
+	}
+}
+
+func checkNestedFuncLitsInStmt(
+	fset *token.FileSet,
+	file *ast.File,
+	stmt ast.Stmt,
+	prevEndLine int,
+	slashPath string,
+	outerName string,
+	imports map[string]string,
+	opts scanOptions,
+	res *scanResult,
+) {
+	if stmt == nil {
+		return
+	}
+	switch st := stmt.(type) {
+	case *ast.AssignStmt:
+		for i, rhs := range st.Rhs {
+			nameHint := ""
+			if i < len(st.Lhs) {
+				if ident, ok := st.Lhs[i].(*ast.Ident); ok {
+					nameHint = ident.Name
+				}
+			}
+			checkFuncLitsInExpr(fset, file, rhs, slashPath, outerName, nameHint, nil, st.Pos(), prevEndLine, imports, opts, res)
+		}
+	case *ast.DeclStmt:
+		if gd, ok := st.Decl.(*ast.GenDecl); ok {
+			for _, spec := range gd.Specs {
+				if vs, ok := spec.(*ast.ValueSpec); ok {
+					for i, val := range vs.Values {
+						nameHint := ""
+						if i < len(vs.Names) {
+							nameHint = vs.Names[i].Name
+						}
+						checkFuncLitsInExpr(fset, file, val, slashPath, outerName, nameHint, vs.Doc, st.Pos(), prevEndLine, imports, opts, res)
+					}
+				}
+			}
+		}
+	case *ast.ExprStmt:
+		checkFuncLitsInExpr(fset, file, st.X, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+	case *ast.ReturnStmt:
+		for _, r := range st.Results {
+			checkFuncLitsInExpr(fset, file, r, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+		}
+	case *ast.GoStmt:
+		checkFuncLitsInExpr(fset, file, st.Call, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+	case *ast.DeferStmt:
+		checkFuncLitsInExpr(fset, file, st.Call, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+	case *ast.SendStmt:
+		checkFuncLitsInExpr(fset, file, st.Chan, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+		checkFuncLitsInExpr(fset, file, st.Value, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+	case *ast.BlockStmt:
+		checkNestedFuncLitsInBlock(fset, file, st, slashPath, outerName, imports, opts, res)
+	case *ast.IfStmt:
+		checkNestedFuncLitsInStmt(fset, file, st.Init, prevEndLine, slashPath, outerName, imports, opts, res)
+		checkFuncLitsInExpr(fset, file, st.Cond, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+		checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
+		checkNestedFuncLitsInStmt(fset, file, st.Else, fset.Position(st.Body.End()).Line, slashPath, outerName, imports, opts, res)
+	case *ast.ForStmt:
+		checkNestedFuncLitsInStmt(fset, file, st.Init, prevEndLine, slashPath, outerName, imports, opts, res)
+		checkFuncLitsInExpr(fset, file, st.Cond, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+		checkNestedFuncLitsInStmt(fset, file, st.Post, prevEndLine, slashPath, outerName, imports, opts, res)
+		checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
+	case *ast.RangeStmt:
+		checkFuncLitsInExpr(fset, file, st.X, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+		checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
+	case *ast.SwitchStmt:
+		checkNestedFuncLitsInStmt(fset, file, st.Init, prevEndLine, slashPath, outerName, imports, opts, res)
+		checkFuncLitsInExpr(fset, file, st.Tag, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+		checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
+	case *ast.TypeSwitchStmt:
+		checkNestedFuncLitsInStmt(fset, file, st.Init, prevEndLine, slashPath, outerName, imports, opts, res)
+		checkNestedFuncLitsInStmt(fset, file, st.Assign, prevEndLine, slashPath, outerName, imports, opts, res)
+		checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
+	case *ast.SelectStmt:
+		checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
+	case *ast.CaseClause:
+		for _, expr := range st.List {
+			checkFuncLitsInExpr(fset, file, expr, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+		}
+		checkNestedFuncLitsInBlock(fset, file, &ast.BlockStmt{Lbrace: st.Colon, List: st.Body}, slashPath, outerName, imports, opts, res)
+	case *ast.CommClause:
+		checkNestedFuncLitsInStmt(fset, file, st.Comm, prevEndLine, slashPath, outerName, imports, opts, res)
+		checkNestedFuncLitsInBlock(fset, file, &ast.BlockStmt{Lbrace: st.Colon, List: st.Body}, slashPath, outerName, imports, opts, res)
+	case *ast.LabeledStmt:
+		checkNestedFuncLitsInStmt(fset, file, st.Stmt, prevEndLine, slashPath, outerName, imports, opts, res)
 	}
 }
 
@@ -611,10 +699,10 @@ type gitPlumbingHit struct {
 }
 
 type gitPlumbingScanner struct {
-	fset          *token.FileSet
-	nonCmdAliases map[string]bool
-	hits          []gitPlumbingHit
-	seen          map[string]bool
+	fset            *token.FileSet
+	diagnosticSinks map[string]map[string]bool
+	hits            []gitPlumbingHit
+	seen            map[string]bool
 }
 
 func (s *gitPlumbingScanner) checkExprValue(expr ast.Expr, env stringEnv) {
@@ -632,16 +720,15 @@ func (s *gitPlumbingScanner) checkExprValue(expr ast.Expr, env stringEnv) {
 	}
 }
 
-// propagateOuterMutations merges mutations to pre-existing outer variables back from a
-// child branch/block scope while keeping newly declared (:= / var) bindings block-scoped.
+// Why: Propagate every binding mutated in a child block/branch that was NOT newly
+// declared inside that child scope — even if the outer variable was a function parameter
+// or initialized from a non-static call (so it had no prior key in parent).
 func propagateOuterMutations(parent, child stringEnv, declaredInChild map[string]bool) {
 	for k, vals := range child {
-		if declaredInChild[k] {
+		if declaredInChild[k] || len(vals) == 0 {
 			continue
 		}
-		if _, existed := parent[k]; existed {
-			parent[k] = mergeStringSet(parent[k], vals)
-		}
+		parent[k] = mergeStringSet(parent[k], vals)
 	}
 }
 
@@ -671,8 +758,10 @@ func (s *gitPlumbingScanner) walkStmt(stmt ast.Stmt, env stringEnv, declared map
 							if vals := evalStaticStrings(vs.Values[i], env, 0); len(vals) > 0 {
 								env[name.Name] = vals
 							} else {
-								delete(env, name.Name)
+								env[name.Name] = nil
 							}
+						} else {
+							env[name.Name] = nil
 						}
 					}
 				}
@@ -704,12 +793,12 @@ func (s *gitPlumbingScanner) walkStmt(stmt ast.Stmt, env stringEnv, declared map
 						}
 						env[target.Name] = combined
 					} else {
-						delete(env, target.Name)
+						env[target.Name] = nil
 					}
 				} else if len(rhsVals) > 0 {
 					env[target.Name] = rhsVals
 				} else {
-					delete(env, target.Name)
+					env[target.Name] = nil
 				}
 			case *ast.IndexExpr:
 				s.checkExprValue(rhs, env)
@@ -810,7 +899,7 @@ func (s *gitPlumbingScanner) walkExpr(expr ast.Expr, env stringEnv) {
 		}
 	case *ast.CallExpr:
 		s.walkExpr(e.Fun, env)
-		checkArgs := !isNonCommandCall(e, s.nonCmdAliases)
+		checkArgs := !isDiagnosticSinkCall(e, s.diagnosticSinks)
 		for _, arg := range e.Args {
 			if checkArgs {
 				s.checkExprValue(arg, env)
@@ -854,9 +943,9 @@ func checkGitPlumbingRule(
 	res *scanResult,
 ) {
 	scanner := &gitPlumbingScanner{
-		fset:          fset,
-		nonCmdAliases: resolveNonCommandAliases(imports),
-		seen:          make(map[string]bool),
+		fset:            fset,
+		diagnosticSinks: resolveDiagnosticSinks(imports),
+		seen:            make(map[string]bool),
 	}
 	env := cloneStringEnv(pkgStrings)
 	switch node := root.(type) {
@@ -888,23 +977,27 @@ func recordGitPlumbingHits(key allowKey, hits []gitPlumbingHit, allowlist map[al
 	}
 }
 
-func resolveNonCommandAliases(imports map[string]string) map[string]bool {
-	aliases := make(map[string]bool)
+func resolveDiagnosticSinks(imports map[string]string) map[string]map[string]bool {
+	sinks := make(map[string]map[string]bool)
 	for impPath, alias := range imports {
-		if _, ok := nonCommandCallImportPaths[impPath]; ok {
-			aliases[alias] = true
+		if funcs, ok := diagnosticSinkCalls[impPath]; ok {
+			sinks[alias] = funcs
 		}
 	}
-	return aliases
+	return sinks
 }
 
-func isNonCommandCall(call *ast.CallExpr, nonCmdAliases map[string]bool) bool {
+func isDiagnosticSinkCall(call *ast.CallExpr, sinks map[string]map[string]bool) bool {
 	sel, ok := call.Fun.(*ast.SelectorExpr)
 	if !ok {
 		return false
 	}
 	pkgIdent, ok := sel.X.(*ast.Ident)
-	return ok && nonCmdAliases[pkgIdent.Name]
+	if !ok {
+		return false
+	}
+	funcs, ok := sinks[pkgIdent.Name]
+	return ok && funcs[sel.Sel.Name]
 }
 
 func checkOversizedByteStateMachineFunc(
@@ -1052,9 +1145,10 @@ func inspectByteScanningStats(body *ast.BlockStmt, imports map[string]string) by
 	return s
 }
 
-// Why: Match only known parse/decode entrypoints on vetted imports (and methods on
-// parameters typed from those vetted packages, such as *git.Repository) so calling an
-// unrelated helper (e.g. json.Marshal for logging) cannot exempt a hand-rolled parser.
+// Why: Match only known parse/decode entrypoints on vetted imports, chained calls rooted
+// at a vetted package alias (e.g. goldmark.DefaultParser().Parse(...)), and methods on
+// parameters/locals originating from vetted packages (e.g. *json.Decoder, *git.Repository),
+// so calling an unrelated helper (e.g. json.Marshal) cannot exempt a hand-rolled parser.
 func callsVettedParser(ft *ast.FuncType, body *ast.BlockStmt, imports map[string]string, spec formatSpec) bool {
 	activeAliases := make(map[string]bool)
 	for impPath, alias := range imports {
@@ -1076,16 +1170,31 @@ func callsVettedParser(ft *ast.FuncType, body *ast.BlockStmt, imports map[string
 		allowedMethods[name] = true
 	}
 
-	vettedParamVars := make(map[string]bool)
-	if len(allowedMethods) > 0 && ft != nil && ft.Params != nil {
+	vettedVars := make(map[string]bool)
+	if ft != nil && ft.Params != nil {
 		for _, field := range ft.Params.List {
 			if exprUsesPackageAlias(field.Type, activeAliases) {
 				for _, name := range field.Names {
-					vettedParamVars[name.Name] = true
+					vettedVars[name.Name] = true
 				}
 			}
 		}
 	}
+	// Track locals initialized from vetted package calls (e.g. p := goldmark.DefaultParser()).
+	ast.Inspect(body, func(n ast.Node) bool {
+		if assign, ok := n.(*ast.AssignStmt); ok {
+			for i, rhs := range assign.Rhs {
+				if i < len(assign.Lhs) {
+					if ident, ok := assign.Lhs[i].(*ast.Ident); ok {
+						if root := rootIdentOfExpr(rhs); activeAliases[root] || vettedVars[root] {
+							vettedVars[ident.Name] = true
+						}
+					}
+				}
+			}
+		}
+		return true
+	})
 
 	found := false
 	ast.Inspect(body, func(n ast.Node) bool {
@@ -1096,21 +1205,43 @@ func callsVettedParser(ft *ast.FuncType, body *ast.BlockStmt, imports map[string
 		if !ok {
 			return true
 		}
-		if sel, ok := call.Fun.(*ast.SelectorExpr); ok {
-			if ident, ok := sel.X.(*ast.Ident); ok {
-				if activeAliases[ident.Name] && allowedFuncs[sel.Sel.Name] {
-					found = true
-					return false
-				}
-				if vettedParamVars[ident.Name] && allowedMethods[sel.Sel.Name] {
-					found = true
-					return false
-				}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return true
+		}
+		if ident, ok := sel.X.(*ast.Ident); ok {
+			if activeAliases[ident.Name] && allowedFuncs[sel.Sel.Name] {
+				found = true
+				return false
 			}
+			if vettedVars[ident.Name] && allowedMethods[sel.Sel.Name] {
+				found = true
+				return false
+			}
+		} else if root := rootIdentOfExpr(sel.X); (activeAliases[root] || vettedVars[root]) && allowedMethods[sel.Sel.Name] {
+			found = true
+			return false
 		}
 		return true
 	})
 	return found
+}
+
+func rootIdentOfExpr(expr ast.Expr) string {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name
+	case *ast.SelectorExpr:
+		return rootIdentOfExpr(e.X)
+	case *ast.CallExpr:
+		return rootIdentOfExpr(e.Fun)
+	case *ast.ParenExpr:
+		return rootIdentOfExpr(e.X)
+	case *ast.StarExpr:
+		return rootIdentOfExpr(e.X)
+	default:
+		return ""
+	}
 }
 
 func exprUsesPackageAlias(expr ast.Expr, aliases map[string]bool) bool {

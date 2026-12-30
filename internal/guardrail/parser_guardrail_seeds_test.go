@@ -252,33 +252,38 @@ func readGitConfigFromRepo(repo *git.Repository, raw []byte) (int, error) {
 }
 
 func TestGuardrailBypassResistance(t *testing.T) {
-	t.Run("git plumbing package const, +=, reassignment, conditional mutation, and slice element write", func(t *testing.T) {
+	t.Run("git plumbing param/call-init conditional mutations, +=, fmt.Sprintf, and strings.TrimSpace", func(t *testing.T) {
 		src := `package sample
 
-import "os/exec"
+import (
+	"fmt"
+	"os/exec"
+	"strings"
+)
 
 const pkgSubcmd = "cat-file"
 
-func sneakyPlumbing(cond bool) {
+func compute() string { return "status" }
+
+func sneakyPlumbing(cond bool, paramSub string) {
 	sub := "ls-"
 	sub += "files"
 	_ = exec.Command("git", sub)
 
-	reassigned := "cat-file"
-	_ = exec.Command("git", reassigned)
-	reassigned = "status"
-	_ = exec.Command("git", reassigned)
-
-	condSub := "status"
 	if cond {
-		condSub = "cat-file"
+		paramSub = "cat-file"
 	}
-	_ = exec.Command("git", condSub)
+	_ = exec.Command("git", paramSub)
 
-	args := []string{"status"}
-	args[0] = "ls-tree"
-	_ = exec.Command("git", args...)
+	dyn := compute()
+	switch cond {
+	case true:
+		dyn = "ls-tree"
+	}
+	_ = exec.Command("git", dyn)
 
+	_ = exec.Command("git", fmt.Sprintf("cat-file"))
+	_ = exec.Command("git", strings.TrimSpace(" ls-files "))
 	_ = exec.Command("git", pkgSubcmd)
 }
 `
@@ -286,8 +291,8 @@ func sneakyPlumbing(cond bool) {
 		if err != nil {
 			t.Fatalf("scan sneaky git: %v", err)
 		}
-		if len(res.violations) < 6 {
-			t.Fatalf("expected >= 6 %s violations (pkg const, +=, pre-reassign, conditional mutation, slice write, const use), got %d: %v", ruleGitPlumbingCLI, len(res.violations), res.violations)
+		if len(res.violations) < 7 {
+			t.Fatalf("expected >= 7 %s violations (pkg const, +=, param mutation, call-init mutation, fmt.Sprintf, TrimSpace, const use), got %d: %v", ruleGitPlumbingCLI, len(res.violations), res.violations)
 		}
 	})
 
@@ -314,9 +319,8 @@ func outerSafe() {
 		}
 	})
 
-	t.Run("package-level composite literal func lits and nested closures are checked", func(t *testing.T) {
-		var sb strings.Builder
-		sb.WriteString(`package sample
+	t.Run("func literals inside composite literals, else-if, type-switch, and select are checked", func(t *testing.T) {
+		src := `package sample
 
 var parsers = map[string]func([]byte) bool{
 	"json": func(raw []byte) bool {
@@ -329,34 +333,54 @@ var parsers = map[string]func([]byte) bool{
 	},
 }
 
-func wrapper() {
-	_ = func(raw []byte) int {
-		n := 0
-		for i := 0; i < len(raw); i++ {
-			if raw[i] == '"' || raw[i] == '\\' || raw[i] == '\n' {
-				n++
+func branches(cond bool, v any, ch chan int) {
+	if cond {
+		_ = v
+	} else if !cond {
+		parseYAML := func(raw []byte) bool {
+			for i := 0; i < len(raw); i++ {
+				if raw[i] == ':' {
+					return true
+				}
 			}
-`)
-		for i := 0; i < 55; i++ {
-			sb.WriteString("\t\t\t_ = n\n")
+			return false
 		}
-		sb.WriteString("\t\t}\n\t\treturn n\n\t}\n}\n")
+		_ = parseYAML
+	}
 
-		res, err := scanSource("internal/sample/funclit_bypass.go", []byte(sb.String()), scanOptions{})
-		if err != nil {
-			t.Fatalf("scan funclit bypass: %v", err)
-		}
-		var gotHandRolled, gotStateMachine int
-		for _, v := range res.violations {
-			switch v.Rule {
-			case ruleUnannotatedHandRolled:
-				gotHandRolled++
-			case ruleOversizedByteStateMachine:
-				gotStateMachine++
+	switch v.(type) {
+	case string:
+		parseCSV := func(raw []byte) bool {
+			for i := 0; i < len(raw); i++ {
+				if raw[i] == ',' {
+					return true
+				}
 			}
+			return false
 		}
-		if gotHandRolled != 1 || gotStateMachine != 1 {
-			t.Fatalf("expected 1 %s + 1 %s violation for composite-lit & nested func literals, got %v", ruleUnannotatedHandRolled, ruleOversizedByteStateMachine, res.violations)
+		_ = parseCSV
+	}
+
+	select {
+	case <-ch:
+		parseTOML := func(raw []byte) bool {
+			for i := 0; i < len(raw); i++ {
+				if raw[i] == '=' {
+					return true
+				}
+			}
+			return false
+		}
+		_ = parseTOML
+	}
+}
+`
+		res, err := scanSource("internal/sample/funclit_branches.go", []byte(src), scanOptions{})
+		if err != nil {
+			t.Fatalf("scan funclit branches: %v", err)
+		}
+		if len(res.violations) != 4 {
+			t.Fatalf("expected 4 %s violations across map literal, else-if, type-switch, and select, got %d: %v", ruleUnannotatedHandRolled, len(res.violations), res.violations)
 		}
 	})
 
@@ -537,7 +561,7 @@ func listFiles() error {
 	}
 }
 
-func TestVersionedVettedImportRecognition(t *testing.T) {
+func TestVersionedAndChainedVettedParserRecognition(t *testing.T) {
 	if got := defaultImportAlias("gopkg.in/yaml.v3"); got != "yaml" {
 		t.Fatalf("defaultImportAlias(gopkg.in/yaml.v3) = %q, want yaml", got)
 	}
@@ -545,10 +569,17 @@ func TestVersionedVettedImportRecognition(t *testing.T) {
 		t.Fatalf("defaultImportAlias(github.com/go-git/go-git/v5) = %q, want git", got)
 	}
 
-	// Includes byte indexing + char literal so Rule 3 would fail if gopkg.in/yaml.v3 were not recognized.
+	// Exercises versioned import (gopkg.in/yaml.v3), chained call (goldmark.DefaultParser().Parse),
+	// and decoder parameter method (*json.Decoder.Decode) alongside manual loops.
 	greenSrc := `package sample
 
-import "gopkg.in/yaml.v3"
+import (
+	"encoding/json"
+
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/text"
+	"gopkg.in/yaml.v3"
+)
 
 func parseYAMLConfig(raw []byte) (map[string]any, error) {
 	out := make(map[string]any)
@@ -561,13 +592,36 @@ func parseYAMLConfig(raw []byte) (map[string]any, error) {
 	}
 	return out, nil
 }
+
+func parseMarkdownLinks(raw []byte) int {
+	doc := goldmark.DefaultParser().Parse(text.NewReader(raw))
+	n := 0
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '[' && doc != nil {
+			n++
+		}
+	}
+	return n
+}
+
+func decodeJSONStream(dec *json.Decoder, raw []byte) error {
+	var v any
+	for i := 0; i < len(raw); i++ {
+		if raw[i] == '{' {
+			if err := dec.Decode(&v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
 `
-	res, err := scanSource("internal/sample/yaml_green.go", []byte(greenSrc), scanOptions{})
+	res, err := scanSource("internal/sample/vetted_green.go", []byte(greenSrc), scanOptions{})
 	if err != nil {
-		t.Fatalf("scan yaml green source: %v", err)
+		t.Fatalf("scan vetted green source: %v", err)
 	}
 	if len(res.violations) != 0 {
-		t.Fatalf("expected 0 violations for versioned vetted import gopkg.in/yaml.v3, got %v", res.violations)
+		t.Fatalf("expected 0 violations for versioned/chained/decoder vetted parsers, got %v", res.violations)
 	}
 
 	// Control: removing yaml.Unmarshal from the same function MUST trigger Rule 3.
