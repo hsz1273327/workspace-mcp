@@ -143,6 +143,54 @@ var reviewedGitPlumbingAllowlist = map[allowKey]gitPlumbingAllowEntry{
 // Local //Why: comments cannot bypass ruleOversizedByteStateMachine, and each entry pins
 // a maxLines budget so an allowlisted function cannot silently grow new parsers.
 var reviewedByteStateMachineAllowlist = map[allowKey]stateMachineAllowEntry{
+	{File: "internal/config/load.go", Func: "emitJSONObject"}: {
+		maxLines: 75,
+		reason:   "YAML AST to JSON object emitter for strict schema validation",
+	},
+	{File: "internal/config/load.go", Func: "emitYAMLMappingJSON"}: {
+		maxLines: 75,
+		reason:   "YAML mapping node to JSON emitter for strict schema validation",
+	},
+	{File: "internal/config/validate_assets.go", Func: "validatePreviewConfig"}: {
+		maxLines: 105,
+		reason:   "preview config validation with host:port index check",
+	},
+	{File: "internal/config/validate_subagent.go", Func: "validateSubagentConfig"}: {
+		maxLines: 200,
+		reason:   "subagent config validation with env/path boundary checks",
+	},
+	{File: "internal/notify/email.go", Func: "NewEmailNotifier"}: {
+		maxLines: 110,
+		reason:   "SMTP email notifier config parser and header safety check",
+	},
+	{File: "internal/security/client_ip.go", Func: "ClientIPResolver.ClientIP"}: {
+		maxLines: 75,
+		reason:   "trusted proxy X-Forwarded-For IP chain resolver",
+	},
+	{File: "internal/subagent/log_compact_pi_content.go", Func: "compactAssistantContent"}: {
+		maxLines: 110,
+		reason:   "assistant content block compactor over decoded pi JSONL messages",
+	},
+	{File: "internal/subagent/review_shards.go", Func: "ParseReviewVerdict"}: {
+		maxLines: 85,
+		reason:   "review verdict marker extractor over subagent final summary",
+	},
+	{File: "internal/task/clone_repo_url.go", Func: "parseCanonicalCloneURLWithPolicy"}: {
+		maxLines: 100,
+		reason:   "canonical Git clone URL scheme/SCP-style policy validator",
+	},
+	{File: "internal/task/credentials_hosts.go", Func: "extractGitArgRemoteURLs"}: {
+		maxLines: 75,
+		reason:   "git argv remote URL extractor for credential scoping",
+	},
+	{File: "internal/task/git_commit_docs.go", Func: "inspectTopRelativeMarkdownLinks"}: {
+		maxLines: 85,
+		reason:   "bilingual README top language-switcher link inspector",
+	},
+	{File: "internal/workspace/read_file.go", Func: "Service.ReadFileContext"}: {
+		maxLines: 160,
+		reason:   "bounded line-window file reader with newline byte scanning",
+	},
 	{File: "internal/preview/resp_guard.go", Func: "boundedRedisConn.observeReplyBytes"}: {
 		maxLines: 95,
 		reason:   "bounded RESP reply byte-cap guard on raw Redis TCP stream",
@@ -192,11 +240,11 @@ var standardFormatSpecs = []formatSpec{
 	//Why: Only direct parse/decode entrypoints belong in parseFuncs; predicate helpers
 	// (e.g. json.Valid) and constructors alone must not exempt a function unless a
 	// consuming parse method is also invoked in the same function body.
-	{name: "JSON", nameTokens: []string{"json", "jsonc"}, vettedImports: []string{"encoding/json", "github.com/tailscale/hujson"}, parseFuncs: []string{"Unmarshal", "Parse", "Standardize"}, constructors: []string{"NewDecoder"}, parseMethods: []string{"Decode", "Token"}},
+	{name: "JSON", nameTokens: []string{"json", "jsonc", "jsonl"}, vettedImports: []string{"encoding/json", "github.com/tailscale/hujson"}, parseFuncs: []string{"Unmarshal", "Parse", "Standardize"}, constructors: []string{"NewDecoder"}, parseMethods: []string{"Decode", "Token"}},
 	{name: "CSV", nameTokens: []string{"csv"}, vettedImports: []string{"encoding/csv"}, constructors: []string{"NewReader"}, parseMethods: []string{"Read", "ReadAll"}},
 	{name: "YAML", nameTokens: []string{"yaml", "yml"}, vettedImports: []string{"gopkg.in/yaml.v3", "gopkg.in/yaml.v2", "sigs.k8s.io/yaml", "github.com/goccy/go-yaml"}, parseFuncs: []string{"Unmarshal", "YAMLToJSON"}, constructors: []string{"NewDecoder"}, parseMethods: []string{"Decode"}},
-	{name: "UnifiedDiff", nameTokens: []string{"unifieddiff", "gitdiff", "diffhunk"}, vettedImports: []string{"github.com/bluekeyes/go-gitdiff/gitdiff"}, parseFuncs: []string{"Parse"}},
-	{name: "Markdown", nameTokens: []string{"markdown", "frontmatter"}, vettedImports: []string{"github.com/yuin/goldmark"}, parseFuncs: []string{"Convert"}, constructors: []string{"New"}, parseMethods: []string{"Parse", "Convert"}},
+	{name: "UnifiedDiff", nameTokens: []string{"unifieddiff", "gitdiff", "diffgit", "diffhunk"}, vettedImports: []string{"github.com/bluekeyes/go-gitdiff/gitdiff"}, parseFuncs: []string{"Parse"}},
+	{name: "Markdown", nameTokens: []string{"markdown", "frontmatter"}, vettedImports: []string{"github.com/yuin/goldmark"}, parseFuncs: []string{"Convert"}, constructors: []string{"New", "DefaultParser"}, parseMethods: []string{"Parse", "Convert"}},
 	{name: "Shell", nameTokens: []string{"shell", "dotenv"}, vettedImports: []string{"mvdan.cc/sh/v3/syntax", "github.com/google/shlex"}, parseFuncs: []string{"Split"}, constructors: []string{"NewParser"}, parseMethods: []string{"Parse"}},
 	{name: "JWT", nameTokens: []string{"jwt", "jws"}, vettedImports: []string{"github.com/go-jose/go-jose/v4", "github.com/golang-jwt/jwt"}, parseFuncs: []string{"ParseSigned", "Parse", "ParseWithClaims"}, parseMethods: []string{"Parse", "ParseWithClaims", "Verify"}},
 	{name: "GitConfig", nameTokens: []string{"gitconfig", "iniconfig"}, vettedImports: []string{"github.com/go-git/go-git/v5"}, constructors: []string{"PlainOpen", "Open"}, parseMethods: []string{"Config", "CommitObject", "TreeObject", "BlobObject"}},
@@ -310,7 +358,7 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 			checkExecBoundary(fset, slashPath, funcName, d.Body, imports, opts, &res)
 			checkGitPlumbingLiterals(fset, slashPath, funcName, d.Body, opts, &res)
 			checkOversizedStateMachine(fset, slashPath, funcName, d.Body, isIOWriterMethod(d), imports, opts, &res)
-			checkUnannotatedHandRolledParser(fset, slashPath, funcName, d.Body, collectNodeComments(d.Doc, cmap, d, d.Body), imports, &res)
+			checkUnannotatedHandRolledParser(fset, slashPath, funcName, d.Recv, d.Type, d.Body, collectNodeComments(d.Doc, cmap, d, d.Body), imports, &res)
 
 		case *ast.GenDecl:
 			if d.Tok != token.VAR && d.Tok != token.CONST {
@@ -321,6 +369,9 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 				if !ok {
 					continue
 				}
+				if len(vs.Values) == 0 {
+					checkExecBoundary(fset, slashPath, pkgInitScope, vs, imports, opts, &res)
+				}
 				for i, val := range vs.Values {
 					scopeName := pkgInitScope
 					if i < len(vs.Names) && vs.Names[i].Name != "_" {
@@ -330,7 +381,7 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 						checkExecBoundary(fset, slashPath, scopeName, fl.Body, imports, opts, &res)
 						checkGitPlumbingLiterals(fset, slashPath, scopeName, fl.Body, opts, &res)
 						checkOversizedStateMachine(fset, slashPath, scopeName, fl.Body, false, imports, opts, &res)
-						checkUnannotatedHandRolledParser(fset, slashPath, scopeName, fl.Body, collectNodeComments(vs.Doc, cmap, d, vs, fl, fl.Body), imports, &res)
+						checkUnannotatedHandRolledParser(fset, slashPath, scopeName, nil, fl.Type, fl.Body, collectNodeComments(vs.Doc, cmap, d, vs, fl, fl.Body), imports, &res)
 						continue
 					}
 					checkExecBoundary(fset, slashPath, pkgInitScope, val, imports, opts, &res)
@@ -395,6 +446,18 @@ func checkExecBoundary(fset *token.FileSet, slashPath, funcName string, root ast
 			if isExecIdent(node.Type, "Cmd") {
 				hitPos = node.Pos()
 				kind = "os/exec.Cmd"
+			}
+		case *ast.CallExpr:
+			if id, ok := node.Fun.(*ast.Ident); ok && id.Name == "new" && len(node.Args) == 1 && isExecIdent(node.Args[0], "Cmd") {
+				hitPos = node.Pos()
+				kind = "new(os/exec.Cmd)"
+			}
+		case *ast.ValueSpec:
+			//Why: Value-type `var cmd exec.Cmd` constructs a runnable zero-value Cmd
+			// without calling exec.Command; pointer types (`*exec.Cmd`) are excluded.
+			if node.Type != nil && isExecIdent(node.Type, "Cmd") {
+				hitPos = node.Pos()
+				kind = "var os/exec.Cmd"
 			}
 		}
 		if !hitPos.IsValid() {
@@ -533,65 +596,44 @@ func checkOversizedStateMachine(fset *token.FileSet, slashPath, funcName string,
 }
 
 func isByteStateMachineBody(body *ast.BlockStmt, isWriter bool, imports fileImports) bool {
-	matched := false
+	if isWriter {
+		return true
+	}
+
+	hasIndexCall := false
+	hasIndexExpr := false
+	hasCharOrHexLit := false
 
 	ast.Inspect(body, func(n ast.Node) bool {
-		if matched {
-			return false
-		}
-		var loopBody *ast.BlockStmt
 		switch node := n.(type) {
-		case *ast.ForStmt:
-			loopBody = node.Body
-		case *ast.RangeStmt:
-			loopBody = node.Body
-		}
-		if loopBody == nil {
-			return true
-		}
-		if isWriter {
-			matched = true
-			return false
-		}
-
-		hasByteIndexCall := false
-		hasSliceExpr := false
-		hasIndexExpr := false
-		charLits := make(map[string]bool)
-		ast.Inspect(loopBody, func(inner ast.Node) bool {
-			switch in := inner.(type) {
-			case *ast.SliceExpr:
-				hasSliceExpr = true
-			case *ast.IndexExpr:
-				hasIndexExpr = true
-			case *ast.BasicLit:
-				if in.Kind == token.CHAR || (in.Kind == token.INT && strings.HasPrefix(strings.ToLower(in.Value), "0x")) {
-					charLits[in.Value] = true
-				}
-			case *ast.CallExpr:
-				sel, ok := in.Fun.(*ast.SelectorExpr)
-				if !ok {
-					return true
-				}
-				id, ok := sel.X.(*ast.Ident)
-				if !ok {
-					return true
-				}
-				pkgPath := imports.aliasToPath[id.Name]
-				if pkgPath == "bytes" && (sel.Sel.Name == "IndexByte" || sel.Sel.Name == "Index" || sel.Sel.Name == "IndexAny") {
-					hasByteIndexCall = true
-				}
+		case *ast.IndexExpr:
+			if lit, ok := node.Index.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+				return true
 			}
-			return true
-		})
-		if (hasByteIndexCall && hasSliceExpr) || (hasIndexExpr && len(charLits) >= 3) {
-			matched = true
-			return false
+			hasIndexExpr = true
+		case *ast.BasicLit:
+			if node.Kind == token.CHAR || (node.Kind == token.INT && strings.HasPrefix(strings.ToLower(node.Value), "0x")) {
+				hasCharOrHexLit = true
+			}
+		case *ast.CallExpr:
+			sel, ok := node.Fun.(*ast.SelectorExpr)
+			if !ok {
+				return true
+			}
+			id, ok := sel.X.(*ast.Ident)
+			if !ok {
+				return true
+			}
+			pkgPath := imports.aliasToPath[id.Name]
+			if (pkgPath == "bytes" && (sel.Sel.Name == "IndexByte" || sel.Sel.Name == "Index" || sel.Sel.Name == "IndexAny")) ||
+				(pkgPath == "strings" && (sel.Sel.Name == "IndexByte" || sel.Sel.Name == "IndexAny")) {
+				hasIndexCall = true
+			}
 		}
 		return true
 	})
 
-	return matched
+	return hasIndexCall || (hasIndexExpr && hasCharOrHexLit)
 }
 
 func isIOWriterMethod(fn *ast.FuncDecl) bool {
@@ -682,7 +724,7 @@ func hasManualParsingPrimitives(body *ast.BlockStmt, imports fileImports) bool {
 	return found
 }
 
-func checkUnannotatedHandRolledParser(fset *token.FileSet, slashPath, funcName string, body *ast.BlockStmt, comments []*ast.CommentGroup, imports fileImports, res *scanResult) {
+func checkUnannotatedHandRolledParser(fset *token.FileSet, slashPath, funcName string, recv *ast.FieldList, fnType *ast.FuncType, body *ast.BlockStmt, comments []*ast.CommentGroup, imports fileImports, res *scanResult) {
 	spec, matched := matchStandardFormatParserName(funcName)
 	if !matched {
 		return
@@ -690,7 +732,7 @@ func checkUnannotatedHandRolledParser(fset *token.FileSet, slashPath, funcName s
 	if !hasManualParsingPrimitives(body, imports) {
 		return
 	}
-	if usesVettedParser(body, spec, imports) {
+	if usesVettedParser(recv, fnType, body, spec, imports) {
 		return
 	}
 	if hasHandRolledWhyComment(comments) {
@@ -754,7 +796,11 @@ func splitIdentifierTokens(name string) []string {
 			}
 			isUpper := func(r rune) bool { return r >= 'A' && r <= 'Z' }
 			isLower := func(r rune) bool { return r >= 'a' && r <= 'z' }
-			if (isLower(prev) && isUpper(curr)) || (isUpper(prev) && isUpper(curr) && isLower(next)) {
+			isDigit := func(r rune) bool { return r >= '0' && r <= '9' }
+			if (isLower(prev) && isUpper(curr)) ||
+				(isUpper(prev) && isUpper(curr) && isLower(next)) ||
+				(!isDigit(prev) && isDigit(curr)) ||
+				(isDigit(prev) && !isDigit(curr)) {
 				tokens = append(tokens, strings.ToLower(string(runes[start:i])))
 				start = i
 			}
@@ -764,28 +810,122 @@ func splitIdentifierTokens(name string) []string {
 	return tokens
 }
 
-func usesVettedParser(body *ast.BlockStmt, spec formatSpec, imports fileImports) bool {
+func usesVettedParser(recv *ast.FieldList, fnType *ast.FuncType, body *ast.BlockStmt, spec formatSpec, imports fileImports) bool {
 	vettedAliases := make(map[string]bool)
-	hasVettedImport := false
 	for _, vp := range spec.vettedImports {
-		if imports.allPaths[vp] {
-			hasVettedImport = true
-		}
 		for alias, path := range imports.aliasToPath {
 			if path == vp {
 				vettedAliases[alias] = true
 			}
 		}
 	}
-	if !hasVettedImport {
+	if len(vettedAliases) == 0 {
 		return false
 	}
 
-	hasConstructor := false
-	hasParseMethod := false
-	hasDirectParse := false
+	isVettedTypeExpr := func(expr ast.Expr) bool {
+		for {
+			switch t := expr.(type) {
+			case *ast.StarExpr:
+				expr = t.X
+			case *ast.IndexExpr:
+				expr = t.X
+			case *ast.IndexListExpr:
+				expr = t.X
+			case *ast.SelectorExpr:
+				id, ok := t.X.(*ast.Ident)
+				return ok && vettedAliases[id.Name]
+			default:
+				return false
+			}
+		}
+	}
 
+	isVettedConstructorCall := func(expr ast.Expr) bool {
+		call, ok := expr.(*ast.CallExpr)
+		if !ok {
+			return false
+		}
+		sel, ok := call.Fun.(*ast.SelectorExpr)
+		if !ok {
+			return false
+		}
+		id, ok := sel.X.(*ast.Ident)
+		return ok && vettedAliases[id.Name] && containsString(spec.constructors, sel.Sel.Name)
+	}
+
+	// Collect identifiers known to hold a vetted library receiver:
+	// (a) function receiver or parameters typed from a vetted import (e.g. *yaml.Node, *git.Repository),
+	// (b) local variables initialized directly from a vetted constructor and never reassigned to another value.
+	vettedIdents := make(map[string]bool)
+	addTypedFields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			if !isVettedTypeExpr(field.Type) {
+				continue
+			}
+			for _, name := range field.Names {
+				if name.Name != "_" {
+					vettedIdents[name.Name] = true
+				}
+			}
+		}
+	}
+	addTypedFields(recv)
+	if fnType != nil {
+		addTypedFields(fnType.Params)
+	}
+
+	taintedIdents := make(map[string]bool)
 	ast.Inspect(body, func(n ast.Node) bool {
+		switch stmt := n.(type) {
+		case *ast.AssignStmt:
+			for i, lhs := range stmt.Lhs {
+				id, ok := lhs.(*ast.Ident)
+				if !ok || id.Name == "_" {
+					continue
+				}
+				var rhs ast.Expr
+				if i < len(stmt.Rhs) {
+					rhs = stmt.Rhs[i]
+				} else if len(stmt.Rhs) == 1 {
+					rhs = stmt.Rhs[0]
+				}
+				if i == 0 && rhs != nil && isVettedConstructorCall(rhs) {
+					vettedIdents[id.Name] = true
+				} else {
+					taintedIdents[id.Name] = true
+				}
+			}
+		case *ast.ValueSpec:
+			for i, name := range stmt.Names {
+				if name.Name == "_" {
+					continue
+				}
+				if stmt.Type != nil && isVettedTypeExpr(stmt.Type) {
+					vettedIdents[name.Name] = true
+					continue
+				}
+				if i == 0 && len(stmt.Values) > 0 && isVettedConstructorCall(stmt.Values[0]) {
+					vettedIdents[name.Name] = true
+				} else if len(stmt.Values) > 0 {
+					taintedIdents[name.Name] = true
+				}
+			}
+		}
+		return true
+	})
+	for name := range taintedIdents {
+		delete(vettedIdents, name)
+	}
+
+	found := false
+	ast.Inspect(body, func(n ast.Node) bool {
+		if found {
+			return false
+		}
 		call, ok := n.(*ast.CallExpr)
 		if !ok {
 			return true
@@ -794,32 +934,24 @@ func usesVettedParser(body *ast.BlockStmt, spec formatSpec, imports fileImports)
 		if !ok {
 			return true
 		}
-		if id, ok := sel.X.(*ast.Ident); ok && vettedAliases[id.Name] {
-			if containsString(spec.parseFuncs, sel.Sel.Name) {
-				hasDirectParse = true
-				return false
-			}
-			if containsString(spec.constructors, sel.Sel.Name) {
-				hasConstructor = true
-			}
-			return true
+		// 1. Direct vetted package parse function: json.Unmarshal(...), gitdiff.Parse(...)
+		if id, ok := sel.X.(*ast.Ident); ok && vettedAliases[id.Name] && containsString(spec.parseFuncs, sel.Sel.Name) {
+			found = true
+			return false
 		}
-		if containsString(spec.parseMethods, sel.Sel.Name) {
-			hasParseMethod = true
+		// 2. Chained vetted constructor + parse method: csv.NewReader(...).Read(), goldmark.DefaultParser().Parse(...)
+		if isVettedConstructorCall(sel.X) && containsString(spec.parseMethods, sel.Sel.Name) {
+			found = true
+			return false
+		}
+		// 3. Parse method on an untainted vetted receiver variable/parameter: dec.Decode(...), value.Decode(...)
+		if id, ok := sel.X.(*ast.Ident); ok && vettedIdents[id.Name] && containsString(spec.parseMethods, sel.Sel.Name) {
+			found = true
+			return false
 		}
 		return true
 	})
-
-	if hasDirectParse {
-		return true
-	}
-	// Require a constructor+method pair when constructors are defined; formats whose
-	// vetted library passes an existing handle (e.g. *git.Repository, goldmark.Markdown)
-	// also accept a vetted import plus parse method.
-	if hasParseMethod && (hasConstructor || len(spec.constructors) == 0 || spec.name == "GitConfig" || spec.name == "Markdown" || spec.name == "YAML") {
-		return true
-	}
-	return false
+	return found
 }
 
 func collectNodeComments(doc *ast.CommentGroup, cmap ast.CommentMap, nodes ...ast.Node) []*ast.CommentGroup {

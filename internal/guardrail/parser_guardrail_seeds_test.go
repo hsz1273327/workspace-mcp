@@ -274,3 +274,133 @@ func TestSeeds284_OversizedByteStateMachineNoBypass(t *testing.T) {
 	}
 	assertViolations(t, "internal/sample/writer.go", redWriter, okOpts)
 }
+
+func TestSeedsRev3534_BypassHardening(t *testing.T) {
+	emptyOpts := scanOptions{}
+
+	// Finding 1 Red seeds: new(exec.Cmd) and zero-value `var cmd exec.Cmd` (local & package-level).
+	redNewExec := `package sample
+import "os/exec"
+func spawnNew() *exec.Cmd {
+	cmd := new(exec.Cmd)
+	cmd.Path = "git"
+	return cmd
+}
+`
+	assertViolations(t, "internal/sample/exec_new.go", redNewExec, emptyOpts, ruleUnallowlistedExecCommand)
+
+	redVarExec := `package sample
+import "os/exec"
+func spawnZeroValue() error {
+	var cmd exec.Cmd
+	cmd.Path = "git"
+	return cmd.Run()
+}
+`
+	assertViolations(t, "internal/sample/exec_var.go", redVarExec, emptyOpts, ruleUnallowlistedExecCommand)
+
+	redPkgVarExec := `package sample
+import "os/exec"
+var globalCmd exec.Cmd
+`
+	assertViolations(t, "internal/sample/exec_pkg_var.go", redPkgVarExec, emptyOpts, ruleUnallowlistedExecCommand)
+
+	// Finding 2 Red seeds: unrelated .Decode()/.Config()/.Parse() with a vetted import used elsewhere.
+	redUnrelatedYAML := `package sample
+import (
+	"strings"
+	"gopkg.in/yaml.v3"
+)
+type fakeDec struct{}
+func (fakeDec) Decode(any) error { return nil }
+func otherFunc(b []byte) error { var x any; return yaml.Unmarshal(b, &x) }
+func parseYAMLConfig(raw string) []string {
+	var f fakeDec
+	_ = f.Decode(nil)
+	return strings.Split(raw, ":")
+}
+`
+	assertViolations(t, "internal/sample/yaml_unrelated.go", redUnrelatedYAML, emptyOpts, ruleUnannotatedHandRolled)
+
+	redUnrelatedGit := `package sample
+import (
+	"strings"
+	"github.com/go-git/go-git/v5"
+)
+type fakeCfg struct{}
+func (fakeCfg) Config() string { return "" }
+func otherGit(r *git.Repository) (any, error) { return r.Config() }
+func parseGitConfig(raw string) []string {
+	var f fakeCfg
+	_ = f.Config()
+	return strings.Split(raw, "=")
+}
+`
+	assertViolations(t, "internal/sample/git_unrelated.go", redUnrelatedGit, emptyOpts, ruleUnannotatedHandRolled)
+
+	redUnrelatedMD := `package sample
+import (
+	"strings"
+	"github.com/yuin/goldmark"
+)
+type fakeParser struct{}
+func (fakeParser) Parse(string) {}
+func otherMD(src []byte) error { return goldmark.Convert(src, nil) }
+func parseMarkdownDoc(raw string) []string {
+	var f fakeParser
+	f.Parse(raw)
+	return strings.Split(raw, "#")
+}
+`
+	assertViolations(t, "internal/sample/md_unrelated.go", redUnrelatedMD, emptyOpts, ruleUnannotatedHandRolled)
+
+	// Finding 3 Red seeds: parseDiffGitHeaderPaths, parseJSONL, and digit-separated parseJSON2.
+	redDiffGit := `package sample
+import "strings"
+func parseDiffGitHeaderPaths(line string) []string {
+	return strings.Fields(line)
+}
+`
+	assertViolations(t, "internal/sample/diff_git.go", redDiffGit, emptyOpts, ruleUnannotatedHandRolled)
+
+	redJSONL := `package sample
+import "strings"
+func parseJSONL(raw string) []string {
+	return strings.Split(raw, "\n")
+}
+`
+	assertViolations(t, "internal/sample/jsonl.go", redJSONL, emptyOpts, ruleUnannotatedHandRolled)
+
+	redJSON2 := `package sample
+import "strings"
+func parseJSON2Payload(raw string) []string {
+	return strings.Split(raw, ",")
+}
+`
+	assertViolations(t, "internal/sample/json2.go", redJSON2, emptyOpts, ruleUnannotatedHandRolled)
+
+	// Finding 4 Red seeds: goto-based state machine, strings.IndexByte without slice, and 2-delimiter scanner.
+	var gotoSB strings.Builder
+	gotoSB.WriteString("package sample\n")
+	gotoSB.WriteString("func scanWithGoto(b []byte) int {\n")
+	gotoSB.WriteString("\ti := 0\n")
+	gotoSB.WriteString("loop:\n")
+	gotoSB.WriteString("\tif i >= len(b) { return i }\n")
+	gotoSB.WriteString("\tif b[i] == '/' || b[i] == '*' { i++; goto loop }\n")
+	for i := 0; i < 58; i++ {
+		fmt.Fprintf(&gotoSB, "\t_ = i + %d\n", i)
+	}
+	gotoSB.WriteString("\ti++\n\tgoto loop\n}\n")
+	assertViolations(t, "internal/sample/sm_goto.go", gotoSB.String(), emptyOpts, ruleOversizedByteStateMachine)
+
+	var strIdxSB strings.Builder
+	strIdxSB.WriteString("package sample\n")
+	strIdxSB.WriteString("import \"strings\"\n")
+	strIdxSB.WriteString("func scanWithStringsIndexByte(s string) int {\n")
+	strIdxSB.WriteString("\tidx := strings.IndexByte(s, '\\n')\n")
+	for i := 0; i < 58; i++ {
+		fmt.Fprintf(&strIdxSB, "\t_ = idx + %d\n", i)
+	}
+	strIdxSB.WriteString("\treturn idx\n}\n")
+	assertViolations(t, "internal/sample/sm_stridx.go", strIdxSB.String(), emptyOpts, ruleOversizedByteStateMachine)
+}

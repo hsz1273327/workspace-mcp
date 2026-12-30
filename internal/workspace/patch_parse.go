@@ -203,6 +203,8 @@ func isDiffStructuralBoundary(lines []string, idx int) bool {
 	return strings.HasPrefix(line, "@@ ") || strings.HasPrefix(line, "diff --git ")
 }
 
+// Why: hand-rolled `diff --git` header path pair extractor used during pre-parse
+// normalization before delegating full unified-diff parsing to go-gitdiff/gitdiff.Parse.
 func parseDiffGitHeaderPaths(line string) (string, string, bool) {
 	rest, ok := strings.CutPrefix(line, "diff --git ")
 	if !ok || rest == "" {
