@@ -593,16 +593,20 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 		reqParity := eff.requireBilingualParity
 		chkLinks := eff.checkBilingualLinks
 		enforceDocOnly := false
+		enforceDesignOnly := false
+		designDocMaxBytes := int64(0)
 		tmpPolicy := GitCommitPolicy{
-			Enabled:                true,
-			RequireBilingualParity: &reqParity,
-			CheckBilingualLinks:    &chkLinks,
-			EnforceDocBranchOnly:   &enforceDocOnly,
-			AllowedBranchPrefixes:  nil,
-			PublicSurfaceGlobs:     append([]string(nil), eff.publicSurfaceGlobs...),
-			DocGlobs:               append([]string(nil), eff.docGlobs...),
-			DocsReviewedTrailer:    eff.docsReviewedTrailer,
-			Projects:               nil,
+			Enabled:                 true,
+			RequireBilingualParity:  &reqParity,
+			CheckBilingualLinks:     &chkLinks,
+			EnforceDocBranchOnly:    &enforceDocOnly,
+			EnforceDesignBranchOnly: &enforceDesignOnly,
+			DesignDocMaxBytes:       &designDocMaxBytes,
+			AllowedBranchPrefixes:   nil,
+			PublicSurfaceGlobs:      append([]string(nil), eff.publicSurfaceGlobs...),
+			DocGlobs:                append([]string(nil), eff.docGlobs...),
+			DocsReviewedTrailer:     eff.docsReviewedTrailer,
+			Projects:                nil,
 		}
 		//Why: Evaluate staged, unstaged/untracked, and HEAD layers without letting a
 		// non-public staged edit mask unstaged or untracked public-surface changes.

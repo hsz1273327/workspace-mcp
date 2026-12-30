@@ -101,6 +101,7 @@ type GitWorkflowResult struct {
 	TimedOut         bool         `json:"timed_out,omitempty"`
 	RuntimeMode      runtime.Mode `json:"runtime_mode,omitempty"`
 	WorkflowGuidance string       `json:"workflow_guidance,omitempty"`
+	Warnings         []string     `json:"warnings,omitempty"`
 }
 
 // IsGitWorkflowReadOnlyAction reports whether action is strictly read-only for RBAC.
@@ -184,6 +185,7 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 		LogID:            res.LogID,
 		RuntimeMode:      res.RuntimeMode,
 		WorkflowGuidance: guidance,
+		Warnings:         res.Warnings,
 	}, nil
 }
 

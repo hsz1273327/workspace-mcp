@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/yuin/goldmark"
@@ -99,6 +100,26 @@ func (s *rootDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool
 	return b, true, nil
 }
 
+func (s *rootDocSource) Size(relPath string) (int64, bool, error) {
+	f, err := security.OpenReadOnlyInRoot(s.root, relPath, security.SafeOpenOptions{
+		RejectSymlinks:  true,
+		DenyGitMetadata: true,
+		RegularOnly:     true,
+	})
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, false, nil
+		}
+		return 0, false, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return 0, false, err
+	}
+	return fi.Size(), true, nil
+}
+
 type gitIndexDocSource struct {
 	ctx               context.Context
 	repoRoot          string
@@ -152,6 +173,37 @@ func (s *gitIndexDocSource) Exists(relPath string) (bool, error) {
 		}
 	}
 	return false, fmt.Errorf("git cat-file -e %q: %w", relPath, err)
+}
+
+func (s *gitIndexDocSource) Size(relPath string) (int64, bool, error) {
+	if _, ok := s.worktreeOverrides[relPath]; ok {
+		return (&rootDocSource{root: s.root}).Size(relPath)
+	}
+	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "-s", s.objectSpec(relPath))...)
+	cmd.Dir = s.repoRoot
+	cmd.Env = s.cmdEnv
+	out, err := procutil.OutputWithContext(s.ctx, cmd)
+	if err != nil {
+		if s.ctx != nil && s.ctx.Err() != nil {
+			return 0, false, s.ctx.Err()
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) {
+			stderr := strings.ToLower(strings.TrimSpace(string(exitErr.Stderr)))
+			if strings.Contains(stderr, "does not exist") ||
+				strings.Contains(stderr, "not a valid object name") ||
+				strings.Contains(stderr, "exists on disk, but not in") ||
+				(exitErr.ExitCode() == 1 && stderr == "") {
+				return 0, false, nil
+			}
+		}
+		return 0, false, fmt.Errorf("git cat-file -s %q: %w", relPath, err)
+	}
+	n, parseErr := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	if parseErr != nil {
+		return 0, false, fmt.Errorf("parse git cat-file -s %q output %q: %w", relPath, strings.TrimSpace(string(out)), parseErr)
+	}
+	return n, true, nil
 }
 
 func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, bool, error) {

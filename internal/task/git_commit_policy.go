@@ -16,6 +16,7 @@ import (
 
 const (
 	defaultDocsReviewedTrailer = "Docs-Reviewed: no-change"
+	defaultDesignDocMaxBytes   = 25 * 1024
 	maxCommitMsgFileBytes      = 256 * 1024
 	bilingualLinkScanLines     = 15
 )
@@ -31,38 +32,44 @@ var defaultCommitDocGlobs = []string{
 
 // GitCommitPolicy configures control-plane pre-commit static checks for run_control_cli(git commit).
 type GitCommitPolicy struct {
-	Enabled                bool
-	RequireBilingualParity *bool
-	CheckBilingualLinks    *bool
-	EnforceDocBranchOnly   *bool
-	AllowedBranchPrefixes  []string
-	PublicSurfaceGlobs     []string
-	DocGlobs               []string
-	DocsReviewedTrailer    string
-	Projects               map[string]GitCommitProjectPolicy
+	Enabled                 bool
+	RequireBilingualParity  *bool
+	CheckBilingualLinks     *bool
+	EnforceDocBranchOnly    *bool
+	EnforceDesignBranchOnly *bool
+	DesignDocMaxBytes       *int64
+	AllowedBranchPrefixes   []string
+	PublicSurfaceGlobs      []string
+	DocGlobs                []string
+	DocsReviewedTrailer     string
+	Projects                map[string]GitCommitProjectPolicy
 }
 
 // GitCommitProjectPolicy overrides GitCommitPolicy for a specific repository or prefix.
 type GitCommitProjectPolicy struct {
-	Enabled                *bool
-	RequireBilingualParity *bool
-	CheckBilingualLinks    *bool
-	EnforceDocBranchOnly   *bool
-	AllowedBranchPrefixes  []string
-	PublicSurfaceGlobs     []string
-	DocGlobs               []string
-	DocsReviewedTrailer    string
+	Enabled                 *bool
+	RequireBilingualParity  *bool
+	CheckBilingualLinks     *bool
+	EnforceDocBranchOnly    *bool
+	EnforceDesignBranchOnly *bool
+	DesignDocMaxBytes       *int64
+	AllowedBranchPrefixes   []string
+	PublicSurfaceGlobs      []string
+	DocGlobs                []string
+	DocsReviewedTrailer     string
 }
 
 type effectiveGitCommitPolicy struct {
-	enabled                bool
-	requireBilingualParity bool
-	checkBilingualLinks    bool
-	enforceDocBranchOnly   bool
-	allowedBranchPrefixes  []string
-	publicSurfaceGlobs     []string
-	docGlobs               []string
-	docsReviewedTrailer    string
+	enabled                 bool
+	requireBilingualParity  bool
+	checkBilingualLinks     bool
+	enforceDocBranchOnly    bool
+	enforceDesignBranchOnly bool
+	designDocMaxBytes       int64
+	allowedBranchPrefixes   []string
+	publicSurfaceGlobs      []string
+	docGlobs                []string
+	docsReviewedTrailer     string
 }
 
 func resolveEffectiveGitCommitPolicy(policy GitCommitPolicy, project string) effectiveGitCommitPolicy {
@@ -72,16 +79,24 @@ func resolveEffectiveGitCommitPolicy(policy GitCommitPolicy, project string) eff
 		}
 		return *p
 	}
+	int64OrDefault := func(p *int64, def int64) int64 {
+		if p == nil {
+			return def
+		}
+		return *p
+	}
 
 	eff := effectiveGitCommitPolicy{
-		enabled:                policy.Enabled,
-		requireBilingualParity: boolOrDefault(policy.RequireBilingualParity, true),
-		checkBilingualLinks:    boolOrDefault(policy.CheckBilingualLinks, true),
-		enforceDocBranchOnly:   boolOrDefault(policy.EnforceDocBranchOnly, true),
-		allowedBranchPrefixes:  append([]string(nil), policy.AllowedBranchPrefixes...),
-		publicSurfaceGlobs:     append([]string(nil), policy.PublicSurfaceGlobs...),
-		docGlobs:               append([]string(nil), policy.DocGlobs...),
-		docsReviewedTrailer:    strings.TrimSpace(policy.DocsReviewedTrailer),
+		enabled:                 policy.Enabled,
+		requireBilingualParity:  boolOrDefault(policy.RequireBilingualParity, true),
+		checkBilingualLinks:     boolOrDefault(policy.CheckBilingualLinks, true),
+		enforceDocBranchOnly:    boolOrDefault(policy.EnforceDocBranchOnly, true),
+		enforceDesignBranchOnly: boolOrDefault(policy.EnforceDesignBranchOnly, true),
+		designDocMaxBytes:       int64OrDefault(policy.DesignDocMaxBytes, defaultDesignDocMaxBytes),
+		allowedBranchPrefixes:   append([]string(nil), policy.AllowedBranchPrefixes...),
+		publicSurfaceGlobs:      append([]string(nil), policy.PublicSurfaceGlobs...),
+		docGlobs:                append([]string(nil), policy.DocGlobs...),
+		docsReviewedTrailer:     strings.TrimSpace(policy.DocsReviewedTrailer),
 	}
 
 	// Longest-prefix match in policy.Projects.
@@ -113,6 +128,12 @@ func resolveEffectiveGitCommitPolicy(policy GitCommitPolicy, project string) eff
 		}
 		if bestOverride.EnforceDocBranchOnly != nil {
 			eff.enforceDocBranchOnly = *bestOverride.EnforceDocBranchOnly
+		}
+		if bestOverride.EnforceDesignBranchOnly != nil {
+			eff.enforceDesignBranchOnly = *bestOverride.EnforceDesignBranchOnly
+		}
+		if bestOverride.DesignDocMaxBytes != nil {
+			eff.designDocMaxBytes = *bestOverride.DesignDocMaxBytes
 		}
 		if len(bestOverride.AllowedBranchPrefixes) > 0 {
 			eff.allowedBranchPrefixes = append([]string(nil), bestOverride.AllowedBranchPrefixes...)
@@ -191,34 +212,39 @@ func isGitCommitCommand(args []string) (bool, []string) {
 	return true, subArgs
 }
 
-func (m *Manager) evaluateGitCommitPolicy(ctx context.Context, repoRoot, resolvedDir, project string, args []string, cmdEnv []string) error {
-	return evaluateGitCommitPolicyStatic(ctx, repoRoot, resolvedDir, project, args, cmdEnv, m.controlPolicy.gitCommitPolicy)
+func (m *Manager) evaluateGitCommitPolicy(ctx context.Context, repoRoot, resolvedDir, project string, args []string, cmdEnv []string) ([]string, error) {
+	return evaluateGitCommitPolicyWithWarnings(ctx, repoRoot, resolvedDir, project, args, cmdEnv, m.controlPolicy.gitCommitPolicy)
 }
 
 func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, project string, args []string, cmdEnv []string, policy GitCommitPolicy) error {
+	_, err := evaluateGitCommitPolicyWithWarnings(ctx, repoRoot, resolvedDir, project, args, cmdEnv, policy)
+	return err
+}
+
+func evaluateGitCommitPolicyWithWarnings(ctx context.Context, repoRoot, resolvedDir, project string, args []string, cmdEnv []string, policy GitCommitPolicy) ([]string, error) {
 	isCommit, commitArgs := isGitCommitCommand(args)
 	if !isCommit {
-		return nil
+		return nil, nil
 	}
 	eff := resolveEffectiveGitCommitPolicy(policy, project)
 	if !eff.enabled {
-		return nil
+		return nil, nil
 	}
 	//Why: Fail closed on malformed globs even when GitCommitPolicy is constructed
 	// programmatically without config.Load so broken patterns never silently disable gates.
 	for _, g := range eff.publicSurfaceGlobs {
 		if err := security.ValidateRelativeGlob(g); err != nil {
-			return fmt.Errorf("git commit policy gate: invalid public_surface_globs entry %q: %w", g, err)
+			return nil, fmt.Errorf("git commit policy gate: invalid public_surface_globs entry %q: %w", g, err)
 		}
 	}
 	for _, g := range eff.docGlobs {
 		if err := security.ValidateRelativeGlob(g); err != nil {
-			return fmt.Errorf("git commit policy gate: invalid doc_globs entry %q: %w", g, err)
+			return nil, fmt.Errorf("git commit policy gate: invalid doc_globs entry %q: %w", g, err)
 		}
 	}
 
 	if commitHasPathspecFromFileFlag(commitArgs) {
-		return fmt.Errorf("git commit policy gate blocked commit: --pathspec-from-file and --pathspec-file-nul are not allowed when commit policy is enforced")
+		return nil, fmt.Errorf("git commit policy gate blocked commit: --pathspec-from-file and --pathspec-file-nul are not allowed when commit policy is enforced")
 	}
 
 	// 0. Ensure resolvedDir belongs to the canonical repository root (not a nested git repo).
@@ -227,20 +253,20 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	// while the outer repo's empty index bypasses branch/doc/public-surface gates.
 	if resolvedDir != "" && resolvedDir != repoRoot {
 		if err := ensureSameGitTopLevel(ctx, repoRoot, resolvedDir, cmdEnv); err != nil {
-			return err
+			return nil, err
 		}
 	}
 
 	// 1. Collect staged files (and tracked modified files when -a/--all is passed).
 	stagedFiles, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
 	if err != nil {
-		return fmt.Errorf("git commit policy gate: list staged files: %w", err)
+		return nil, fmt.Errorf("git commit policy gate: list staged files: %w", err)
 	}
 	worktreeOverrides := make(map[string]struct{})
 	if commitHasAllFlag(commitArgs) {
 		modified, modErr := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--name-only", "-z"})
 		if modErr != nil {
-			return fmt.Errorf("git commit policy gate: list modified tracked files for -a/--all: %w", modErr)
+			return nil, fmt.Errorf("git commit policy gate: list modified tracked files for -a/--all: %w", modErr)
 		}
 		stagedFiles = mergeUniqueSorted(stagedFiles, modified)
 		for _, f := range modified {
@@ -256,15 +282,15 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 			// Only fall back to tracked index expansion when HEAD is unborn; fail closed on real errors.
 			hasHead, headErr := gitHasHeadStrict(ctx, repoRoot, resolvedDir, cmdEnv)
 			if headErr != nil {
-				return fmt.Errorf("git commit policy gate: probe HEAD for commit pathspecs: %w", headErr)
+				return nil, fmt.Errorf("git commit policy gate: probe HEAD for commit pathspecs: %w", headErr)
 			}
 			if hasHead {
-				return fmt.Errorf("git commit policy gate: resolve commit pathspecs: %w", psErr)
+				return nil, fmt.Errorf("git commit policy gate: resolve commit pathspecs: %w", psErr)
 			}
 			lsArgs := append([]string{"ls-files", "--full-name", "-z", "--"}, pathspecs...)
 			lsFiles, lsErr := gitNameOnlyListInDir(ctx, repoRoot, resolvedDir, resolvedDir, cmdEnv, lsArgs)
 			if lsErr != nil {
-				return fmt.Errorf("git commit policy gate: resolve commit pathspecs on unborn HEAD: %w", lsErr)
+				return nil, fmt.Errorf("git commit policy gate: resolve commit pathspecs on unborn HEAD: %w", lsErr)
 			}
 			psFiles = lsFiles
 		}
@@ -279,7 +305,7 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 	// 2. Determine current branch name.
 	branch, err := gitCurrentBranch(ctx, repoRoot, resolvedDir, cmdEnv)
 	if err != nil {
-		return fmt.Errorf("git commit policy gate: resolve current branch: %w", err)
+		return nil, fmt.Errorf("git commit policy gate: resolve current branch: %w", err)
 	}
 
 	// 3. Optional branch prefix whitelist.
@@ -292,12 +318,12 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 			}
 		}
 		if !matched {
-			return fmt.Errorf("git commit policy gate blocked commit on branch %q: branch name must start with one of %v", branch, eff.allowedBranchPrefixes)
+			return nil, fmt.Errorf("git commit policy gate blocked commit on branch %q: branch name must start with one of %v", branch, eff.allowedBranchPrefixes)
 		}
 	}
 
 	if len(stagedFiles) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	// 4. doc/* branch isolation: reject non-doc files on doc/* or docs/* branches.
@@ -309,13 +335,18 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 			}
 		}
 		if len(nonDoc) > 0 {
-			return fmt.Errorf("git commit policy gate blocked commit on documentation branch %q: non-documentation files staged: %s", branch, strings.Join(nonDoc, ", "))
+			return nil, fmt.Errorf("git commit policy gate blocked commit on documentation branch %q: non-documentation files staged: %s", branch, strings.Join(nonDoc, ", "))
 		}
+	}
+
+	// 4b. design/* branch isolation: reject non-doc files on design/* branches.
+	if err := checkDesignBranchIsolation(branch, stagedFiles, eff); err != nil {
+		return nil, err
 	}
 
 	root, err := security.OpenSafeRoot(repoRoot)
 	if err != nil {
-		return fmt.Errorf("git commit policy gate: open repo root: %w", err)
+		return nil, fmt.Errorf("git commit policy gate: open repo root: %w", err)
 	}
 	defer func() { _ = root.Close() }()
 
@@ -335,17 +366,23 @@ func evaluateGitCommitPolicyStatic(ctx context.Context, repoRoot, resolvedDir, p
 		worktreeOverrides: worktreeOverrides,
 	}
 	if err := checkBilingualDocsWithSource(docSrc, stagedFiles, stagedSet, eff); err != nil {
-		return err
+		return nil, err
+	}
+
+	// 6b. Non-blocking bloat warning for oversized docs/design/*.md files.
+	warnings, err := checkDesignDocSizeWarnings(docSrc, stagedFiles, eff.designDocMaxBytes)
+	if err != nil {
+		return nil, err
 	}
 
 	// 7. Public-surface code-to-doc alignment gate.
 	if err := checkPublicSurfaceDocAlignment(stagedFiles, eff, func() (string, error) {
 		return extractCommitMessage(ctx, root, repoRoot, resolvedDir, cmdEnv, commitArgs)
 	}); err != nil {
-		return err
+		return nil, err
 	}
 
-	return nil
+	return warnings, nil
 }
 
 // checkPublicSurfaceDocAlignment enforces that public-surface code changes include aligned
@@ -499,4 +536,48 @@ func isTestFilePath(relPath string) bool {
 	return strings.HasSuffix(base, "_test.go") ||
 		strings.Contains(base, ".test.") ||
 		strings.Contains(base, ".spec.")
+}
+
+// checkDesignBranchIsolation blocks non-documentation staged files on design/* branches.
+// Why: Milestone kickoff design/* branches exist solely for frozen architecture contracts
+// and docs; enforcing this in the control plane protects every managed repository uniformly.
+func checkDesignBranchIsolation(branch string, stagedFiles []string, eff effectiveGitCommitPolicy) error {
+	if !eff.enforceDesignBranchOnly || !strings.HasPrefix(branch, "design/") {
+		return nil
+	}
+	var nonDoc []string
+	for _, f := range stagedFiles {
+		if !security.MatchAnyGlob(eff.docGlobs, f) && !strings.HasSuffix(strings.ToLower(f), ".md") {
+			nonDoc = append(nonDoc, f)
+		}
+	}
+	if len(nonDoc) > 0 {
+		return fmt.Errorf("git commit policy gate blocked commit on design branch %q: non-documentation files staged: %s", branch, strings.Join(nonDoc, ", "))
+	}
+	return nil
+}
+
+func checkDesignDocSizeWarnings(docSrc *gitIndexDocSource, stagedFiles []string, maxBytes int64) ([]string, error) {
+	if maxBytes <= 0 {
+		return nil, nil
+	}
+	var warnings []string
+	for _, f := range stagedFiles {
+		slashed := filepath.ToSlash(f)
+		if !strings.HasPrefix(slashed, "docs/design/") || !strings.HasSuffix(strings.ToLower(slashed), ".md") {
+			continue
+		}
+		size, exists, err := docSrc.Size(f)
+		if err != nil {
+			return nil, fmt.Errorf("git commit policy gate: inspect size of design doc %q: %w", f, err)
+		}
+		if !exists || size <= maxBytes {
+			continue
+		}
+		warnings = append(warnings, fmt.Sprintf(
+			"design doc bloat warning: %s is %d bytes (limit %d bytes); keep docs/design/*.md focused on contracts rather than implementation code",
+			f, size, maxBytes,
+		))
+	}
+	return warnings, nil
 }

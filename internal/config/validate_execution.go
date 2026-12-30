@@ -47,6 +47,9 @@ func validateGitCommitPolicyConfig(gcp GitCommitPolicyConfig) error {
 	if containsCRLF(gcp.DocsReviewedTrailer) {
 		return errors.New("execution.control_cli.git_commit_policy.docs_reviewed_trailer cannot contain CR or LF characters")
 	}
+	if gcp.DesignDocMaxBytes != nil && *gcp.DesignDocMaxBytes < 0 {
+		return errors.New("execution.control_cli.git_commit_policy.design_doc_max_bytes must be >= 0")
+	}
 	for _, p := range gcp.AllowedBranchPrefixes {
 		if strings.TrimSpace(p) == "" || containsCRLF(p) {
 			return fmt.Errorf("invalid execution.control_cli.git_commit_policy.allowed_branch_prefixes entry %q", p)
@@ -68,6 +71,9 @@ func validateGitCommitPolicyConfig(gcp GitCommitPolicyConfig) error {
 		}
 		if containsCRLF(override.DocsReviewedTrailer) {
 			return fmt.Errorf("execution.control_cli.git_commit_policy.projects[%q].docs_reviewed_trailer cannot contain CR or LF characters", projKey)
+		}
+		if override.DesignDocMaxBytes != nil && *override.DesignDocMaxBytes < 0 {
+			return fmt.Errorf("execution.control_cli.git_commit_policy.projects[%q].design_doc_max_bytes must be >= 0", projKey)
 		}
 		for _, p := range override.AllowedBranchPrefixes {
 			if strings.TrimSpace(p) == "" || containsCRLF(p) {

@@ -53,8 +53,8 @@ type Limits struct {
 	//Why: 0 explicitly disables the periodic diff/full review lesson reminder
 	// while config.Default() supplies the default interval (4).
 	ReviewLessonReminderInterval int
-	Sandbox                 security.SandboxConfig
-	Notifications           NotificationPolicy
+	Sandbox                      security.SandboxConfig
+	Notifications                NotificationPolicy
 }
 
 // SyncResult captures the outcome of a synchronous command execution.
@@ -67,6 +67,7 @@ type SyncResult struct {
 	DurationMs  int64        `json:"duration_ms"`
 	TimedOut    bool         `json:"timed_out"`
 	RuntimeMode runtime.Mode `json:"runtime_mode"`
+	Warnings    []string     `json:"warnings,omitempty"`
 }
 
 // BGStatus describes the lifecycle state of a background task.

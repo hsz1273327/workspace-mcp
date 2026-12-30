@@ -321,14 +321,17 @@ execution:
     # 开启后在 git_workflow(action="commit") 前校验：
     #   1) 双语文档成对更新（README.md <-> README.zh-CN.md、docs/<x>.md <-> docs/<x>.zh-CN.md / .en.md）
     #   2) 被修改双语文档顶部语言切换相对链接存在性
-    #   3) doc/* 分支禁止暂存非文档源码文件
-    #   4) 可选分支前缀白名单（allowed_branch_prefixes）
-    #   5) 公开面路径代码-文档对齐门禁（触碰 public_surface_globs 且无文档改动时，须附带 Docs-Reviewed: no-change）
+    #   3) doc/* 与 design/* 分支禁止暂存非文档源码文件（enforce_doc_branch_only / enforce_design_branch_only）
+    #   4) docs/design/*.md 超过 design_doc_max_bytes（默认 25600 字节 / 25 KiB，0 关闭）时输出非阻塞 warnings 膨胀提示
+    #   5) 可选分支前缀白名单（allowed_branch_prefixes）
+    #   6) 公开面路径代码-文档对齐门禁（触碰 public_surface_globs 且无文档改动时，须附带 Docs-Reviewed: no-change）
     git_commit_policy:
       enabled: false
       # require_bilingual_parity: true
       # check_bilingual_links: true
       # enforce_doc_branch_only: true
+      # enforce_design_branch_only: true
+      # design_doc_max_bytes: 25600
       # allowed_branch_prefixes: ["feature/", "fix/", "review/", "doc/"]
       # public_surface_globs: ["internal/config/**", "internal/mcp/**", "Dockerfile", "docker-compose*.yml"]
       # doc_globs: ["README.md", "README.*.md", "docs/**", "config.example.*", "docker-compose.example.*", ".env.example"]
