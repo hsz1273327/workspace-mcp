@@ -256,8 +256,8 @@ func resolveRemoteTargetSpec(ctx context.Context, repoRoot, resolvedDir string, 
 	}
 	symbolic := strings.TrimSpace(string(out))
 	switch {
-	case symbolic == "":
-		//Why: Raw commit SHAs and detached HEAD have no symbolic ref name; scan remote
+	case symbolic == "" || symbolic == "HEAD":
+		//Why: Raw commit SHAs yield "" and detached HEAD yields "HEAD"; scan remote
 		// branch and tag tips on origin to verify the commit is already published remotely.
 		return "", []string{"refs/heads/*", "refs/tags/*"}, true, nil
 	case strings.HasPrefix(symbolic, "refs/heads/"):
@@ -330,10 +330,12 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 				localCommitOID,
 			)
 		}
-		return nil
-	}
-
-	if trimmedTarget == "" {
+		//Why: Only return early when target was omitted; if an explicit targetRef was supplied,
+		// still verify that remote target ref exists and matches localCommitOID.
+		if trimmedTarget == "" {
+			return nil
+		}
+	} else if trimmedTarget == "" {
 		return fmt.Errorf(
 			"git release policy gate blocked release for tag %q: tag %q is not pushed to origin and no explicit target ref was provided; push the tag to origin or specify an explicit target ref",
 			trimmedTag,

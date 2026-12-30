@@ -391,6 +391,41 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 			t.Fatalf("expected missing remote tag target to fail closed, got %v", err)
 		}
 
+		// 5f. Matching remote release tag + absent explicit target branch -> fail closed.
+		mustStageGit(t, repoDir, "branch", "release-v0.6.0", cleanOID)
+		tagOnlyRemote := func(_ context.Context, _ ...string) (map[string]string, error) {
+			return map[string]string{"refs/tags/v0.6.0": cleanOID}, nil
+		}
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"release-v0.6.0", "v0.6.0", env, enabledPolicy, tagOnlyRemote,
+		); err == nil || !strings.Contains(err.Error(), "remote target ref \"refs/heads/release-v0.6.0\" does not exist on origin") {
+			t.Fatalf("expected absent explicit target branch to fail closed even when remote tag matches, got %v", err)
+		}
+
+		// 5g. Detached HEAD target: rev-parse --symbolic-full-name HEAD yields "HEAD",
+		// so it uses the commit-target scan (passes when published, fails closed when absent).
+		mustStageGit(t, repoDir, "checkout", "--detach", cleanOID)
+		detachedMatchRemote := func(_ context.Context, refs ...string) (map[string]string, error) {
+			if !strings.Contains(strings.Join(refs, ","), "refs/heads/*") {
+				t.Fatalf("expected commit scan refs for detached HEAD, got %v", refs)
+			}
+			return map[string]string{"refs/tags/v0.6.0": cleanOID}, nil
+		}
+		if oid, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"HEAD", "v0.6.1", env, enabledPolicy, detachedMatchRemote,
+		); err != nil || oid != cleanOID {
+			t.Fatalf("expected detached HEAD target matching published remote commit to pass, got oid=%q err=%v", oid, err)
+		}
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"HEAD", "v0.6.1", env, enabledPolicy, unpushedRemote,
+		); err == nil || !strings.Contains(err.Error(), "does not match any branch or tag on origin") {
+			t.Fatalf("expected detached HEAD target absent on origin to fail closed, got %v", err)
+		}
+		mustStageGit(t, repoDir, "checkout", "master")
+
 		// 6. Origin configured but remote ref verifier nil -> fail closed.
 		if _, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
