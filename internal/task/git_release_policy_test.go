@@ -856,16 +856,7 @@ func TestReleasePolicyBoundedTreeListAndBatchBlobRead(t *testing.T) {
 		t.Fatalf("expected clean release gate with batch blob read to pass, got %v", err)
 	}
 
-	// 2. Byte cap on full-tree ls-tree fails closed.
-	origBytes := maxReleaseTreeListBytes
-	maxReleaseTreeListBytes = 64
-	t.Cleanup(func() { maxReleaseTreeListBytes = origBytes })
-	if _, err := evaluateGitReleasePolicyWithEnv(context.Background(), repoDir, repoDir, "github.com/o/r", headOID, "", cmdEnv, pol, nil); err == nil || !strings.Contains(err.Error(), "byte cap") {
-		t.Fatalf("expected byte-cap fail closed on listGitTreeFiles, got %v", err)
-	}
-	maxReleaseTreeListBytes = origBytes
-
-	// 3. Entry cap on full-tree ls-tree fails closed.
+	// 2. Entry cap on full-tree enumeration fails closed.
 	origEntries := maxReleaseTreeEntries
 	maxReleaseTreeEntries = 2
 	t.Cleanup(func() { maxReleaseTreeEntries = origEntries })
@@ -982,26 +973,6 @@ func TestFindSiblingsCaseInsensitiveMixedCaseDirectoryComponents(t *testing.T) {
 	}
 	if !slices.Contains(wtMatches, "DOCS/guide.zh-CN.md") {
 		t.Fatalf("expected worktree source to find DOCS/guide.zh-CN.md, got %v", wtMatches)
-	}
-}
-
-func TestReleasePolicyBatchStreamCapFailsClosed(t *testing.T) {
-	repoDir := filepath.Join(t.TempDir(), "github.com", "o", "r")
-	if err := os.MkdirAll(repoDir, 0o755); err != nil {
-		t.Fatalf("mkdir: %v", err)
-	}
-	initReleasePolicyRepo(t, repoDir)
-	mustWriteRepoFile(t, repoDir, "docs/big.md", []byte("[中文](big.zh-CN.md)\n"+strings.Repeat("a", 8192)))
-	mustWriteRepoFile(t, repoDir, "docs/big.zh-CN.md", []byte("[English](big.md)\n# 大\n"))
-	mustStageGit(t, repoDir, "add", "-A")
-	mustStageGit(t, repoDir, "commit", "-m", "add large doc for batch stream cap test")
-	cmdEnv := sanitizedTestEnv()
-
-	origStreamCap := maxReleaseBatchStreamBytes
-	maxReleaseBatchStreamBytes = 512
-	t.Cleanup(func() { maxReleaseBatchStreamBytes = origStreamCap })
-	if _, err := evaluateGitReleasePolicyWithEnv(context.Background(), repoDir, repoDir, "github.com/o/r", "HEAD", "", cmdEnv, GitCommitPolicy{Enabled: true}, nil); err == nil || !strings.Contains(err.Error(), "cat-file --batch stream exceeded") {
-		t.Fatalf("expected batch stream cap fail closed, got %v", err)
 	}
 }
 

@@ -13,6 +13,10 @@ import (
 	"strings"
 	"time"
 
+	gogit "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing"
+	"github.com/go-git/go-git/v5/plumbing/object"
+
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -20,7 +24,6 @@ import (
 type remoteRefResolverFunc func(ctx context.Context, refs ...string) (map[string]string, error)
 
 var (
-	maxReleaseTreeListBytes int64 = 16 << 20
 	maxReleaseTreeEntries         = 100000
 	maxReleaseBilingualDocs       = 2000
 	maxReleaseLsRemoteBytes int64 = 8 << 20
@@ -429,67 +432,54 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 	return nil
 }
 
-func listGitTreeFiles(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, commitOID string) ([]string, map[string]string, error) {
-	baseCtx := ctx
-	if baseCtx == nil {
-		baseCtx = context.Background()
-	}
-	readCtx, cancel := context.WithCancel(baseCtx)
-	defer cancel()
-	src := &gitIndexDocSource{ctx: baseCtx, repoRoot: repoRoot, resolvedDir: resolvedDir, cmdEnv: cmdEnv}
-	cmd := exec.Command("git", src.gitBaseArgs("ls-tree", "-r", "-z", commitOID)...)
-	cmd.Dir = repoRoot
-	cmd.Env = gitCLocaleEnv(cmdEnv)
-	//Why: Bound full-tree ls-tree stdout bytes and entry count fail-closed so oversized or
-	// hostile repositories cannot exhaust control-plane memory during release/tag checks.
-	stdoutBuf := &cappedPrefixWriter{maxBytes: maxReleaseTreeListBytes, onLimit: cancel}
-	cmd.Stdout = stdoutBuf
-	waitErr := procutil.RunWithContext(readCtx, cmd)
+func listGitTreeFiles(ctx context.Context, repoRoot, _ string, _ []string, commitOID string) ([]string, map[string]string, error) {
 	if ctx != nil && ctx.Err() != nil {
 		return nil, nil, ctx.Err()
 	}
-	if stdoutBuf.reachedLimit {
-		return nil, nil, fmt.Errorf("git ls-tree %q exceeded %d byte cap", commitOID, maxReleaseTreeListBytes)
+	repo, err := openGoGitRepo(repoRoot)
+	if err != nil {
+		return nil, nil, fmt.Errorf("open git repo for tree %q: %w", commitOID, err)
 	}
-	if waitErr != nil {
-		return nil, nil, fmt.Errorf("git ls-tree %q: %w", commitOID, waitErr)
+	commit, err := repo.CommitObject(plumbing.NewHash(commitOID))
+	if err != nil {
+		return nil, nil, fmt.Errorf("load commit %q: %w", commitOID, err)
+	}
+	tree, err := commit.Tree()
+	if err != nil {
+		return nil, nil, fmt.Errorf("load tree %q: %w", commitOID, err)
 	}
 	var files []string
 	fileOIDs := make(map[string]string)
-	for _, raw := range bytes.Split(stdoutBuf.buf.Bytes(), []byte{0}) {
-		if len(raw) == 0 {
-			continue
+	iter := tree.Files()
+	defer iter.Close()
+	err = iter.ForEach(func(f *object.File) error {
+		if ctx != nil && ctx.Err() != nil {
+			return ctx.Err()
 		}
-		meta, pathPart, ok := strings.Cut(string(raw), "\t")
-		if !ok {
-			return nil, nil, fmt.Errorf("unexpected git ls-tree entry %q", string(raw))
-		}
-		fields := strings.Fields(meta)
-		if len(fields) != 3 {
-			return nil, nil, fmt.Errorf("unexpected git ls-tree metadata %q", meta)
-		}
-		mode, objType, oid := fields[0], fields[1], fields[2]
 		//Why: Accept only regular file blobs (100644/100755) so symlinks (120000) and
 		// gitlinks (160000) cannot satisfy release-tree bilingual or link checks.
-		if objType != "blob" || !isRegularGitFileMode(mode) {
-			continue
+		if !isRegularGoGitMode(f.Mode) {
+			return nil
 		}
-		p := filepath.ToSlash(pathPart)
+		p := filepath.ToSlash(f.Name)
 		files = append(files, p)
 		if len(files) > maxReleaseTreeEntries {
-			return nil, nil, fmt.Errorf("git ls-tree %q exceeded max entries (%d)", commitOID, maxReleaseTreeEntries)
+			return fmt.Errorf("git tree %q exceeded max entries (%d)", commitOID, maxReleaseTreeEntries)
 		}
-		fileOIDs[p] = oid
+		fileOIDs[p] = f.Hash.String()
+		return nil
+	})
+	if err != nil {
+		return nil, nil, err
 	}
 	return files, fileOIDs, nil
 }
 
-// gitTreeDocSource wraps gitIndexDocSource with an O(1) in-memory regular-file OID map
-// and batched blob prefix cache so full-tree release link checks avoid per-file git spawns.
+// gitTreeDocSource reads regular-file blob prefixes directly in-process via go-git using
+// the pre-enumerated O(1) regular-file OID map (zero git subprocess spawns per file).
 type gitTreeDocSource struct {
-	indexSrc   *gitIndexDocSource
-	treeOIDs   map[string]string
-	prefetched map[string][]byte
+	repo     *gogit.Repository
+	treeOIDs map[string]string
 }
 
 func (s *gitTreeDocSource) Exists(relPath string) (bool, error) {
@@ -502,17 +492,7 @@ func (s *gitTreeDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, b
 	if !ok {
 		return nil, false, nil
 	}
-	if s.prefetched != nil {
-		if data, hit := s.prefetched[oid]; hit {
-			if int64(len(data)) > maxBytes {
-				return data[:maxBytes], true, nil
-			}
-			return data, true, nil
-		}
-	}
-	//Why: treeOIDs already proves relPath is a regular-file blob in the immutable commitOID
-	// tree and stores its exact OID, avoiding an extra ls-tree/batch-check per markdown file.
-	data, err := s.indexSrc.readBlobPrefixByOID(oid, maxBytes)
+	data, err := readGoGitBlobPrefix(s.repo, plumbing.NewHash(oid), maxBytes)
 	if err != nil {
 		return nil, false, err
 	}
@@ -570,29 +550,13 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 		if len(bilingualDocs) > maxReleaseBilingualDocs {
 			return fmt.Errorf("git release policy gate blocked release/tag for ref %q: bilingual markdown document count (%d) exceeds cap (%d)", displayRef, len(bilingualDocs), maxReleaseBilingualDocs)
 		}
-		indexSrc := &gitIndexDocSource{
-			ctx:         ctx,
-			repoRoot:    repoRoot,
-			resolvedDir: resolvedDir,
-			refPrefix:   commitOID,
-			cmdEnv:      cmdEnv,
-		}
-		oids := make([]string, 0, len(bilingualDocs))
-		for _, f := range bilingualDocs {
-			if oid := treeOIDs[f]; oid != "" {
-				oids = append(oids, oid)
-			}
-		}
-		//Why: Prefetch all inspected markdown blob prefixes in a single `git cat-file --batch`
-		// subprocess so release-gate latency stays O(1) processes instead of O(N docs).
-		prefetched, err := indexSrc.batchReadBlobPrefixes(oids, 64*1024)
+		repo, err := openGoGitRepo(repoRoot)
 		if err != nil {
-			return fmt.Errorf("git release policy gate: batch-read markdown docs for ref %q: %w", displayRef, err)
+			return fmt.Errorf("git release policy gate: open repo for ref %q: %w", displayRef, err)
 		}
 		treeSrc := &gitTreeDocSource{
-			indexSrc:   indexSrc,
-			treeOIDs:   treeOIDs,
-			prefetched: prefetched,
+			repo:     repo,
+			treeOIDs: treeOIDs,
 		}
 		var broken []string
 		var missingSwitchers []string
