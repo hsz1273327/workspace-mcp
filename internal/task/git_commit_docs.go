@@ -27,32 +27,33 @@ import (
 // README.md <-> README.zh-CN.md, docs/<x>.md <-> docs/<x>.zh-CN.md / docs/<x>.en.md.
 func bilingualSiblingCandidates(relPath string) []string {
 	slashed := filepath.ToSlash(relPath)
-	switch slashed {
-	case "README.md":
+	lower := strings.ToLower(slashed)
+	switch lower {
+	case "readme.md":
 		return []string{"README.zh-CN.md"}
-	case "README.zh-CN.md":
+	case "readme.zh-cn.md":
 		return []string{"README.md"}
 	}
-	if !strings.HasPrefix(slashed, "docs/") || !strings.HasSuffix(slashed, ".md") {
+	if !strings.HasPrefix(lower, "docs/") || !strings.HasSuffix(lower, ".md") {
 		return nil
 	}
 	switch {
-	case strings.HasSuffix(slashed, ".zh-CN.md"):
-		return []string{strings.TrimSuffix(slashed, ".zh-CN.md") + ".md"}
-	case strings.HasSuffix(slashed, ".en.md"):
-		return []string{strings.TrimSuffix(slashed, ".en.md") + ".md"}
+	case strings.HasSuffix(lower, ".zh-cn.md"):
+		return []string{slashed[:len(slashed)-len(".zh-CN.md")] + ".md"}
+	case strings.HasSuffix(lower, ".en.md"):
+		return []string{slashed[:len(slashed)-len(".en.md")] + ".md"}
 	default:
-		base := strings.TrimSuffix(slashed, ".md")
+		base := slashed[:len(slashed)-len(".md")]
 		return []string{base + ".zh-CN.md", base + ".en.md"}
 	}
 }
 
 func isBilingualMarkdownPath(relPath string) bool {
-	slashed := filepath.ToSlash(relPath)
-	if slashed == "README.md" || slashed == "README.zh-CN.md" {
+	lower := strings.ToLower(filepath.ToSlash(relPath))
+	if lower == "readme.md" || lower == "readme.zh-cn.md" {
 		return true
 	}
-	return strings.HasPrefix(slashed, "docs/") && strings.HasSuffix(slashed, ".md")
+	return strings.HasPrefix(lower, "docs/") && strings.HasSuffix(lower, ".md")
 }
 
 type commitDocSource interface {

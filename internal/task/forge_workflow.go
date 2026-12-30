@@ -467,14 +467,11 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 	}
 	//Why: Validate tag/title/target and control-plane release policy before dry-run return
 	// so dry_run previews catch leftover docs/design/*.md or broken bilingual docs early.
-	// Acquire the repo write lock so concurrent local git mutations cannot race with release validation.
+	// evaluateGitReleasePolicy is strictly read-only and pins an immutable commit OID, so
+	// we intentionally do not acquire a local repo write lock across dry_run or remote forge calls.
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
-	releaseWrite, lockErr := m.acquireSyncGitWriteLock(ctx, repoRoot, project, true)
-	if lockErr != nil {
-		return nil, lockErr
-	}
-	defer releaseWrite()
-	if err := m.evaluateGitReleasePolicy(ctx, repoRoot, resolvedDir, project, tgt, tag); err != nil {
+	validatedOID, err := m.evaluateGitReleasePolicy(ctx, repoRoot, resolvedDir, project, tgt, tag)
+	if err != nil {
 		return nil, err
 	}
 	if req.DryRun {
@@ -492,6 +489,12 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 	}
 	var cli string
 	var args []string
+	releaseTarget := tgt
+	if releaseTarget != "" && validatedOID != "" {
+		//Why: Pin --target to the exact validated commit OID so a concurrent remote branch
+		// push cannot cause the forge to publish an unvalidated tree.
+		releaseTarget = validatedOID
+	}
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
 		args = []string{"release", "create", tag, "--repo", slug, "--title", title, "--notes", notes}
@@ -501,8 +504,8 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 		if req.Prerelease {
 			args = append(args, "--prerelease")
 		}
-		if tgt != "" {
-			args = append(args, "--target", tgt)
+		if releaseTarget != "" {
+			args = append(args, "--target", releaseTarget)
 		}
 	} else {
 		cli = "tea"
@@ -513,8 +516,8 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 		if req.Prerelease {
 			args = append(args, "--prerelease")
 		}
-		if tgt != "" {
-			args = append(args, "--target", tgt)
+		if releaseTarget != "" {
+			args = append(args, "--target", releaseTarget)
 		}
 	}
 

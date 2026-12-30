@@ -38,11 +38,12 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		}
 		initReleasePolicyRepo(t, repoDir)
 
-		if err := evaluateGitReleasePolicyWithEnv(
+		oid, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/repo",
-			"HEAD", "", env, enabledPolicy,
-		); err != nil {
-			t.Fatalf("expected clean release tree to pass, got %v", err)
+			"HEAD", "", env, enabledPolicy, nil,
+		)
+		if err != nil || oid == "" {
+			t.Fatalf("expected clean release tree to pass with commit OID, got oid=%q err=%v", oid, err)
 		}
 	})
 
@@ -66,9 +67,9 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		mustStageGit(t, repoDir, "commit", "-m", "add design doc")
 
 		// Tag/release gate MUST block HEAD while docs/design/v0.7.0-contract.md remains.
-		err := evaluateGitReleasePolicyWithEnv(
+		_, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/repo",
-			"HEAD", "", env, enabledPolicy,
+			"HEAD", "", env, enabledPolicy, nil,
 		)
 		if err == nil || !strings.Contains(err.Error(), "retired design docs still present") || !strings.Contains(err.Error(), "docs/design/v0.7.0-contract.md") {
 			t.Fatalf("expected retired design doc block, got %v", err)
@@ -83,16 +84,16 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		overridePolicy.Projects = map[string]GitCommitProjectPolicy{
 			"github.com/org/repo": {BlockReleaseWithDesignDocs: boolPtr(false)},
 		}
-		err = evaluateGitReleasePolicyWithEnv(
+		_, err = evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/repo",
-			"HEAD", "", env, overridePolicy,
+			"HEAD", "", env, overridePolicy, nil,
 		)
 		if err == nil || !strings.Contains(err.Error(), "orphan bilingual documentation") {
 			t.Fatalf("expected bilingual checks to remain active when block_release_with_design_docs=false, got %v", err)
 		}
 	})
 
-	t.Run("matches docs/design case-insensitively", func(t *testing.T) {
+	t.Run("matches docs/design and bilingual docs case-insensitively", func(t *testing.T) {
 		repoDir := filepath.Join(t.TempDir(), "github.com", "org", "case-design")
 		if err := os.MkdirAll(repoDir, 0o755); err != nil {
 			t.Fatalf("mkdir: %v", err)
@@ -102,12 +103,26 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		mustStageGit(t, repoDir, "add", "Docs/Design/Contract.MD")
 		mustStageGit(t, repoDir, "commit", "-m", "add mixed-case design doc")
 
-		err := evaluateGitReleasePolicyWithEnv(
+		_, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/case-design",
-			"HEAD", "", env, enabledPolicy,
+			"HEAD", "", env, enabledPolicy, nil,
 		)
 		if err == nil || !strings.Contains(err.Error(), "Docs/Design/Contract.MD") {
 			t.Fatalf("expected mixed-case Docs/Design/Contract.MD to be blocked, got %v", err)
+		}
+
+		// Remove design doc and add mixed-case orphan bilingual doc.
+		mustStageGit(t, repoDir, "rm", "Docs/Design/Contract.MD")
+		mustWriteRepoFile(t, repoDir, "Docs/Guide.ZH-CN.MD", []byte("# Guide\n"))
+		mustStageGit(t, repoDir, "add", "Docs/Guide.ZH-CN.MD")
+		mustStageGit(t, repoDir, "commit", "-m", "add mixed-case orphan bilingual doc")
+
+		_, err = evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/case-design",
+			"HEAD", "", env, enabledPolicy, nil,
+		)
+		if err == nil || !strings.Contains(err.Error(), "orphan bilingual documentation") || !strings.Contains(err.Error(), "Docs/Guide.ZH-CN.MD") {
+			t.Fatalf("expected mixed-case Docs/Guide.ZH-CN.MD orphan to be blocked, got %v", err)
 		}
 	})
 
@@ -124,9 +139,9 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		mustStageGit(t, repoDir, "add", "-A")
 		mustStageGit(t, repoDir, "commit", "-m", "init mono")
 
-		if err := evaluateGitReleasePolicyWithEnv(
+		if _, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/mono",
-			"HEAD", "", env, enabledPolicy,
+			"HEAD", "", env, enabledPolicy, nil,
 		); err != nil {
 			t.Fatalf("expected monolingual repo to pass, got %v", err)
 		}
@@ -142,9 +157,9 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		mustStageGit(t, repoDir, "add", "docs/orphan.en.md")
 		mustStageGit(t, repoDir, "commit", "-m", "add orphan")
 
-		err := evaluateGitReleasePolicyWithEnv(
+		_, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/orphan",
-			"HEAD", "", env, enabledPolicy,
+			"HEAD", "", env, enabledPolicy, nil,
 		)
 		if err == nil || !strings.Contains(err.Error(), "orphan bilingual documentation") || !strings.Contains(err.Error(), "docs/orphan.en.md") {
 			t.Fatalf("expected orphan bilingual doc error, got %v", err)
@@ -161,9 +176,9 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		mustStageGit(t, repoDir, "add", "docs/arch.md")
 		mustStageGit(t, repoDir, "commit", "-m", "break switcher link")
 
-		err := evaluateGitReleasePolicyWithEnv(
+		_, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/broken-link",
-			"HEAD", "", env, enabledPolicy,
+			"HEAD", "", env, enabledPolicy, nil,
 		)
 		if err == nil || !strings.Contains(err.Error(), "broken top-of-file relative markdown links") || !strings.Contains(err.Error(), "arch-missing.en.md") {
 			t.Fatalf("expected broken link error, got %v", err)
@@ -180,46 +195,93 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		mustStageGit(t, repoDir, "add", "README.zh-CN.md")
 		mustStageGit(t, repoDir, "commit", "-m", "drop switcher")
 
-		err := evaluateGitReleasePolicyWithEnv(
+		_, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/no-switcher",
-			"HEAD", "", env, enabledPolicy,
+			"HEAD", "", env, enabledPolicy, nil,
 		)
 		if err == nil || !strings.Contains(err.Error(), "missing top-of-file language switcher") || !strings.Contains(err.Error(), "README.zh-CN.md") {
 			t.Fatalf("expected missing switcher error, got %v", err)
 		}
 	})
 
-	t.Run("fails closed when create_release omits target and local tag is missing", func(t *testing.T) {
+	t.Run("fails closed on missing local tag, tag-vs-target conflict, and remote divergence", func(t *testing.T) {
 		repoDir := filepath.Join(t.TempDir(), "github.com", "org", "tag-ref")
 		if err := os.MkdirAll(repoDir, 0o755); err != nil {
 			t.Fatalf("mkdir: %v", err)
 		}
 		initReleasePolicyRepo(t, repoDir)
 		mustStageGit(t, repoDir, "tag", "v0.6.0")
-		// Add a design doc on HEAD after tagging v0.6.0; validating existing local tag v0.6.0 passes.
+		cleanOID, ok, err := resolveLocalCommitOIDStrict(context.Background(), repoDir, repoDir, env, "v0.6.0")
+		if err != nil || !ok {
+			t.Fatalf("resolve v0.6.0: ok=%v err=%v", ok, err)
+		}
+
+		// Add a design doc on HEAD after tagging v0.6.0.
 		mustWriteRepoFile(t, repoDir, "docs/design/v0.7.0-next.md", []byte("# Next\n"))
 		mustStageGit(t, repoDir, "add", "docs/design/v0.7.0-next.md")
 		mustStageGit(t, repoDir, "commit", "-m", "next milestone design")
 
-		if err := evaluateGitReleasePolicyWithEnv(
+		// Local-only repo (no origin): clean local tag v0.6.0 passes.
+		if _, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
-			"", "v0.6.0", env, enabledPolicy,
+			"", "v0.6.0", env, enabledPolicy, nil,
 		); err != nil {
-			t.Fatalf("expected clean local tag v0.6.0 to pass even when HEAD has new design doc, got %v", err)
+			t.Fatalf("expected clean local tag v0.6.0 to pass, got %v", err)
 		}
-		// Unknown local tag without explicit target MUST fail closed instead of silently checking HEAD.
-		if err := evaluateGitReleasePolicyWithEnv(
+
+		// Unknown local tag without explicit target MUST fail closed.
+		if _, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
-			"", "v0.7.0", env, enabledPolicy,
+			"", "v0.7.0", env, enabledPolicy, nil,
 		); err == nil || !strings.Contains(err.Error(), "local tag \"refs/tags/v0.7.0\" could not be resolved") {
 			t.Fatalf("expected fail-closed error for missing local tag, got %v", err)
 		}
-		// Explicit target ref validates that target commit directly.
-		if err := evaluateGitReleasePolicyWithEnv(
+
+		// Existing local tag v0.6.0 conflicting with explicit target master MUST fail closed.
+		if _, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
-			"master", "v0.7.0", env, enabledPolicy,
-		); err == nil || !strings.Contains(err.Error(), "docs/design/v0.7.0-next.md") {
-			t.Fatalf("expected explicit target master to catch design doc, got %v", err)
+			"master", "v0.6.0", env, enabledPolicy, nil,
+		); err == nil || !strings.Contains(err.Error(), "conflicts with target") {
+			t.Fatalf("expected tag-vs-target conflict error, got %v", err)
+		}
+
+		// Configure origin remote to exercise remote alignment checks.
+		mustStageGit(t, repoDir, "remote", "add", "origin", "https://github.com/org/tag-ref.git")
+
+		// 1. Remote tag diverges from local tag -> blocked.
+		divergedRemote := func(_ context.Context, _ ...string) (map[string]string, error) {
+			return map[string]string{"refs/tags/v0.6.0": "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"}, nil
+		}
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"", "v0.6.0", env, enabledPolicy, divergedRemote,
+		); err == nil || !strings.Contains(err.Error(), "differs from local validated commit") {
+			t.Fatalf("expected remote tag divergence error, got %v", err)
+		}
+
+		// 2. Tag not pushed to origin and no target specified -> blocked.
+		unpushedRemote := func(_ context.Context, _ ...string) (map[string]string, error) {
+			return map[string]string{}, nil
+		}
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"", "v0.6.0", env, enabledPolicy, unpushedRemote,
+		); err == nil || !strings.Contains(err.Error(), "not pushed to origin") {
+			t.Fatalf("expected unpushed tag error, got %v", err)
+		}
+
+		// 3. Remote tag matches local validated commit (peeled annotated tag) -> passes.
+		syncedRemote := func(_ context.Context, _ ...string) (map[string]string, error) {
+			return map[string]string{
+				"refs/tags/v0.6.0":    "1111111111111111111111111111111111111111",
+				"refs/tags/v0.6.0^{}": cleanOID,
+			}, nil
+		}
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"", "v0.6.0", env, enabledPolicy, syncedRemote,
+		); err != nil {
+			t.Fatalf("expected synced peeled remote tag to pass, got %v", err)
 		}
 	})
 
@@ -234,9 +296,9 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		mustStageGit(t, repoDir, "commit", "-m", "add retired design doc")
 
 		for _, badRef := range []string{"HEAD:docs", "HEAD~1", "HEAD^", "master..HEAD", "HEAD@{0}", "-bad"} {
-			err := evaluateGitReleasePolicyWithEnv(
+			_, err := evaluateGitReleasePolicyWithEnv(
 				context.Background(), repoDir, repoDir, "github.com/org/revspec",
-				badRef, "", env, enabledPolicy,
+				badRef, "", env, enabledPolicy, nil,
 			)
 			if err == nil || !strings.Contains(err.Error(), "invalid target ref") {
 				t.Fatalf("expected invalid target ref error for %q, got %v", badRef, err)
@@ -253,9 +315,9 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		initReleasePolicyRepo(t, outerRepo)
 		initReleasePolicyRepo(t, nestedRepo)
 
-		err := evaluateGitReleasePolicyWithEnv(
+		_, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), outerRepo, nestedRepo, "github.com/org/outer",
-			"HEAD", "", env, enabledPolicy,
+			"HEAD", "", env, enabledPolicy, nil,
 		)
 		if err == nil || !strings.Contains(err.Error(), "git release policy gate:") {
 			t.Fatalf("expected nested repo work_dir bypass to be blocked, got %v", err)
@@ -307,7 +369,8 @@ func TestManagerReleasePolicyIntegration(t *testing.T) {
 		t.Fatalf("expected create_release dry_run to be blocked by retired design doc, got %v", err)
 	}
 
-	// 3. Remove retired design doc -> both tag_create and create_release dry_run (even without target once tag exists) pass.
+	// 3. Remove retired design doc -> tag_create and create_release dry_run pass,
+	// and create_release dry_run does NOT fail when a repo write lock is held concurrently.
 	mustStageGit(t, repoDir, "rm", "docs/design/retired.md")
 	mustStageGit(t, repoDir, "commit", "-m", "remove retired design doc")
 
@@ -322,9 +385,15 @@ func TestManagerReleasePolicyIntegration(t *testing.T) {
 		t.Fatalf("expected tag_create to succeed after cleanup, got res=%+v err=%v", tagRes, err)
 	}
 
+	releaseWrite, lockErr := mgr.acquireSyncGitWriteLock(context.Background(), repoDir, proj, true)
+	if lockErr != nil {
+		t.Fatalf("acquireSyncGitWriteLock: %v", lockErr)
+	}
+	defer releaseWrite()
+
 	releaseReq.Target = ""
 	relRes, err := mgr.RunForgeWorkflow(context.Background(), releaseReq)
 	if err != nil || !relRes.DryRun || relRes.RenderedBody == "" {
-		t.Fatalf("expected create_release dry_run to succeed after cleanup and local tag creation, got res=%+v err=%v", relRes, err)
+		t.Fatalf("expected create_release dry_run to succeed even while repo write lock is held, got res=%+v err=%v", relRes, err)
 	}
 }

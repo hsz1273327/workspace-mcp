@@ -3,6 +3,7 @@ package task
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -10,10 +11,13 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
+
+type remoteRefResolverFunc func(ctx context.Context, refs ...string) (map[string]string, error)
 
 func isDesignDocPath(relPath string) bool {
 	lower := strings.ToLower(filepath.ToSlash(relPath))
@@ -22,37 +26,62 @@ func isDesignDocPath(relPath string) bool {
 
 // evaluateGitReleasePolicy enforces control-plane release/tag guardrails across all
 // managed repositories before `git_workflow(action="tag_create")` and
-// `forge_workflow(action="create_release")`.
-func (m *Manager) evaluateGitReleasePolicy(ctx context.Context, repoRoot, resolvedDir, project, targetRef, tag string) error {
+// `forge_workflow(action="create_release")`. Returns the validated immutable commit OID
+// (or empty string when the policy is disabled).
+func (m *Manager) evaluateGitReleasePolicy(ctx context.Context, repoRoot, resolvedDir, project, targetRef, tag string) (string, error) {
 	cmdEnv := security.SetEnvPairs(
 		security.StripAmbientGitRepoEnv(m.output.FilterEnv(os.Environ())),
 		security.SafeGitEnvPairs(),
 	)
-	return evaluateGitReleasePolicyWithEnv(ctx, repoRoot, resolvedDir, project, targetRef, tag, cmdEnv, m.controlPolicy.gitCommitPolicy)
+	var lsRemoteFn remoteRefResolverFunc
+	if strings.TrimSpace(tag) != "" {
+		lsRemoteFn = func(lsCtx context.Context, refs ...string) (map[string]string, error) {
+			args := append([]string{"ls-remote", "origin"}, refs...)
+			res, err := m.execControlCLI(lsCtx, project, resolvedDir, "git", args, 30*time.Second, true, false)
+			if err != nil {
+				return nil, err
+			}
+			if res.ExitCode != 0 {
+				return nil, fmt.Errorf("git ls-remote origin exited %d: %s", res.ExitCode, strings.TrimSpace(res.Output))
+			}
+			return parseGitLsRemoteOutput(res.Output), nil
+		}
+	}
+	return evaluateGitReleasePolicyWithEnv(ctx, repoRoot, resolvedDir, project, targetRef, tag, cmdEnv, m.controlPolicy.gitCommitPolicy, lsRemoteFn)
 }
 
-func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir, project, targetRef, tag string, cmdEnv []string, policy GitCommitPolicy) error {
+func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir, project, targetRef, tag string, cmdEnv []string, policy GitCommitPolicy, lsRemoteFn remoteRefResolverFunc) (string, error) {
 	eff := resolveEffectiveGitCommitPolicy(policy, project)
 	if !eff.enabled {
-		return nil
+		return "", nil
 	}
 	if !eff.blockReleaseWithDesignDocs && !eff.requireBilingualParity && !eff.checkBilingualLinks {
-		return nil
+		return "", nil
 	}
 
 	//Why: Guard against nested-repository work_dir bypass where resolvedDir points to a
 	// subdirectory with its own .git while repoRoot is the outer repository.
 	if err := ensureSameGitTopLevel(ctx, repoRoot, resolvedDir, cmdEnv); err != nil {
-		return fmt.Errorf("git release policy gate: %w", err)
+		return "", fmt.Errorf("git release policy gate: %w", err)
 	}
 
 	displayRef, commitOID, err := resolveReleaseCommitOID(ctx, repoRoot, resolvedDir, cmdEnv, targetRef, tag)
 	if err != nil {
-		return err
+		return "", err
 	}
+
+	//Why: For forge create_release (tag != ""), gh/tea publish against remote refs on origin.
+	// Verify remote tag/branch alignment when origin is configured so a stale local ref cannot
+	// pass validation while the remote forge publishes an unvalidated commit tree.
+	if strings.TrimSpace(tag) != "" {
+		if err := verifyRemoteReleaseAlignment(ctx, repoRoot, resolvedDir, cmdEnv, targetRef, tag, commitOID, lsRemoteFn); err != nil {
+			return "", err
+		}
+	}
+
 	treeFiles, err := listGitTreeFiles(ctx, repoRoot, resolvedDir, cmdEnv, commitOID)
 	if err != nil {
-		return fmt.Errorf("git release policy gate: inspect target tree %q (%s): %w", displayRef, commitOID, err)
+		return "", fmt.Errorf("git release policy gate: inspect target tree %q (%s): %w", displayRef, commitOID, err)
 	}
 
 	// 1. Retired docs/design/*.md cleanup gate at tag/release time.
@@ -68,7 +97,7 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 		}
 		if len(leftover) > 0 {
 			sort.Strings(leftover)
-			return fmt.Errorf(
+			return "", fmt.Errorf(
 				"git release policy gate blocked release/tag for ref %q: retired design docs still present (%s); archive and remove docs/design/*.md during review/ closure before tagging or releasing",
 				displayRef,
 				strings.Join(leftover, ", "),
@@ -79,10 +108,10 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 	// 2. Full-tree bilingual documentation parity and top-of-file switcher link gate.
 	if eff.requireBilingualParity || eff.checkBilingualLinks {
 		if err := checkReleaseBilingualDocs(ctx, repoRoot, resolvedDir, cmdEnv, displayRef, commitOID, treeFiles, eff); err != nil {
-			return err
+			return "", err
 		}
 	}
-	return nil
+	return commitOID, nil
 }
 
 // validateReleaseRefSyntax rejects revspec metacharacters (such as HEAD:docs subtree
@@ -95,25 +124,7 @@ func validateReleaseRefSyntax(ref, label string) error {
 	return nil
 }
 
-// resolveReleaseCommitOID resolves the release/tag target once to an immutable commit OID.
-// For create_release (tag != ""), omitting target requires refs/tags/<tag> to exist locally
-// instead of silently falling back to HEAD, which could diverge from the remote release target.
-func resolveReleaseCommitOID(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, targetRef, tag string) (string, string, error) {
-	ref := strings.TrimSpace(targetRef)
-	trimmedTag := strings.TrimSpace(tag)
-	if ref != "" {
-		if err := validateReleaseRefSyntax(ref, "target ref"); err != nil {
-			return "", "", err
-		}
-	} else if trimmedTag != "" {
-		if err := validateReleaseRefSyntax(trimmedTag, "tag"); err != nil {
-			return "", "", err
-		}
-		ref = "refs/tags/" + trimmedTag
-	} else {
-		ref = "HEAD"
-	}
-
+func resolveLocalCommitOIDStrict(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string) (string, bool, error) {
 	src := &gitIndexDocSource{ctx: ctx, repoRoot: repoRoot, resolvedDir: resolvedDir, cmdEnv: cmdEnv}
 	cmd := exec.Command("git", src.gitBaseArgs("rev-parse", "--verify", "--quiet", ref+"^{commit}")...)
 	cmd.Dir = repoRoot
@@ -121,23 +132,176 @@ func resolveReleaseCommitOID(ctx context.Context, repoRoot, resolvedDir string, 
 	out, err := procutil.OutputWithContext(ctx, cmd)
 	if err != nil {
 		if ctx != nil && ctx.Err() != nil {
-			return "", "", ctx.Err()
+			return "", false, ctx.Err()
 		}
-		if trimmedTag != "" && strings.TrimSpace(targetRef) == "" {
-			return "", "", fmt.Errorf(
-				"git release policy gate blocked release for tag %q: local tag %q could not be resolved to a commit (create or fetch the tag locally, or specify an explicit target ref): %w",
-				trimmedTag,
-				ref,
-				err,
-			)
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return "", false, nil
 		}
-		return "", "", fmt.Errorf("git release policy gate: resolve commit for ref %q: %w", ref, err)
+		return "", false, err
 	}
 	oid := strings.TrimSpace(string(out))
 	if oid == "" {
-		return "", "", fmt.Errorf("git release policy gate: empty commit OID for ref %q", ref)
+		return "", false, nil
+	}
+	return oid, true, nil
+}
+
+// resolveReleaseCommitOID resolves the release/tag target once to an immutable commit OID.
+// For create_release (tag != ""), omitting target requires refs/tags/<tag> to exist locally
+// instead of silently falling back to HEAD, and specifying target while refs/tags/<tag>
+// already exists locally requires both to resolve to the same commit OID.
+func resolveReleaseCommitOID(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, targetRef, tag string) (string, string, error) {
+	ref := strings.TrimSpace(targetRef)
+	trimmedTag := strings.TrimSpace(tag)
+	if trimmedTag != "" {
+		if err := validateReleaseRefSyntax(trimmedTag, "tag"); err != nil {
+			return "", "", err
+		}
+	}
+	if ref != "" {
+		if err := validateReleaseRefSyntax(ref, "target ref"); err != nil {
+			return "", "", err
+		}
+	} else if trimmedTag != "" {
+		ref = "refs/tags/" + trimmedTag
+	} else {
+		ref = "HEAD"
+	}
+
+	oid, found, err := resolveLocalCommitOIDStrict(ctx, repoRoot, resolvedDir, cmdEnv, ref)
+	if err != nil {
+		return "", "", fmt.Errorf("git release policy gate: resolve commit for ref %q: %w", ref, err)
+	}
+	if !found {
+		if trimmedTag != "" && strings.TrimSpace(targetRef) == "" {
+			return "", "", fmt.Errorf(
+				"git release policy gate blocked release for tag %q: local tag %q could not be resolved to a commit (create or fetch the tag locally, or specify an explicit target ref)",
+				trimmedTag,
+				ref,
+			)
+		}
+		return "", "", fmt.Errorf("git release policy gate: ref %q could not be resolved to a local commit", ref)
+	}
+
+	if trimmedTag != "" && strings.TrimSpace(targetRef) != "" {
+		tagRef := "refs/tags/" + trimmedTag
+		tagOID, tagFound, tagErr := resolveLocalCommitOIDStrict(ctx, repoRoot, resolvedDir, cmdEnv, tagRef)
+		if tagErr != nil {
+			return "", "", fmt.Errorf("git release policy gate: check existing local tag %q: %w", tagRef, tagErr)
+		}
+		if tagFound && tagOID != oid {
+			return "", "", fmt.Errorf(
+				"git release policy gate blocked release for tag %q: existing local tag %q (%s) conflicts with target %q (%s)",
+				trimmedTag,
+				tagRef,
+				tagOID,
+				ref,
+				oid,
+			)
+		}
 	}
 	return ref, oid, nil
+}
+
+func hasOriginRemote(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string) (bool, error) {
+	src := &gitIndexDocSource{ctx: ctx, repoRoot: repoRoot, resolvedDir: resolvedDir, cmdEnv: cmdEnv}
+	cmd := exec.Command("git", src.gitBaseArgs("config", "--get", "remote.origin.url")...)
+	cmd.Dir = repoRoot
+	cmd.Env = gitCLocaleEnv(cmdEnv)
+	out, err := procutil.OutputWithContext(ctx, cmd)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return false, nil
+		}
+		return false, fmt.Errorf("check remote.origin.url: %w", err)
+	}
+	return strings.TrimSpace(string(out)) != "", nil
+}
+
+func parseGitLsRemoteOutput(out string) map[string]string {
+	refs := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) >= 2 {
+			refs[fields[1]] = fields[0]
+		}
+	}
+	return refs
+}
+
+func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, targetRef, tag, localCommitOID string, lsRemoteFn remoteRefResolverFunc) error {
+	trimmedTag := strings.TrimSpace(tag)
+	trimmedTarget := strings.TrimSpace(targetRef)
+	if lsRemoteFn == nil {
+		hasOrigin, err := hasOriginRemote(ctx, repoRoot, resolvedDir, cmdEnv)
+		if err != nil {
+			return fmt.Errorf("git release policy gate: %w", err)
+		}
+		if !hasOrigin {
+			return nil
+		}
+		return fmt.Errorf("git release policy gate: remote ref verifier unavailable for origin")
+	}
+	hasOrigin, err := hasOriginRemote(ctx, repoRoot, resolvedDir, cmdEnv)
+	if err != nil {
+		return fmt.Errorf("git release policy gate: %w", err)
+	}
+	if !hasOrigin {
+		return nil
+	}
+
+	tagRef := "refs/tags/" + trimmedTag
+	peeledTagRef := tagRef + "^{}"
+	queryRefs := []string{tagRef, peeledTagRef}
+	headRef := ""
+	if trimmedTarget != "" {
+		headRef = "refs/heads/" + trimmedTarget
+		queryRefs = append(queryRefs, headRef)
+	}
+	remoteRefs, err := lsRemoteFn(ctx, queryRefs...)
+	if err != nil {
+		return fmt.Errorf("git release policy gate: verify remote refs on origin before release: %w", err)
+	}
+
+	remoteTagOID := remoteRefs[peeledTagRef]
+	if remoteTagOID == "" {
+		remoteTagOID = remoteRefs[tagRef]
+	}
+	if remoteTagOID != "" {
+		if remoteTagOID != localCommitOID {
+			return fmt.Errorf(
+				"git release policy gate blocked release for tag %q: remote tag %q on origin (%s) differs from local validated commit (%s); fetch and reconcile before releasing",
+				trimmedTag,
+				tagRef,
+				remoteTagOID,
+				localCommitOID,
+			)
+		}
+		return nil
+	}
+
+	if trimmedTarget == "" {
+		return fmt.Errorf(
+			"git release policy gate blocked release for tag %q: tag %q is not pushed to origin and no explicit target ref was provided; push the tag to origin or specify an explicit target ref",
+			trimmedTag,
+			tagRef,
+		)
+	}
+	if remoteBranchOID := remoteRefs[headRef]; remoteBranchOID != "" && remoteBranchOID != localCommitOID {
+		return fmt.Errorf(
+			"git release policy gate blocked release for tag %q: remote branch %q on origin (%s) differs from local validated commit (%s); push or fetch before releasing",
+			trimmedTag,
+			headRef,
+			remoteBranchOID,
+			localCommitOID,
+		)
+	}
+	return nil
 }
 
 func listGitTreeFiles(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, commitOID string) ([]string, error) {
@@ -191,26 +355,29 @@ func (s *gitTreeDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, b
 // suffix sibling exists (e.g. README.zh-CN.md -> README.md, docs/x.en.md -> docs/x.md).
 func bilingualRequiredBase(relPath string) (string, bool) {
 	slashed := filepath.ToSlash(relPath)
-	if slashed == "README.zh-CN.md" {
+	lower := strings.ToLower(slashed)
+	if lower == "readme.zh-cn.md" {
 		return "README.md", true
 	}
-	if !strings.HasPrefix(slashed, "docs/") {
+	if !strings.HasPrefix(lower, "docs/") {
 		return "", false
 	}
-	if strings.HasSuffix(slashed, ".zh-CN.md") {
-		return strings.TrimSuffix(slashed, ".zh-CN.md") + ".md", true
+	if strings.HasSuffix(lower, ".zh-cn.md") {
+		return slashed[:len(slashed)-len(".zh-CN.md")] + ".md", true
 	}
-	if strings.HasSuffix(slashed, ".en.md") {
-		return strings.TrimSuffix(slashed, ".en.md") + ".md", true
+	if strings.HasSuffix(lower, ".en.md") {
+		return slashed[:len(slashed)-len(".en.md")] + ".md", true
 	}
 	return "", false
 }
 
 func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, displayRef, commitOID string, treeFiles []string, eff effectiveGitCommitPolicy) error {
 	treeSet := make(map[string]struct{}, len(treeFiles))
+	lowerTreeMap := make(map[string]string, len(treeFiles))
 	var bilingualDocs []string
 	for _, f := range treeFiles {
 		treeSet[f] = struct{}{}
+		lowerTreeMap[strings.ToLower(f)] = f
 		//Why: Milestone contracts under docs/design/*.md are internal single-language specs
 		// governed by block_release_with_design_docs rather than bilingual user-facing docs.
 		if isBilingualMarkdownPath(f) && !isDesignDocPath(f) {
@@ -223,7 +390,7 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 		var missing []string
 		for _, f := range bilingualDocs {
 			if base, ok := bilingualRequiredBase(f); ok {
-				if _, exists := treeSet[base]; !exists {
+				if _, exists := lowerTreeMap[strings.ToLower(base)]; !exists {
 					missing = append(missing, fmt.Sprintf("%s (missing paired base %s)", f, base))
 				}
 			}
@@ -256,8 +423,8 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 			}
 			var existingSiblings []string
 			for _, sib := range bilingualSiblingCandidates(f) {
-				if _, ok := treeSet[sib]; ok {
-					existingSiblings = append(existingSiblings, sib)
+				if canonical, ok := lowerTreeMap[strings.ToLower(sib)]; ok {
+					existingSiblings = append(existingSiblings, canonical)
 				}
 			}
 			if len(existingSiblings) > 0 {
