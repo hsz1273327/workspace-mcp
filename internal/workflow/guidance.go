@@ -18,9 +18,6 @@ const (
 	// MaxDesignDocNameLen bounds individual docs/design/*.md filename length so
 	// adversarial filenames cannot bloat workflow_guidance responses.
 	MaxDesignDocNameLen = 128
-	// DefaultReviewLessonReminderInterval is the default number of diff/full
-	// review rounds on a branch between lesson-summary soft reminders.
-	DefaultReviewLessonReminderInterval = 4
 )
 
 // BranchPhase identifies the workflow lifecycle phase for a Git branch.

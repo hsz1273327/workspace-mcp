@@ -28,6 +28,7 @@ type InProcessBGOptions struct {
 	WorkDir              string
 	CommandLabel         string
 	WorkflowGuidance     string
+	WorkflowGuidanceFn   func() string
 	RuntimeMode          runtime.Mode
 	Timeout              time.Duration
 	ReadOnly             bool
@@ -180,6 +181,16 @@ func (m *Manager) StartInProcessBG(opts InProcessBGOptions) (*BGTaskInfo, error)
 	if err := commitBG(id, bt); err != nil {
 		cleanupOnFailure(BGStatusFailed)
 		return nil, err
+	}
+	//Why: Evaluate WorkflowGuidanceFn only after commitBG succeeds and before
+	// watchInProcessBGTask starts so failed admissions never mutate side-effecting
+	// counters and completion notifications always observe the resolved copy.
+	if opts.WorkflowGuidanceFn != nil {
+		if resolved := opts.WorkflowGuidanceFn(); resolved != "" {
+			bt.mu.Lock()
+			bt.info.WorkflowGuidance = resolved
+			bt.mu.Unlock()
+		}
 	}
 
 	snap := bt.snapshot()

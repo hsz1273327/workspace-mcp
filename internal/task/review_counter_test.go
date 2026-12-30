@@ -2,6 +2,8 @@ package task
 
 import (
 	"context"
+	"errors"
+	"os/exec"
 	"fmt"
 	"path/filepath"
 	"testing"
@@ -129,5 +131,51 @@ func TestGitWorkflowBranchDeleteResetsReviewRoundCounter(t *testing.T) {
 	}
 	if c, rem := mgr.RecordReviewRound(proj, "feature/temp-reset"); c != 1 || rem {
 		t.Fatalf("expected counter reset after branch_delete, got (%d, %v)", c, rem)
+	}
+}
+
+func TestWorkflowGuidanceFnNotEvaluatedOnFailedStart(t *testing.T) {
+	mgr, proj := newTestManagerWithReminder(t, true, 2)
+	// 1. Prepare failure must not invoke WorkflowGuidanceFn or advance counter.
+	_, err := mgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "rev",
+		Project:      proj,
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: prepare-fail",
+		WorkflowGuidanceFn: func() string {
+			mgr.RecordReviewRound(proj, "feature/fail-no-count")
+			return "should-not-run"
+		},
+		Prepare: func(context.Context) (*exec.Cmd, func(), error) {
+			return nil, nil, errors.New("simulated prepare failure")
+		},
+	})
+	if err == nil {
+		t.Fatal("expected StartExternalBG Prepare error")
+	}
+
+	// 2. Shutdown rejection (admission failure) must not invoke WorkflowGuidanceFn either.
+	mgr2, proj2 := newTestManagerWithReminder(t, true, 2)
+	mgr2.Shutdown()
+	_, err = mgr2.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "rev",
+		Project:      proj2,
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: shutdown-reject",
+		WorkflowGuidanceFn: func() string {
+			mgr2.RecordReviewRound(proj2, "feature/fail-no-count")
+			return "should-not-run"
+		},
+		Prepare: func(ctx context.Context) (*exec.Cmd, func(), error) {
+			return exec.CommandContext(ctx, "true"), nil, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected StartExternalBG rejection after shutdown")
+	}
+
+	// Next genuine round on feature/fail-no-count must still be round 1 (not 2 or 3).
+	if c, rem := mgr.RecordReviewRound(proj, "feature/fail-no-count"); c != 1 || rem {
+		t.Fatalf("expected counter unaffected by failed start, got (%d, %v)", c, rem)
 	}
 }

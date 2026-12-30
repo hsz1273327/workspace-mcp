@@ -59,7 +59,8 @@ type bgLaunchSpec struct {
 	RepoRoot         string
 	WorkDir          string
 	CommandLabel     string
-	WorkflowGuidance string
+	WorkflowGuidance   string
+	WorkflowGuidanceFn func() string
 	ReadOnly         bool
 	Timeout          time.Duration
 	DefaultTimeout   time.Duration
@@ -208,6 +209,16 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 	handedOff = true
 	if err := commitBG(id, bt); err != nil {
 		return nil, err
+	}
+	//Why: Evaluate WorkflowGuidanceFn only after commitBG succeeds and before
+	// watchBGTask starts so failed admissions/starts never mutate side-effecting
+	// counters and completion notifications always observe the resolved copy.
+	if spec.WorkflowGuidanceFn != nil {
+		if resolved := spec.WorkflowGuidanceFn(); resolved != "" {
+			bt.mu.Lock()
+			bt.info.WorkflowGuidance = resolved
+			bt.mu.Unlock()
+		}
 	}
 
 	snap := bt.snapshot()

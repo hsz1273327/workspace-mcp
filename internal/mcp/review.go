@@ -273,7 +273,7 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 		RepoRoot:             prepReview.RepoRoot,
 		WorkDir:              prepReview.ReviewWorkDir,
 		CommandLabel:         label,
-		WorkflowGuidance:     reviewModeGuidance(deps, prepReview),
+		WorkflowGuidanceFn:   func() string { return reviewModeGuidance(deps, prepReview) },
 		ReadOnly:             prepReview.Isolated,
 		AllowDuringRepoWrite: !prepReview.Isolated,
 		Timeout:              timeout,
@@ -349,7 +349,7 @@ func startSerialShardedReview(
 		RepoRoot:             base.RepoRoot,
 		WorkDir:              base.ReviewWorkDir,
 		CommandLabel:         label,
-		WorkflowGuidance:     reviewModeGuidance(deps, base),
+		WorkflowGuidanceFn:   func() string { return reviewModeGuidance(deps, base) },
 		ReadOnly:             base.Isolated,
 		AllowDuringRepoWrite: !base.Isolated,
 		//Why: Shard count is discovered asynchronously inside Run; clamp outer task
