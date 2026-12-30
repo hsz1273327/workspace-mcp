@@ -172,6 +172,38 @@ func FuzzIPClassification(f *testing.F) {
 		f.Add(s)
 	}
 
+	expectedBlocked := map[string]struct{}{
+		"169.254.169.254":        {},
+		"::ffff:169.254.169.254": {},
+		"100.100.100.200":        {},
+		"100.64.0.1":             {},
+		"168.63.129.16":          {},
+		"fd00:ec2::254":          {},
+		"fd00:ec2::23":           {},
+		"fd00:ec2::254%eth0":     {},
+		"fd20:ce::254":           {},
+		"fe80::1%eth0":           {},
+		"fec0::1":                {},
+		"0.0.0.0":                {},
+		"::":                     {},
+		"64:ff9b::a9fe:a9fe":     {},
+		"::ffff:0:a9fe:a9fe":     {},
+		"::169.254.169.254":      {},
+		"2002:a9fe:a9fe::1":      {},
+		"2001:0000:4136:e378:8000:63bf:3fff:fdd2": {},
+	}
+	expectedPrivate := map[string]struct{}{
+		"::1":                {},
+		"127.0.0.1":          {},
+		"::ffff:127.0.0.1":   {},
+		"10.0.0.1":           {},
+		"::ffff:10.0.0.1":    {},
+		"172.16.0.1":         {},
+		"192.168.1.1":        {},
+		"64:ff9b::0a00:0001": {},
+		"fd00:1234::1":       {},
+	}
+
 	f.Fuzz(func(t *testing.T, raw string) {
 		if IsLoopbackHost(raw) && !IsPrivateOrLocalHost(raw) {
 			t.Fatalf("IsLoopbackHost(%q)=true but IsPrivateOrLocalHost=false", raw)
@@ -184,6 +216,12 @@ func FuzzIPClassification(f *testing.F) {
 		priv := IsPrivateOrLoopbackIP(addr)
 		if blocked && priv {
 			t.Fatalf("IP %q classified as both blocked and private/loopback", raw)
+		}
+		if _, wantBlocked := expectedBlocked[raw]; wantBlocked && !blocked {
+			t.Fatalf("regression seed %q must be classified as blocked", raw)
+		}
+		if _, wantPriv := expectedPrivate[raw]; wantPriv && (!priv || blocked) {
+			t.Fatalf("regression seed %q must be classified as permitted private/loopback", raw)
 		}
 		norm := addr.Unmap().WithZone("")
 		if blocked != IsBlockedIP(norm) {

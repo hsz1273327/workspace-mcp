@@ -4,6 +4,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -134,7 +135,17 @@ func FuzzCanonicalDirRootAndPinnedTraversal(f *testing.F) {
 	if err := os.WriteFile(filepath.Join(sandbox, "file.txt"), []byte("x"), 0o644); err != nil {
 		f.Fatal(err)
 	}
-	_ = os.Symlink(outside, filepath.Join(sandbox, "escape"))
+	escapeLink := filepath.Join(sandbox, "escape")
+	hasEscapeSymlink := false
+	if symErr := os.Symlink(outside, escapeLink); symErr == nil {
+		fi, statErr := os.Lstat(escapeLink)
+		if statErr != nil || fi.Mode()&os.ModeSymlink == 0 {
+			f.Fatalf("expected symlink at %q, got fi=%v err=%v", escapeLink, fi, statErr)
+		}
+		hasEscapeSymlink = true
+	} else if runtime.GOOS != "windows" {
+		f.Fatalf("os.Symlink(%q, %q) failed: %v", outside, escapeLink, symErr)
+	}
 
 	canonicalRoot, err := CanonicalDirRoot(sandbox)
 	if err != nil {
@@ -148,9 +159,22 @@ func FuzzCanonicalDirRootAndPinnedTraversal(f *testing.F) {
 
 	for _, seed := range []string{
 		"", ".", "..", "valid", "valid/sub", "escape", "escape/sub",
-		"file.txt", ".git/hooks", "a/../b", "a/b.", "a/b ", "a\\b", "a\x00b", "/abs", "a//b",
+		"missing", "missing/sub", "file.txt", ".git/hooks", "a/../b",
+		"a/b.", "a/b ", "a\\b", "a\x00b", "/abs", "a//b",
 	} {
 		f.Add(seed)
+	}
+
+	preExistingDirs := map[string]struct{}{
+		"":          {},
+		".":         {},
+		"valid":     {},
+		"valid/sub": {},
+	}
+	preExistingTop := map[string]struct{}{
+		"valid":    {},
+		"escape":   {},
+		"file.txt": {},
 	}
 
 	f.Fuzz(func(t *testing.T, rel string) {
@@ -170,14 +194,30 @@ func FuzzCanonicalDirRootAndPinnedTraversal(f *testing.F) {
 		if sub, err := OpenPinnedSubdirNoCreate(baseRoot, rel); err == nil {
 			_ = sub.Close()
 			if rel != "" && rel != "." {
-				if _, pErr := ParseSafeRelSegments(rel, true); pErr != nil {
+				segs, pErr := ParseSafeRelSegments(rel, true)
+				if pErr != nil {
 					t.Fatalf("OpenPinnedSubdirNoCreate accepted invalid relDir %q: %v", rel, pErr)
+				}
+				normRel := strings.Join(segs, "/")
+				if _, existed := preExistingDirs[normRel]; !existed {
+					t.Fatalf("OpenPinnedSubdirNoCreate(%q) succeeded for non-existent directory (no-create invariant violated)", rel)
+				}
+			}
+		} else if segs, pErr := ParseSafeRelSegments(rel, true); pErr == nil {
+			//Why: Verify failed OpenPinnedSubdirNoCreate calls never create a new
+			// top-level entry under baseRoot (ENAMETOOLONG/ENOENT both confirm
+			// absence, whereas lstatErr == nil proves an unexpected entry exists).
+			if _, existed := preExistingTop[segs[0]]; !existed {
+				if _, lstatErr := baseRoot.Lstat(segs[0]); lstatErr == nil {
+					t.Fatalf("OpenPinnedSubdirNoCreate(%q) created unexpected entry %q", rel, segs[0])
 				}
 			}
 		}
-		if sub, err := OpenPinnedSubdirNoCreate(baseRoot, "escape/"+rel); err == nil {
-			_ = sub.Close()
-			t.Fatalf("OpenPinnedSubdirNoCreate traversed symlinked escape/%q", rel)
+		if hasEscapeSymlink {
+			if sub, err := OpenPinnedSubdirNoCreate(baseRoot, "escape/"+rel); err == nil {
+				_ = sub.Close()
+				t.Fatalf("OpenPinnedSubdirNoCreate traversed symlinked escape/%q", rel)
+			}
 		}
 	})
 }
