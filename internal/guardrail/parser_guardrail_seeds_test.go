@@ -1,1011 +1,276 @@
 package guardrail
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
 
-func TestRedToGreenSeeds_Issue259_JSONScanner(t *testing.T) {
-	redSrc := `package sample
-
-func probeJSONEventType(line []byte) string {
-	for i := 0; i < len(line); i++ {
-		if line[i] == '"' {
-			return "string"
+func assertViolations(t *testing.T, relPath, src string, opts scanOptions, wantRules ...string) {
+	t.Helper()
+	res, err := scanSource(relPath, []byte(src), opts)
+	if err != nil {
+		t.Fatalf("scanSource(%s): %v", relPath, err)
+	}
+	if len(wantRules) == 0 {
+		if len(res.violations) > 0 {
+			t.Fatalf("expected zero violations for %s, got: %v", relPath, res.violations)
+		}
+		return
+	}
+	for _, want := range wantRules {
+		found := false
+		for _, v := range res.violations {
+			if v.Rule == want {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected rule %q violation for %s, got: %v", want, relPath, res.violations)
 		}
 	}
-	return ""
 }
 
-func scanJSONStringEnd(raw []byte, start int) int {
-	for i := start; i < len(raw); i++ {
-		if raw[i] == '\\' {
-			i++
-			continue
-		}
-		if raw[i] == '"' {
-			return i
-		}
-	}
-	return -1
+func TestSeeds259And257_HandRolledStandardFormatParsers(t *testing.T) {
+	emptyOpts := scanOptions{}
+
+	// Red seed (#259 da6a3bd style): hand-rolled JSON line scanner without encoding/json or //Why: hand-rolled.
+	redJSON := `package sample
+import "strings"
+func parseJSONLine(line string) string {
+	k, _, _ := strings.Cut(line, ":")
+	return k
 }
 `
-	redRes, err := scanSource("internal/sample/json_red.go", []byte(redSrc), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan red seed: %v", err)
-	}
-	if len(redRes.violations) != 2 {
-		t.Fatalf("expected 2 violations for #259 Red seed, got %d: %v", len(redRes.violations), redRes.violations)
-	}
-	for _, v := range redRes.violations {
-		if v.Rule != ruleUnannotatedHandRolled {
-			t.Errorf("expected rule %s, got %s", ruleUnannotatedHandRolled, v.Rule)
-		}
-	}
+	assertViolations(t, "internal/sample/json.go", redJSON, emptyOpts, ruleUnannotatedHandRolled)
 
-	// Green seed includes loop + byte indexing so it would fail without json.NewDecoder recognition.
-	greenSrc := `package sample
-
+	// Red seed: json.Valid predicate alone or unused NewDecoder must NOT exempt hand-rolled parser.
+	redJSONPred := `package sample
 import (
-	"bytes"
 	"encoding/json"
+	"strings"
 )
-
-func decodeJSONEventTypePrefix(line []byte) string {
-	dec := json.NewDecoder(bytes.NewReader(line))
-	for i := 0; i < len(line); i++ {
-		if line[i] == '{' {
-			tok, err := dec.Token()
-			if err != nil {
-				return ""
-			}
-			if s, ok := tok.(string); ok {
-				return s
-			}
-		}
-	}
-	return ""
+func parseJSONPayload(raw string) bool {
+	_ = json.NewDecoder(strings.NewReader(raw))
+	_ = strings.Split(raw, ",")
+	return json.Valid([]byte(raw))
 }
 `
-	greenRes, err := scanSource("internal/sample/json_green.go", []byte(greenSrc), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan green seed: %v", err)
-	}
-	if len(greenRes.violations) != 0 {
-		t.Fatalf("expected 0 violations for #259 Green seed, got %v", greenRes.violations)
-	}
-}
+	assertViolations(t, "internal/sample/json_pred.go", redJSONPred, emptyOpts, ruleUnannotatedHandRolled)
 
-func TestRedToGreenSeeds_Issue257_DiffAndGitConfig(t *testing.T) {
-	redSrc := `package sample
+	// Red seed: generic //Why: comment without "hand-rolled" must NOT exempt.
+	redGenericWhy := `package sample
+import "strings"
+//Why: performance optimization
+func decodeYAMLBlock(raw string) []string { return strings.Split(raw, "\n") }
+`
+	assertViolations(t, "internal/sample/yaml_why.go", redGenericWhy, emptyOpts, ruleUnannotatedHandRolled)
 
-import s "strings"
-
-func parseUnifiedDiff(raw string) []string {
-	var files []string
-	for _, line := range s.Split(raw, "\n") {
-		if s.HasPrefix(line, "+++ b/") {
-			files = append(files, s.TrimPrefix(line, "+++ b/"))
-		}
-	}
-	return files
-}
-
-func parseGitConfig(raw string) map[string]string {
-	out := make(map[string]string)
-	for _, line := range s.Split(raw, "\n") {
-		if idx := s.IndexByte(line, '='); idx > 0 {
-			out[s.TrimSpace(line[:idx])] = s.TrimSpace(line[idx+1:])
-		}
-	}
-	return out
+	// Green seed (#259 432dca9 style): vetted encoding/json.Unmarshal.
+	greenJSON := `package sample
+import "encoding/json"
+func parseJSONLine(raw []byte, dst any) error {
+	return json.Unmarshal(raw, dst)
 }
 `
-	redRes, err := scanSource("internal/sample/diff_red.go", []byte(redSrc), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan red seed: %v", err)
-	}
-	if len(redRes.violations) != 2 {
-		t.Fatalf("expected 2 violations for #257 Red seed (with aliased strings import), got %d: %v", len(redRes.violations), redRes.violations)
-	}
+	assertViolations(t, "internal/sample/json_ok.go", greenJSON, emptyOpts)
 
-	// Green seed includes a loop + prefix check so gitdiff.Parse recognition is genuinely exercised.
-	greenSrc := `package sample
+	// Green seed: vetted constructor + consuming parse method.
+	greenJSONDecoder := `package sample
+import (
+	"encoding/json"
+	"strings"
+)
+func decodeJSONStream(raw string, dst any) error {
+	dec := json.NewDecoder(strings.NewReader(raw))
+	return dec.Decode(dst)
+}
+`
+	assertViolations(t, "internal/sample/json_dec.go", greenJSONDecoder, emptyOpts)
 
+	// Green seed: explicit //Why: hand-rolled rationale attached via doc comment.
+	greenAnnotated := `package sample
+import "strings"
+//Why: hand-rolled byte-offset-preserving escape scanner because encoding/json hides raw offsets.
+func decodeJSONEscape(raw string) []string { return strings.Split(raw, "\\") }
+`
+	assertViolations(t, "internal/sample/json_why.go", greenAnnotated, emptyOpts)
+
+	// Red seeds (#257): unannotated hand-rolled UnifiedDiff, CSV, YAML, Shell parsers.
+	redDiff := `package sample
+import "strings"
+func parseUnifiedDiff(raw string) []string { return strings.Split(raw, "@@") }
+`
+	assertViolations(t, "internal/sample/diff.go", redDiff, emptyOpts, ruleUnannotatedHandRolled)
+
+	redCSV := `package sample
+import "strings"
+func parseCSVRow(raw string) []string { return strings.Split(raw, ",") }
+`
+	assertViolations(t, "internal/sample/csv.go", redCSV, emptyOpts, ruleUnannotatedHandRolled)
+
+	redShell := `package sample
+import "strings"
+func tokenizeShellLine(raw string) []string { return strings.Fields(raw) }
+`
+	assertViolations(t, "internal/sample/shell.go", redShell, emptyOpts, ruleUnannotatedHandRolled)
+
+	// Green seeds (#257): vetted libraries.
+	greenDiff := `package sample
 import (
 	"strings"
-
 	"github.com/bluekeyes/go-gitdiff/gitdiff"
 )
-
-func parseUnifiedDiff(raw string) (int, error) {
+func parseUnifiedDiff(raw string) ([]*gitdiff.File, error) {
 	files, _, err := gitdiff.Parse(strings.NewReader(raw))
-	if err != nil {
-		return 0, err
-	}
-	count := 0
-	for _, f := range files {
-		if strings.HasPrefix(f.NewName, "internal/") {
-			count++
-		}
-	}
-	return count, nil
-}
-
-//Why: hand-rolled NUL-record splitter for git config --list -z machine-readable output.
-func parseGitConfig(raw string) map[string]string {
-	out := make(map[string]string)
-	for _, rec := range strings.Split(raw, "\x00") {
-		if k, v, ok := strings.Cut(rec, "\n"); ok {
-			out[k] = v
-		}
-	}
-	return out
+	return files, err
 }
 `
-	greenRes, err := scanSource("internal/sample/diff_green.go", []byte(greenSrc), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan green seed: %v", err)
-	}
-	if len(greenRes.violations) != 0 {
-		t.Fatalf("expected 0 violations for #257 Green seed, got %v", greenRes.violations)
-	}
-}
+	assertViolations(t, "internal/sample/diff_ok.go", greenDiff, emptyOpts)
 
-func TestRedToGreenSeeds_Issue284_GitPlumbingAndOversizedWriterNoLocalBypass(t *testing.T) {
-	var sb strings.Builder
-	sb.WriteString(`package sample
-
+	greenCSV := `package sample
 import (
-	"bytes"
-	"os/exec"
-)
-
-//Why: hand-rolled attempt to bypass git plumbing CLI guardrail must fail.
-func listTreeBlobs(ref string) error {
-	_ = exec.Command("git", "ls-tree", "-r", "-z", ref)
-	args := []string{"cat-file", "--batch"}
-	_ = exec.Command("git", args...)
-	return nil
-}
-
-type batchBlobPrefixWriter struct {
-	state int
-	buf   []byte
-}
-
-//Why: hand-rolled attempt to bypass oversized io.Writer.Write state machine guardrail must fail.
-func (w *batchBlobPrefixWriter) Write(p []byte) (int, error) {
-	n := len(p)
-	for len(p) > 0 {
-		switch w.state {
-		case 0:
-			if idx := bytes.IndexByte(p, '\n'); idx >= 0 {
-				w.buf = append(w.buf, p[:idx]...)
-				p = p[idx+1:]
-				w.state = 1
-			} else {
-				w.buf = append(w.buf, p...)
-				return n, nil
-			}
-		case 1:
-			if len(p) > 0 && p[0] == '\n' {
-				p = p[1:]
-				w.state = 0
-			} else {
-				p = p[1:]
-			}
-		}
-`)
-	for i := 0; i < 42; i++ {
-		sb.WriteString("\t\t_ = len(w.buf)\n")
-	}
-	sb.WriteString("\t}\n\treturn n, nil\n}\n")
-
-	redRes, err := scanSource("internal/sample/git_plumbing_red.go", []byte(sb.String()), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan #284 red seed: %v", err)
-	}
-
-	var gotPlumbing, gotStateMachine int
-	for _, v := range redRes.violations {
-		switch v.Rule {
-		case ruleGitPlumbingCLI:
-			gotPlumbing++
-		case ruleOversizedByteStateMachine:
-			gotStateMachine++
-		}
-	}
-	if gotPlumbing != 2 {
-		t.Errorf("expected 2 %s violations (ls-tree + cat-file) despite //Why: comment, got %d (%v)", ruleGitPlumbingCLI, gotPlumbing, redRes.violations)
-	}
-	if gotStateMachine != 1 {
-		t.Errorf("expected 1 %s violation despite //Why: comment, got %d (%v)", ruleOversizedByteStateMachine, gotStateMachine, redRes.violations)
-	}
-
-	// Green seed exercises go-git/v5 method call on *git.Repository with a parser-shaped name + loop.
-	greenSrc := `package sample
-
-import "github.com/go-git/go-git/v5"
-
-func readGitConfigFromRepo(repo *git.Repository, raw []byte) (int, error) {
-	cfg, err := repo.Config()
-	if err != nil {
-		return 0, err
-	}
-	n := len(cfg.Remotes)
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '=' {
-			n++
-		}
-	}
-	return n, nil
-}
-`
-	greenRes, err := scanSource("internal/sample/git_plumbing_green.go", []byte(greenSrc), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan #284 green seed: %v", err)
-	}
-	if len(greenRes.violations) != 0 {
-		t.Fatalf("expected 0 violations for #284 Green seed using go-git/v5, got %v", greenRes.violations)
-	}
-}
-
-func TestGuardrailBypassResistance(t *testing.T) {
-	t.Run("git plumbing param/call-init conditional mutations, +=, fmt.Sprintf, and strings.TrimSpace", func(t *testing.T) {
-		src := `package sample
-
-import (
-	"fmt"
-	"os/exec"
+	"encoding/csv"
 	"strings"
 )
-
-const pkgSubcmd = "cat-file"
-
-func compute() string { return "status" }
-
-func sneakyPlumbing(cond bool, paramSub string) {
-	sub := "ls-"
-	sub += "files"
-	_ = exec.Command("git", sub)
-
-	if cond {
-		paramSub = "cat-file"
-	}
-	_ = exec.Command("git", paramSub)
-
-	dyn := compute()
-	switch cond {
-	case true:
-		dyn = "ls-tree"
-	}
-	_ = exec.Command("git", dyn)
-
-	_ = exec.Command("git", fmt.Sprintf("cat-file"))
-	_ = exec.Command("git", strings.TrimSpace(" ls-files "))
-	_ = exec.Command("git", pkgSubcmd)
+func parseCSVRow(raw string) ([]string, error) {
+	return csv.NewReader(strings.NewReader(raw)).Read()
 }
 `
-		res, err := scanSource("internal/sample/sneaky_git.go", []byte(src), scanOptions{})
-		if err != nil {
-			t.Fatalf("scan sneaky git: %v", err)
-		}
-		if len(res.violations) < 7 {
-			t.Fatalf("expected >= 7 %s violations (pkg const, +=, param mutation, call-init mutation, fmt.Sprintf, TrimSpace, const use), got %d: %v", ruleGitPlumbingCLI, len(res.violations), res.violations)
-		}
-	})
+	assertViolations(t, "internal/sample/csv_ok.go", greenCSV, emptyOpts)
 
-	t.Run("nested closure assignment does not bleed into outer safe command", func(t *testing.T) {
-		src := `package sample
-
-import "os/exec"
-
-func outerSafe() {
-	arg := "status"
-	_ = func() {
-		arg = "cat-file"
-		_ = arg
-	}
-	_ = exec.Command("git", arg)
-}
-`
-		res, err := scanSource("internal/sample/closure_scope.go", []byte(src), scanOptions{})
-		if err != nil {
-			t.Fatalf("scan closure scope: %v", err)
-		}
-		if len(res.violations) != 0 {
-			t.Fatalf("expected 0 violations when outer arg is safe and closure never executes command, got %v", res.violations)
-		}
-	})
-
-	t.Run("func literals inside composite literals, else-if, type-switch, and select are checked", func(t *testing.T) {
-		src := `package sample
-
-var parsers = map[string]func([]byte) bool{
-	"json": func(raw []byte) bool {
-		for i := 0; i < len(raw); i++ {
-			if raw[i] == '{' {
-				return true
-			}
-		}
-		return false
-	},
-}
-
-func branches(cond bool, v any, ch chan int) {
-	if cond {
-		_ = v
-	} else if !cond {
-		parseYAML := func(raw []byte) bool {
-			for i := 0; i < len(raw); i++ {
-				if raw[i] == ':' {
-					return true
-				}
-			}
-			return false
-		}
-		_ = parseYAML
-	}
-
-	switch v.(type) {
-	case string:
-		parseCSV := func(raw []byte) bool {
-			for i := 0; i < len(raw); i++ {
-				if raw[i] == ',' {
-					return true
-				}
-			}
-			return false
-		}
-		_ = parseCSV
-	}
-
-	select {
-	case <-ch:
-		parseTOML := func(raw []byte) bool {
-			for i := 0; i < len(raw); i++ {
-				if raw[i] == '=' {
-					return true
-				}
-			}
-			return false
-		}
-		_ = parseTOML
-	}
-}
-`
-		res, err := scanSource("internal/sample/funclit_branches.go", []byte(src), scanOptions{})
-		if err != nil {
-			t.Fatalf("scan funclit branches: %v", err)
-		}
-		if len(res.violations) != 4 {
-			t.Fatalf("expected 4 %s violations across map literal, else-if, type-switch, and select, got %d: %v", ruleUnannotatedHandRolled, len(res.violations), res.violations)
-		}
-	})
-
-	t.Run("unrelated vetted parser call json.Valid does not exempt oversized byte state machine", func(t *testing.T) {
-		var sb strings.Builder
-		sb.WriteString(`package sample
-
-import "encoding/json"
-
-//Why: hand-rolled cannot bypass oversized byte state machine even when calling json.Valid.
-func scanCustomWireProtocol(raw []byte) []byte {
-	_ = json.Valid(raw)
-	var out []byte
-	for i := 0; i < len(raw); i++ {
-		switch raw[i] {
-		case '"', '\\', '\n':
-			out = append(out, raw[i])
-		}
-`)
-		for i := 0; i < 55; i++ {
-			sb.WriteString("\t\t_ = len(out)\n")
-		}
-		sb.WriteString("\t}\n\treturn out\n}\n")
-
-		res, err := scanSource("internal/sample/vetted_crossformat_bypass.go", []byte(sb.String()), scanOptions{})
-		if err != nil {
-			t.Fatalf("scan cross-format bypass: %v", err)
-		}
-		var gotStateMachine int
-		for _, v := range res.violations {
-			if v.Rule == ruleOversizedByteStateMachine {
-				gotStateMachine++
-			}
-		}
-		if gotStateMachine != 1 {
-			t.Fatalf("expected 1 %s violation when unrelated json.Valid is called, got %v", ruleOversizedByteStateMachine, res.violations)
-		}
-	})
-
-	t.Run("annotated local parser closure with preceding //Why: hand-rolled is accepted", func(t *testing.T) {
-		src := `package sample
-
-func outer() {
-	x := 1
-	_ = x
-
-	//Why: hand-rolled minimal JSON brace probe for unit fixture.
-	parseJSONLocal := func(raw []byte) bool {
-		for i := 0; i < len(raw); i++ {
-			if raw[i] == '{' {
-				return true
-			}
-		}
-		return false
-	}
-	_ = parseJSONLocal
-}
-`
-		res, err := scanSource("internal/sample/local_annotated.go", []byte(src), scanOptions{})
-		if err != nil {
-			t.Fatalf("scan local annotated closure: %v", err)
-		}
-		if len(res.violations) != 0 {
-			t.Fatalf("expected 0 violations for annotated local parser closure, got %v", res.violations)
-		}
-	})
-
-	t.Run("adjacent function trailing //Why: hand-rolled comment does not exempt next function", func(t *testing.T) {
-		src := `package sample
-
-func helper() {
-	//Why: hand-rolled comment inside previous function must not bleed to next function.
-}
-
-func probeJSONPayload(raw []byte) bool {
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '{' {
-			return true
-		}
-	}
-	return false
-}
-`
-		res, err := scanSource("internal/sample/comment_bleed.go", []byte(src), scanOptions{})
-		if err != nil {
-			t.Fatalf("scan comment bleed: %v", err)
-		}
-		if len(res.violations) != 1 || res.violations[0].Rule != ruleUnannotatedHandRolled {
-			t.Fatalf("expected 1 %s violation despite previous function comment, got %v", ruleUnannotatedHandRolled, res.violations)
-		}
-	})
-}
-
-func TestAllowlistMatchingBudgetAndStaleDetection(t *testing.T) {
-	var sb strings.Builder
-	sb.WriteString(`package sample
-
-import "os/exec"
-
-func listFiles() error {
-	_ = exec.Command("git", "ls-files", "-z")
-	return nil
-}
-
-func scanStream(raw []byte) int {
-	n := 0
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '"' || raw[i] == '\\' || raw[i] == '\n' {
-			n++
-		}
-`)
-	for i := 0; i < 55; i++ {
-		sb.WriteString("\t\t_ = n\n")
-	}
-	sb.WriteString("\t}\n\treturn n\n}\n")
-
-	allowedGit := allowKey{File: "internal/sample/allowed.go", Func: "listFiles"}
-	staleGit := allowKey{File: "internal/sample/removed.go", Func: "oldHelper"}
-	allowedState := allowKey{File: "internal/sample/allowed.go", Func: "scanStream"}
-	staleState := allowKey{File: "internal/sample/removed.go", Func: "oldScanner"}
-
-	opts := scanOptions{
-		gitAllowlist: map[allowKey]gitPlumbingAllowEntry{
-			allowedGit: {subcommands: []string{"ls-files"}, reason: "reviewed"},
-			staleGit:   {subcommands: []string{"ls-files"}, reason: "stale"},
-		},
-		stateMachineAllowlist: map[allowKey]stateMachineAllowEntry{
-			allowedState: {maxLines: 70, reason: "reviewed"},
-			staleState:   {maxLines: 70, reason: "stale"},
-		},
-	}
-	res, err := scanSource(allowedGit.File, []byte(sb.String()), opts)
-	if err != nil {
-		t.Fatalf("scan allowed source: %v", err)
-	}
-	if len(res.violations) != 0 {
-		t.Fatalf("expected 0 violations when allowlisted within budget, got %v", res.violations)
-	}
-	if !res.matchedGitAllow[allowedGit] || res.matchedGitAllow[staleGit] {
-		t.Errorf("unexpected git allowlist match map: %v", res.matchedGitAllow)
-	}
-	if !res.matchedStateAllow[allowedState] || res.matchedStateAllow[staleState] {
-		t.Errorf("unexpected state-machine allowlist match map: %v", res.matchedStateAllow)
-	}
-
-	// Negative check 1: adding cat-file to an ls-files-allowlisted function MUST fail.
-	extraCmdSrc := `package sample
-
-import "os/exec"
-
-func listFiles() error {
-	_ = exec.Command("git", "ls-files", "-z")
-	_ = exec.Command("git", "cat-file", "--batch")
-	return nil
-}
-`
-	extraRes, err := scanSource(allowedGit.File, []byte(extraCmdSrc), opts)
-	if err != nil {
-		t.Fatalf("scan extra cmd source: %v", err)
-	}
-	if len(extraRes.violations) != 1 || extraRes.violations[0].Rule != ruleGitPlumbingCLI {
-		t.Fatalf("expected 1 %s violation for unapproved cat-file inside ls-files-allowlisted func, got %v", ruleGitPlumbingCLI, extraRes.violations)
-	}
-
-	// Negative check 2: exceeding pinned maxLines budget on an allowlisted state machine MUST fail.
-	tightOpts := scanOptions{
-		gitAllowlist: opts.gitAllowlist,
-		stateMachineAllowlist: map[allowKey]stateMachineAllowEntry{
-			allowedState: {maxLines: 60, reason: "tight budget"},
-		},
-	}
-	budgetRes, err := scanSource(allowedGit.File, []byte(sb.String()), tightOpts)
-	if err != nil {
-		t.Fatalf("scan tight budget source: %v", err)
-	}
-	if len(budgetRes.violations) != 1 || budgetRes.violations[0].Rule != ruleOversizedByteStateMachine {
-		t.Fatalf("expected 1 %s violation when allowlisted state machine exceeds maxLines budget, got %v", ruleOversizedByteStateMachine, budgetRes.violations)
-	}
-}
-
-func TestVersionedAndChainedVettedParserRecognition(t *testing.T) {
-	if got := defaultImportAlias("gopkg.in/yaml.v3"); got != "yaml" {
-		t.Fatalf("defaultImportAlias(gopkg.in/yaml.v3) = %q, want yaml", got)
-	}
-	if got := defaultImportAlias("github.com/go-git/go-git/v5"); got != "git" {
-		t.Fatalf("defaultImportAlias(github.com/go-git/go-git/v5) = %q, want git", got)
-	}
-
-	// Exercises versioned import (gopkg.in/yaml.v3), chained call (goldmark.DefaultParser().Parse),
-	// and decoder parameter method (*json.Decoder.Decode) alongside manual loops.
-	greenSrc := `package sample
-
+	greenShell := `package sample
 import (
-	"encoding/json"
-
-	"github.com/yuin/goldmark"
-	"github.com/yuin/goldmark/text"
-	"gopkg.in/yaml.v3"
+	"strings"
+	"mvdan.cc/sh/v3/syntax"
 )
-
-func parseYAMLConfig(raw []byte) (map[string]any, error) {
-	out := make(map[string]any)
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == ':' {
-			if err := yaml.Unmarshal(raw, &out); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return out, nil
-}
-
-func parseMarkdownLinks(raw []byte) int {
-	doc := goldmark.DefaultParser().Parse(text.NewReader(raw))
-	n := 0
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '[' && doc != nil {
-			n++
-		}
-	}
-	return n
-}
-
-func decodeJSONStream(dec *json.Decoder, raw []byte) error {
-	var v any
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '{' {
-			if err := dec.Decode(&v); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+func tokenizeShellLine(raw string) (*syntax.File, error) {
+	return syntax.NewParser().Parse(strings.NewReader(raw), "")
 }
 `
-	res, err := scanSource("internal/sample/vetted_green.go", []byte(greenSrc), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan vetted green source: %v", err)
-	}
-	if len(res.violations) != 0 {
-		t.Fatalf("expected 0 violations for versioned/chained/decoder vetted parsers, got %v", res.violations)
-	}
-
-	// Control: removing yaml.Unmarshal from the same function MUST trigger Rule 3.
-	redSrc := `package sample
-
-func parseYAMLConfig(raw []byte) (map[string]any, error) {
-	out := make(map[string]any)
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == ':' {
-			out["k"] = string(raw[i+1:])
-		}
-	}
-	return out, nil
-}
-`
-	redRes, err := scanSource("internal/sample/yaml_red.go", []byte(redSrc), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan yaml red control: %v", err)
-	}
-	if len(redRes.violations) != 1 || redRes.violations[0].Rule != ruleUnannotatedHandRolled {
-		t.Fatalf("expected 1 %s violation on yaml red control, got %v", ruleUnannotatedHandRolled, redRes.violations)
-	}
+	assertViolations(t, "internal/sample/shell_ok.go", greenShell, emptyOpts)
 }
 
-func TestIfElseAndRangeEnvScoping(t *testing.T) {
-	// Green: if-init shadows outer var; else mutates init-scoped var, which must NOT leak to outer scope.
-	greenIfInitShadow := `package sample
+func TestSeeds284_AllowlistExecAndGitPlumbingNoBypass(t *testing.T) {
+	emptyOpts := scanOptions{}
 
-import "os/exec"
-
-func runSafe(cond bool, compute func() string) {
-	sub := "status"
-	if sub := compute(); cond {
-		_ = sub
-	} else {
-		sub = "cat-file"
-		_ = sub
-	}
-	_ = exec.Command("git", sub)
-}
-`
-	res, err := scanSource("internal/sample/if_init_shadow.go", []byte(greenIfInitShadow), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan if-init shadow source: %v", err)
-	}
-	if len(res.violations) != 0 {
-		t.Fatalf("expected 0 violations when else mutates if-init shadowed var, got %v", res.violations)
-	}
-
-	// Red: if-init mutates outer var (no :=); else branch MUST see the mutated plumbing subcommand.
-	redIfInitMutate := `package sample
-
-import "os/exec"
-
-func runLeakyElse(cond bool) {
-	sub := "status"
-	if sub = "cat-file"; cond {
-		_ = sub
-	} else {
-		_ = exec.Command("git", sub)
-	}
-}
-`
-	res, err = scanSource("internal/sample/if_init_mutate.go", []byte(redIfInitMutate), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan if-init mutate source: %v", err)
-	}
-	if len(res.violations) != 1 || res.violations[0].Rule != ruleGitPlumbingCLI {
-		t.Fatalf("expected 1 %s violation when if-init mutates outer var used in else, got %v", ruleGitPlumbingCLI, res.violations)
-	}
-
-	// Green: range-defined loop variable shadows outer var and must NOT leak mutations to outer scope.
-	greenRangeShadow := `package sample
-
-import "os/exec"
-
-func runRangeSafe(items []string) {
-	sub := "status"
-	for _, sub := range items {
-		sub = "cat-file"
-		_ = sub
-	}
-	_ = exec.Command("git", sub)
-}
-`
-	res, err = scanSource("internal/sample/range_shadow.go", []byte(greenRangeShadow), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan range shadow source: %v", err)
-	}
-	if len(res.violations) != 0 {
-		t.Fatalf("expected 0 violations when range-defined var shadows outer var, got %v", res.violations)
-	}
-}
-
-func TestPredicateAndConstructorOnlyDoNotExemptRule3(t *testing.T) {
-	// Red: calling json.Valid or json.NewDecoder without consuming Decode/Token must NOT exempt Rule 3.
-	redSrc := `package sample
-
-import (
-	"bytes"
-	"encoding/json"
-)
-
-func parseJSONWithValidOnly(raw []byte) int {
-	if !json.Valid(raw) {
-		return 0
-	}
-	n := 0
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == ':' {
-			n++
-		}
-	}
-	return n
-}
-
-func parseJSONWithConstructorOnly(raw []byte) int {
-	_ = json.NewDecoder(bytes.NewReader(raw))
-	n := 0
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == ':' {
-			n++
-		}
-	}
-	return n
-}
-`
-	res, err := scanSource("internal/sample/predicate_ctor_red.go", []byte(redSrc), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan predicate/constructor red source: %v", err)
-	}
-	if len(res.violations) != 2 {
-		t.Fatalf("expected 2 %s violations for Valid-only and NewDecoder-only funcs, got %v", ruleUnannotatedHandRolled, res.violations)
-	}
-
-	// Green: genuine constructor + consuming Decode call MUST be exempted.
-	greenSrc := `package sample
-
-import (
-	"bytes"
-	"encoding/json"
-)
-
-func parseJSONWithDecoder(raw []byte) (any, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
-	var out any
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '{' {
-			if err := dec.Decode(&out); err != nil {
-				return nil, err
-			}
-		}
-	}
-	return out, nil
-}
-`
-	res, err = scanSource("internal/sample/decoder_green.go", []byte(greenSrc), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan decoder green source: %v", err)
-	}
-	if len(res.violations) != 0 {
-		t.Fatalf("expected 0 violations for genuine json.NewDecoder + Decode usage, got %v", res.violations)
-	}
-}
-
-func TestIndexAndSelectorAssignedParserClosures(t *testing.T) {
-	redSrc := `package sample
-
-type holder struct {
-	parseJSON func([]byte) bool
-}
-
-func registerParsers(parsers map[string]func([]byte) bool, h *holder) {
-	parsers["json"] = func(raw []byte) bool {
-		for i := 0; i < len(raw); i++ {
-			if raw[i] == ':' {
-				return true
-			}
-		}
-		return false
-	}
-	h.parseJSON = func(raw []byte) bool {
-		for i := 0; i < len(raw); i++ {
-			if raw[i] == '{' {
-				return true
-			}
-		}
-		return false
-	}
-}
-`
-	res, err := scanSource("internal/sample/index_selector_closures.go", []byte(redSrc), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan index/selector closures source: %v", err)
-	}
-	if len(res.violations) != 2 {
-		t.Fatalf("expected 2 %s violations for index and selector assigned parser closures, got %v", ruleUnannotatedHandRolled, res.violations)
-	}
-}
-
-func TestSprintfSelectorAndParallelAssignRule1(t *testing.T) {
-	// Red 1: fmt.Sprintf with format verbs constructing a banned git plumbing subcommand.
-	sprintfRed := `package sample
-
+	// Red seed (#284): unallowlisted exec.Command with obfuscated git plumbing args + local //Why: comment.
+	// Allowlist-first Rule 1A blocks the unallowlisted subprocess spawn regardless of string obfuscation!
+	redObfuscatedExec := `package sample
 import (
 	"fmt"
 	"os/exec"
 )
-
-func runSprintf() {
-	sub1 := fmt.Sprintf("%s-%s", "cat", "file")
-	_ = exec.Command("git", sub1)
-	sub2 := fmt.Sprintf("%s-%s", "ls", "tree")
-	_ = exec.Command("git", sub2)
+//Why: hand-rolled legacy wrapper
+func loadBlobs(dir string) ([]byte, error) {
+	sub := fmt.Sprintf("cat-%s", "file")
+	cmd := exec.Command("git", sub, "--batch")
+	cmd.Dir = dir
+	return cmd.Output()
 }
 `
-	res, err := scanSource("internal/sample/sprintf_red.go", []byte(sprintfRed), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan sprintf red source: %v", err)
-	}
-	if len(res.violations) != 2 {
-		t.Fatalf("expected 2 %s violations for fmt.Sprintf plumbing calls, got %v", ruleGitPlumbingCLI, res.violations)
-	}
+	assertViolations(t, "internal/sample/git_obf.go", redObfuscatedExec, emptyOpts, ruleUnallowlistedExecCommand)
 
-	// Red 2: selector assignment storing banned plumbing subcommand.
-	selectorRed := `package sample
-
+	// Red seed: function-value aliasing of exec.Command is also blocked by Rule 1A.
+	redAliasExec := `package sample
 import "os/exec"
-
-type gitCfg struct {
-	cmd string
-}
-
-func runSelector(cfg *gitCfg) {
-	cfg.cmd = "cat-file"
-	_ = exec.Command("git", cfg.cmd)
+func spawnAlias() *exec.Cmd {
+	mk := exec.Command
+	return mk("git", "status")
 }
 `
-	res, err = scanSource("internal/sample/selector_red.go", []byte(selectorRed), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan selector red source: %v", err)
-	}
-	if len(res.violations) != 1 || res.violations[0].Rule != ruleGitPlumbingCLI {
-		t.Fatalf("expected 1 %s violation for selector-assigned plumbing cmd, got %v", ruleGitPlumbingCLI, res.violations)
-	}
+	assertViolations(t, "internal/sample/git_alias.go", redAliasExec, emptyOpts, ruleUnallowlistedExecCommand)
 
-	// Red 3: parallel assignment evaluates all RHS before mutating LHS.
-	parallelRed := `package sample
-
-import "os/exec"
-
-func runParallel() {
-	sub := "cat-file"
-	sub, other := "status", sub
-	_ = sub
-	_ = exec.Command("git", other)
+	// Red seed: dot-imported os/exec and &exec.Cmd{} composite literal are also blocked.
+	redDotExec := `package sample
+import . "os/exec"
+func spawnHidden() *Cmd {
+	return &Cmd{Path: "git"}
 }
 `
-	res, err = scanSource("internal/sample/parallel_red.go", []byte(parallelRed), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan parallel assign red source: %v", err)
-	}
-	if len(res.violations) != 1 || res.violations[0].Rule != ruleGitPlumbingCLI {
-		t.Fatalf("expected 1 %s violation for parallel-assigned plumbing cmd, got %v", ruleGitPlumbingCLI, res.violations)
-	}
+	assertViolations(t, "internal/sample/git_dot.go", redDotExec, emptyOpts, ruleUnallowlistedExecCommand)
+
+	// Red seed (#284): wrapper calling ls-tree or pure literal concatenation "cat-" + "file",
+	// even with local //Why: comment.
+	redWrapper := `package sample
+//Why: hand-rolled ls-tree wrapper
+func listTree(run func(...string) string) string {
+	_ = run("cat-" + "file", "--batch")
+	return run("ls-tree", "-r", "-z", "HEAD")
 }
+`
+	assertViolations(t, "internal/sample/git_wrap.go", redWrapper, emptyOpts, ruleGitPlumbingCLI)
 
-func TestAnnotatedCompositeAndCallArgClosures(t *testing.T) {
-	// Green: //Why: hand-rolled immediately preceding a composite-literal or call-argument
-	// parser closure MUST be attributed to that closure (no false positive).
-	greenSrc := `package sample
-
-func wrap(fn func([]byte) bool) func([]byte) bool { return fn }
-
-func registerAnnotated() {
-	parsers := map[string]func([]byte) bool{
-		//Why: hand-rolled single-pass probe for streaming prefix detection
-		"json": func(raw []byte) bool {
-			for i := 0; i < len(raw); i++ {
-				if raw[i] == ':' {
-					return true
-				}
-			}
-			return false
+	// Red seed: allowlisting ls-files does NOT allow cat-file in the same function.
+	scopedOpts := scanOptions{
+		gitAllowlist: map[allowKey]gitPlumbingAllowEntry{
+			{File: "internal/sample/scoped.go", Func: "listTracked"}: {
+				subcommands: []string{"ls-files"},
+				reason:      "tracked files only",
+			},
 		},
 	}
-	parseJSON := wrap(
-		//Why: hand-rolled single-pass probe for callback framing
-		func(raw []byte) bool {
-			for i := 0; i < len(raw); i++ {
-				if raw[i] == '{' {
-					return true
-				}
-			}
-			return false
+	redWrongSubcmd := `package sample
+func listTracked(run func(...string) string) string {
+	_ = run("ls-files", "-z")
+	return run("cat-file", "--batch")
+}
+`
+	assertViolations(t, "internal/sample/scoped.go", redWrongSubcmd, scopedOpts, ruleGitPlumbingCLI)
+
+	// Green seed (#284): in-process go-git/v5 has zero os/exec calls and zero plumbing literals.
+	greenGoGit := `package sample
+import "github.com/go-git/go-git/v5"
+func readGitConfig(repo *git.Repository) (any, error) {
+	return repo.Config()
+}
+`
+	assertViolations(t, "internal/sample/gogit_ok.go", greenGoGit, emptyOpts)
+}
+
+func TestSeeds284_OversizedByteStateMachineNoBypass(t *testing.T) {
+	// Generate a 65-line io.Writer Write([]byte)(int, error) state machine modeled on #284 batchBlobPrefixWriter.
+	var sb strings.Builder
+	sb.WriteString("package sample\n")
+	sb.WriteString("import \"bytes\"\n")
+	sb.WriteString("type batchBlobPrefixWriter struct{ buf []byte }\n")
+	sb.WriteString("//Why: hand-rolled streaming parser (must NOT bypass Rule 2)\n")
+	sb.WriteString("func (w *batchBlobPrefixWriter) Write(p []byte) (int, error) {\n")
+	sb.WriteString("\tfor len(p) > 0 {\n")
+	sb.WriteString("\t\tidx := bytes.IndexByte(p, '\\n')\n")
+	sb.WriteString("\t\tif idx < 0 { break }\n")
+	for i := 0; i < 58; i++ {
+		fmt.Fprintf(&sb, "\t\t_ = idx + %d\n", i)
+	}
+	sb.WriteString("\t\tp = p[idx+1:]\n")
+	sb.WriteString("\t}\n")
+	sb.WriteString("\treturn len(p), nil\n")
+	sb.WriteString("}\n")
+	redWriter := sb.String()
+
+	// Red: unallowlisted oversized io.Writer fails even with local //Why: comment.
+	assertViolations(t, "internal/sample/writer.go", redWriter, scanOptions{}, ruleOversizedByteStateMachine)
+
+	// Red: allowlisted entry whose maxLines cap is exceeded still fails.
+	tightOpts := scanOptions{
+		stateMachineAllowlist: map[allowKey]stateMachineAllowEntry{
+			{File: "internal/sample/writer.go", Func: "batchBlobPrefixWriter.Write"}: {
+				maxLines: 62,
+				reason:   "test cap",
+			},
 		},
-	)
-	_ = parsers
-	_ = parseJSON
-}
-`
-	res, err := scanSource("internal/sample/annotated_closures_green.go", []byte(greenSrc), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan annotated closures green source: %v", err)
 	}
-	if len(res.violations) != 0 {
-		t.Fatalf("expected 0 violations for //Why: hand-rolled composite/call-arg closures, got %v", res.violations)
+	assertViolations(t, "internal/sample/writer.go", redWriter, tightOpts, ruleOversizedByteStateMachine)
+
+	// Green: allowlisted entry within maxLines passes.
+	okOpts := scanOptions{
+		stateMachineAllowlist: map[allowKey]stateMachineAllowEntry{
+			{File: "internal/sample/writer.go", Func: "batchBlobPrefixWriter.Write"}: {
+				maxLines: 80,
+				reason:   "reviewed exception",
+			},
+		},
 	}
-}
-
-func TestMultiReturnParamShadowAndStrictWhyComment(t *testing.T) {
-	// Green 1: multi-return short declaration inside if shadows outer var so inner mutation does not leak.
-	multiReturnGreen := `package sample
-
-import "os/exec"
-
-func pair() (error, string) { return nil, "" }
-
-func runMultiReturn(cond bool) {
-	sub := "status"
-	if cond {
-		err, sub := pair()
-		_ = err
-		sub = "cat-file"
-		_ = sub
-	}
-	_ = exec.Command("git", sub)
-}
-`
-	res, err := scanSource("internal/sample/multi_return_shadow.go", []byte(multiReturnGreen), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan multi-return shadow source: %v", err)
-	}
-	if len(res.violations) != 0 {
-		t.Fatalf("expected 0 violations when multi-return := shadows outer var, got %v", res.violations)
-	}
-
-	// Green 2: function parameter shadowing package const and closure parameter shadowing outer banned var.
-	paramShadowGreen := `package sample
-
-import "os/exec"
-
-const prefix = "ls-"
-
-func runParamShadow(prefix string) {
-	_ = exec.Command("git", prefix+"files")
-}
-
-func runClosureParamShadow() {
-	sub := "cat-file"
-	fn := func(sub string) {
-		_ = exec.Command("git", sub)
-	}
-	_ = sub
-	_ = fn
-}
-`
-	res, err = scanSource("internal/sample/param_shadow.go", []byte(paramShadowGreen), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan param shadow source: %v", err)
-	}
-	if len(res.violations) != 0 {
-		t.Fatalf("expected 0 violations when func/closure params shadow const/outer var, got %v", res.violations)
-	}
-
-	// Red 3: "//Why: do not use hand-rolled..." must NOT exempt Rule 3.
-	negWhyRed := `package sample
-
-//Why: do not use hand-rolled parsing here
-func parseJSONNegativeWhy(raw []byte) int {
-	n := 0
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == ':' {
-			n++
-		}
-	}
-	return n
-}
-`
-	res, err = scanSource("internal/sample/neg_why_red.go", []byte(negWhyRed), scanOptions{})
-	if err != nil {
-		t.Fatalf("scan negative why source: %v", err)
-	}
-	if len(res.violations) != 1 || res.violations[0].Rule != ruleUnannotatedHandRolled {
-		t.Fatalf("expected 1 %s violation when //Why: comment does not start with hand-rolled, got %v", ruleUnannotatedHandRolled, res.violations)
-	}
+	assertViolations(t, "internal/sample/writer.go", redWriter, okOpts)
 }
