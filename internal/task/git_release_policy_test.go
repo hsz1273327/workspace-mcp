@@ -221,12 +221,20 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		mustStageGit(t, repoDir, "add", "docs/design/v0.7.0-next.md")
 		mustStageGit(t, repoDir, "commit", "-m", "next milestone design")
 
-		// Local-only repo (no origin): clean local tag v0.6.0 passes.
+		// Local-only repo (no origin): tag_create (tag == "") on clean commit passes.
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			cleanOID, "", env, enabledPolicy, nil,
+		); err != nil {
+			t.Fatalf("expected local tag_create on clean commit without origin to pass, got %v", err)
+		}
+
+		// Local-only repo (no origin): create_release (tag != "") MUST fail closed.
 		if _, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
 			"", "v0.6.0", env, enabledPolicy, nil,
-		); err != nil {
-			t.Fatalf("expected clean local tag v0.6.0 to pass, got %v", err)
+		); err == nil || !strings.Contains(err.Error(), "origin remote is not configured") {
+			t.Fatalf("expected fail-closed missing origin error for create_release, got %v", err)
 		}
 
 		// Unknown local tag without explicit target MUST fail closed.
@@ -369,8 +377,8 @@ func TestManagerReleasePolicyIntegration(t *testing.T) {
 		t.Fatalf("expected create_release dry_run to be blocked by retired design doc, got %v", err)
 	}
 
-	// 3. Remove retired design doc -> tag_create and create_release dry_run pass,
-	// and create_release dry_run does NOT fail when a repo write lock is held concurrently.
+	// 3. Remove retired design doc -> local tag_create passes; create_release dry_run
+	// does NOT contend on the repo write lock and fails closed when origin is not configured.
 	mustStageGit(t, repoDir, "rm", "docs/design/retired.md")
 	mustStageGit(t, repoDir, "commit", "-m", "remove retired design doc")
 
@@ -392,8 +400,8 @@ func TestManagerReleasePolicyIntegration(t *testing.T) {
 	defer releaseWrite()
 
 	releaseReq.Target = ""
-	relRes, err := mgr.RunForgeWorkflow(context.Background(), releaseReq)
-	if err != nil || !relRes.DryRun || relRes.RenderedBody == "" {
-		t.Fatalf("expected create_release dry_run to succeed even while repo write lock is held, got res=%+v err=%v", relRes, err)
+	_, err = mgr.RunForgeWorkflow(context.Background(), releaseReq)
+	if err == nil || !strings.Contains(err.Error(), "origin remote is not configured") {
+		t.Fatalf("expected create_release dry_run to bypass write lock and fail closed on missing origin, got err=%v", err)
 	}
 }

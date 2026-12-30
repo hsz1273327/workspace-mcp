@@ -70,15 +70,6 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 		return "", err
 	}
 
-	//Why: For forge create_release (tag != ""), gh/tea publish against remote refs on origin.
-	// Verify remote tag/branch alignment when origin is configured so a stale local ref cannot
-	// pass validation while the remote forge publishes an unvalidated commit tree.
-	if strings.TrimSpace(tag) != "" {
-		if err := verifyRemoteReleaseAlignment(ctx, repoRoot, resolvedDir, cmdEnv, targetRef, tag, commitOID, lsRemoteFn); err != nil {
-			return "", err
-		}
-	}
-
 	treeFiles, err := listGitTreeFiles(ctx, repoRoot, resolvedDir, cmdEnv, commitOID)
 	if err != nil {
 		return "", fmt.Errorf("git release policy gate: inspect target tree %q (%s): %w", displayRef, commitOID, err)
@@ -108,6 +99,15 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 	// 2. Full-tree bilingual documentation parity and top-of-file switcher link gate.
 	if eff.requireBilingualParity || eff.checkBilingualLinks {
 		if err := checkReleaseBilingualDocs(ctx, repoRoot, resolvedDir, cmdEnv, displayRef, commitOID, treeFiles, eff); err != nil {
+			return "", err
+		}
+	}
+
+	//Why: Run remote alignment after fast local tree checks so dirty trees fail without
+	// network round-trips, while forge create_release (tag != "") still fails closed if
+	// origin is missing or remote refs diverge from the validated local commit OID.
+	if strings.TrimSpace(tag) != "" {
+		if err := verifyRemoteReleaseAlignment(ctx, repoRoot, resolvedDir, cmdEnv, targetRef, tag, commitOID, lsRemoteFn); err != nil {
 			return "", err
 		}
 	}
@@ -237,22 +237,21 @@ func parseGitLsRemoteOutput(out string) map[string]string {
 func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, targetRef, tag, localCommitOID string, lsRemoteFn remoteRefResolverFunc) error {
 	trimmedTag := strings.TrimSpace(tag)
 	trimmedTarget := strings.TrimSpace(targetRef)
-	if lsRemoteFn == nil {
-		hasOrigin, err := hasOriginRemote(ctx, repoRoot, resolvedDir, cmdEnv)
-		if err != nil {
-			return fmt.Errorf("git release policy gate: %w", err)
-		}
-		if !hasOrigin {
-			return nil
-		}
-		return fmt.Errorf("git release policy gate: remote ref verifier unavailable for origin")
-	}
 	hasOrigin, err := hasOriginRemote(ctx, repoRoot, resolvedDir, cmdEnv)
 	if err != nil {
 		return fmt.Errorf("git release policy gate: %w", err)
 	}
+	//Why: create_release publishes to a remote forge via --repo <slug> even when the local
+	// clone has no origin remote; skipping remote verification would fail open and allow
+	// releasing against an already-existing dirty remote tag.
 	if !hasOrigin {
-		return nil
+		return fmt.Errorf(
+			"git release policy gate blocked release for tag %q: origin remote is not configured, cannot verify remote tag/branch alignment before forge release",
+			trimmedTag,
+		)
+	}
+	if lsRemoteFn == nil {
+		return fmt.Errorf("git release policy gate: remote ref verifier unavailable for origin")
 	}
 
 	tagRef := "refs/tags/" + trimmedTag
