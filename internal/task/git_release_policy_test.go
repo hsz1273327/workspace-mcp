@@ -47,8 +47,8 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 			context.Background(), repoDir, repoDir, "github.com/org/repo",
 			"HEAD", "", env, enabledPolicy, nil,
 		)
-		if err != nil || oid == "" {
-			t.Fatalf("expected clean release tree to pass with commit OID, got oid=%q err=%v", oid, err)
+		if err != nil || !oid.PolicyEnabled() || oid.CommitOID() == "" || oid.RemoteVerified() {
+			t.Fatalf("expected clean release tree to pass with commit OID, got target=%+v err=%v", oid, err)
 		}
 	})
 
@@ -320,8 +320,8 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
 			"master", "v0.7.0", env, docsDisabledPolicy, alignedBranchRemote,
 		)
-		if err != nil || pinnedOID != headOID {
-			t.Fatalf("expected aligned explicit target branch to pass and pin OID %s, got oid=%q err=%v", headOID, pinnedOID, err)
+		if err != nil || !pinnedOID.PolicyEnabled() || !pinnedOID.RemoteVerified() || pinnedOID.CommitOID() != headOID {
+			t.Fatalf("expected aligned explicit target branch to pass and pin OID %s, got target=%+v err=%v", headOID, pinnedOID, err)
 		}
 
 		// 5. Explicit target branch with new tag: diverged remote branch blocks release.
@@ -347,8 +347,8 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if oid, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
 			"refs/heads/master", "v0.7.0", env, docsDisabledPolicy, alignedBranchRemote,
-		); err != nil || oid != headOID {
-			t.Fatalf("expected fully-qualified target refs/heads/master to pass, got oid=%q err=%v", oid, err)
+		); err != nil || !oid.RemoteVerified() || oid.CommitOID() != headOID {
+			t.Fatalf("expected fully-qualified target refs/heads/master to pass, got target=%+v err=%v", oid, err)
 		}
 
 		// 5d. Commit SHA target: passes when published on origin, fails closed when absent.
@@ -360,8 +360,8 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if oid, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
 			headOID, "v0.7.0", env, docsDisabledPolicy, commitMatchRemote,
-		); err != nil || oid != headOID {
-			t.Fatalf("expected published commit SHA target to pass, got oid=%q err=%v", oid, err)
+		); err != nil || !oid.RemoteVerified() || oid.CommitOID() != headOID {
+			t.Fatalf("expected published commit SHA target to pass, got target=%+v err=%v", oid, err)
 		}
 		if !strings.Contains(strings.Join(queriedCommitRefs, ","), "refs/heads/*") {
 			t.Fatalf("expected commit SHA target to query remote branch/tag namespaces, got %v", queriedCommitRefs)
@@ -383,8 +383,8 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if oid, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
 			"v0.6.0", "v0.6.1", env, enabledPolicy, syncedTagTargetRemote,
-		); err != nil || oid != cleanOID {
-			t.Fatalf("expected aligned tag target v0.6.0 to pass, got oid=%q err=%v", oid, err)
+		); err != nil || !oid.RemoteVerified() || oid.CommitOID() != cleanOID {
+			t.Fatalf("expected aligned tag target v0.6.0 to pass, got target=%+v err=%v", oid, err)
 		}
 		if !strings.Contains(strings.Join(queriedTagTargetRefs, ","), "refs/tags/v0.6.0^{}") {
 			t.Fatalf("expected tag target to query refs/tags/v0.6.0^{}, got %v", queriedTagTargetRefs)
@@ -420,8 +420,8 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if oid, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
 			"HEAD", "v0.6.1", env, enabledPolicy, detachedMatchRemote,
-		); err != nil || oid != cleanOID {
-			t.Fatalf("expected detached HEAD target matching published remote commit to pass, got oid=%q err=%v", oid, err)
+		); err != nil || !oid.RemoteVerified() || oid.CommitOID() != cleanOID {
+			t.Fatalf("expected detached HEAD target matching published remote commit to pass, got target=%+v err=%v", oid, err)
 		}
 		if _, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
@@ -1147,5 +1147,38 @@ func TestGoGitDocSourcesHonorContextCancellation(t *testing.T) {
 	}
 	if err := checkReleaseBilingualDocs(ctx, repoDir, repoDir, cmdEnv, "HEAD", headOID, treeFiles, treeOIDs, eff); !errors.Is(err, context.Canceled) {
 		t.Fatalf("expected context.Canceled from checkReleaseBilingualDocs, got %v", err)
+	}
+}
+
+func TestValidatedReleaseTarget_Helpers(t *testing.T) {
+	disabled := ValidatedReleaseTarget{}
+	if disabled.PolicyEnabled() || disabled.CommitOID() != "" || disabled.RemoteVerified() {
+		t.Fatalf("zero ValidatedReleaseTarget must report disabled: %+v", disabled)
+	}
+	if got := disabled.ResolveForgeTarget(" master "); got != "master" {
+		t.Fatalf("disabled ResolveForgeTarget = %q, want master", got)
+	}
+
+	enabled := ValidatedReleaseTarget{
+		policyEnabled:  true,
+		commitOID:      "0123456789abcdef0123456789abcdef01234567",
+		remoteVerified: true,
+	}
+	if !enabled.PolicyEnabled() || !enabled.RemoteVerified() || enabled.CommitOID() != "0123456789abcdef0123456789abcdef01234567" {
+		t.Fatalf("unexpected enabled getters: %+v", enabled)
+	}
+	if got := enabled.ResolveForgeTarget("master"); got != enabled.CommitOID() {
+		t.Fatalf("enabled ResolveForgeTarget(master) = %q, want %q", got, enabled.CommitOID())
+	}
+	if got := enabled.ResolveForgeTarget(""); got != "" {
+		t.Fatalf("enabled ResolveForgeTarget(empty) = %q, want empty", got)
+	}
+
+	// pinGitTagCreateTarget replaces explicit ref or appends when implicit HEAD.
+	if got := pinGitTagCreateTarget([]string{"tag", "-a", "v1.0.0", "-m", "msg"}, "", enabled.CommitOID()); len(got) != 6 || got[5] != enabled.CommitOID() {
+		t.Fatalf("pinGitTagCreateTarget(implicit HEAD) = %v", got)
+	}
+	if got := pinGitTagCreateTarget([]string{"tag", "v1.0.0", "master"}, "master", enabled.CommitOID()); len(got) != 3 || got[2] != enabled.CommitOID() {
+		t.Fatalf("pinGitTagCreateTarget(explicit ref) = %v", got)
 	}
 }

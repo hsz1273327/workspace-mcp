@@ -361,6 +361,7 @@ func resolveGitCommentPrefix(ctx context.Context, repoRoot, resolvedDir string, 
 		if resolvedDir != "" && resolvedDir != repoRoot {
 			args = append(args, "-c", "safe.directory="+resolvedDir)
 		}
+		//Why: Mirror `git commit` effective comment-char resolution (non-security commit-message stripping); cmdEnv already strips ambient repo env.
 		args = append(args, "config", "--get", key)
 		cmd := exec.Command("git", args...)
 		cmd.Dir = repoRoot

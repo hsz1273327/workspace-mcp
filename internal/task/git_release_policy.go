@@ -21,6 +21,46 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
+// ValidatedReleaseTarget is an immutable proof value returned by evaluateGitReleasePolicy.
+// Unexported fields ensure callers cannot forge a validated target without running the
+// control-plane release policy gate; consumers pin execution targets to CommitOID() when
+// PolicyEnabled() is true instead of passing raw caller-supplied refs downstream.
+type ValidatedReleaseTarget struct {
+	policyEnabled  bool
+	commitOID      string
+	remoteVerified bool
+}
+
+// PolicyEnabled reports whether the control-plane release policy gate was active for the repo.
+func (t ValidatedReleaseTarget) PolicyEnabled() bool { return t.policyEnabled }
+
+// CommitOID returns the validated immutable commit OID pinned by the release policy gate
+// (empty when PolicyEnabled() is false).
+func (t ValidatedReleaseTarget) CommitOID() string { return t.commitOID }
+
+// RemoteVerified reports whether origin remote alignment was verified against CommitOID().
+func (t ValidatedReleaseTarget) RemoteVerified() bool { return t.remoteVerified }
+
+// ResolveForgeTarget returns the target argument for forge release creation: when the policy
+// gate ran and the caller supplied a non-empty target ref, it pins the target to the validated
+// immutable CommitOID(); otherwise it preserves the trimmed caller target.
+func (t ValidatedReleaseTarget) ResolveForgeTarget(callerTarget string) string {
+	trimmed := strings.TrimSpace(callerTarget)
+	if trimmed != "" && t.policyEnabled && t.commitOID != "" {
+		return t.commitOID
+	}
+	return trimmed
+}
+
+func pinGitTagCreateTarget(args []string, callerRef, commitOID string) []string {
+	pinned := append([]string(nil), args...)
+	if strings.TrimSpace(callerRef) != "" && len(pinned) > 0 {
+		pinned[len(pinned)-1] = commitOID
+		return pinned
+	}
+	return append(pinned, commitOID)
+}
+
 type remoteRefResolverFunc func(ctx context.Context, refs ...string) (map[string]string, error)
 
 var (
@@ -36,9 +76,9 @@ func isDesignDocPath(relPath string) bool {
 
 // evaluateGitReleasePolicy enforces control-plane release/tag guardrails across all
 // managed repositories before `git_workflow(action="tag_create")` and
-// `forge_workflow(action="create_release")`. Returns the validated immutable commit OID
-// (or empty string when the policy is disabled).
-func (m *Manager) evaluateGitReleasePolicy(ctx context.Context, repoRoot, resolvedDir, project, targetRef, tag string) (string, error) {
+// `forge_workflow(action="create_release")`. Returns a typed immutable ValidatedReleaseTarget
+// proof value (zero value with PolicyEnabled()==false when the policy is disabled).
+func (m *Manager) evaluateGitReleasePolicy(ctx context.Context, repoRoot, resolvedDir, project, targetRef, tag string) (ValidatedReleaseTarget, error) {
 	cmdEnv := security.SetEnvPairs(
 		security.StripAmbientGitRepoEnv(m.output.FilterEnv(os.Environ())),
 		security.SafeGitEnvPairs(),
@@ -99,21 +139,21 @@ func execGitLsRemoteBounded(ctx context.Context, resolvedDir string, finalArgs, 
 	return parseGitLsRemoteOutput(stdoutBuf.buf.String()), nil
 }
 
-func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir, project, targetRef, tag string, cmdEnv []string, policy GitCommitPolicy, lsRemoteFn remoteRefResolverFunc) (string, error) {
+func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir, project, targetRef, tag string, cmdEnv []string, policy GitCommitPolicy, lsRemoteFn remoteRefResolverFunc) (ValidatedReleaseTarget, error) {
 	eff := resolveEffectiveGitCommitPolicy(policy, project)
 	if !eff.enabled {
-		return "", nil
+		return ValidatedReleaseTarget{}, nil
 	}
 
 	//Why: Guard against nested-repository work_dir bypass where resolvedDir points to a
 	// subdirectory with its own .git while repoRoot is the outer repository.
 	if err := ensureSameGitTopLevel(ctx, repoRoot, resolvedDir, cmdEnv); err != nil {
-		return "", fmt.Errorf("git release policy gate: %w", err)
+		return ValidatedReleaseTarget{}, fmt.Errorf("git release policy gate: %w", err)
 	}
 
 	displayRef, commitOID, err := resolveReleaseCommitOID(ctx, repoRoot, resolvedDir, cmdEnv, targetRef, tag)
 	if err != nil {
-		return "", err
+		return ValidatedReleaseTarget{}, err
 	}
 
 	//Why: Even when all three document-specific flags are disabled via per-project override,
@@ -122,7 +162,7 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 	if eff.blockReleaseWithDesignDocs || eff.requireBilingualParity || eff.checkBilingualLinks {
 		treeFiles, treeOIDs, err := listGitTreeFiles(ctx, repoRoot, resolvedDir, cmdEnv, commitOID)
 		if err != nil {
-			return "", fmt.Errorf("git release policy gate: inspect target tree %q (%s): %w", displayRef, commitOID, err)
+			return ValidatedReleaseTarget{}, fmt.Errorf("git release policy gate: inspect target tree %q (%s): %w", displayRef, commitOID, err)
 		}
 
 		// 1. Retired docs/design/*.md cleanup gate at tag/release time.
@@ -138,7 +178,7 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 			}
 			if len(leftover) > 0 {
 				sort.Strings(leftover)
-				return "", fmt.Errorf(
+				return ValidatedReleaseTarget{}, fmt.Errorf(
 					"git release policy gate blocked release/tag for ref %q: retired design docs still present (%s); archive and remove docs/design/*.md during review/ closure before tagging or releasing",
 					displayRef,
 					strings.Join(leftover, ", "),
@@ -149,7 +189,7 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 		// 2. Full-tree bilingual documentation parity and top-of-file switcher link gate.
 		if eff.requireBilingualParity || eff.checkBilingualLinks {
 			if err := checkReleaseBilingualDocs(ctx, repoRoot, resolvedDir, cmdEnv, displayRef, commitOID, treeFiles, treeOIDs, eff); err != nil {
-				return "", err
+				return ValidatedReleaseTarget{}, err
 			}
 		}
 	}
@@ -157,12 +197,18 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 	//Why: Run remote alignment after fast local tree checks so dirty trees fail without
 	// network round-trips, while forge create_release (tag != "") still fails closed if
 	// origin is missing or remote refs diverge from the validated local commit OID.
+	remoteVerified := false
 	if strings.TrimSpace(tag) != "" {
 		if err := verifyRemoteReleaseAlignment(ctx, repoRoot, resolvedDir, cmdEnv, targetRef, tag, commitOID, lsRemoteFn); err != nil {
-			return "", err
+			return ValidatedReleaseTarget{}, err
 		}
+		remoteVerified = true
 	}
-	return commitOID, nil
+	return ValidatedReleaseTarget{
+		policyEnabled:  true,
+		commitOID:      commitOID,
+		remoteVerified: remoteVerified,
+	}, nil
 }
 
 // validateReleaseRefSyntax rejects revspec metacharacters (such as HEAD:docs subtree

@@ -43,8 +43,9 @@ Review checklist & output format:
 2. Audit for anti-patterns (blocklists instead of structural allowlists for untrusted inputs; unannotated hand-rolled standard-format parsers or unmotivated micro-opts bypassing stdlib/stable libraries; multi-format compatibility pre-parsers over standard libraries; scattered boolean flags for complex shared-resource lifecycles instead of explicit state machines).
 3. ` + reviewScopeBoundaryRule + `
 4. Relocated code boundary: when ` + "`## Relocated / Unchanged Code Blocks`" + ` lists a **same-package exact move**, do not raise it as a new PR surface Blocker/Medium unless call chains, exports, or boundary conditions changed; **cross-package moves** and ` + "`## Go Symbol-Level Secondary Diffs`" + ` (moved + modified) remain under full review.
-5. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
-6. Respond concisely using this exact structure:
+5. ` + reviewPolicyGateBoundaryRule + `
+6. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+7. Respond concisely using this exact structure:
    - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
    - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
    - **Anti-Patterns**: list any matches from the anti-pattern checklist with file/symbol and suggested refactor, or ` + "`None`" + `

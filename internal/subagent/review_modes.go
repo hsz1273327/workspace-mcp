@@ -31,6 +31,10 @@ const (
 // churn while surfacing newly added or narrowed boundary comments in Summary for human review.
 const reviewScopeBoundaryRule = "Honor explicit, clearly reasoned inline rationale and scope-boundary comments (`Why:`, `Non-goal:`, `Security boundary:`, in the target language's native comment syntax such as `//`, `#`, `--`, or `<!-- -->`) declaring intentional trade-offs, non-goals, or threat-model boundaries: omit those declared non-goals from `Blocker`/`Medium` findings (never suppress genuine bugs, data races, or violations of the stated boundary itself), and briefly note any newly added or narrowed boundary comments in `Summary` for human confirmation."
 
+// reviewPolicyGateBoundaryRule instructs built-in reviewers to audit policy/authz/release
+// gates for checked-vs-executed parity, fail-closed defaults, and paired allow/deny tests.
+const reviewPolicyGateBoundaryRule = "Policy-gate & security-boundary invariants: when reviewing policy/authz/release gates, verify (a) checked object == executed object (immutable commit OID / resolved canonical target, outer repo root, repo-local `--local` git config, remote alignment), (b) no fail-open early `return nil` when sub-flags are disabled or prerequisites are missing, and (c) paired allow + deny tests for every new gate branch."
+
 // DefaultSecurityReviewPrompt is the built-in prompt template for mode="security" reviews.
 const DefaultSecurityReviewPrompt = `You are an independent, read-only senior application security reviewer running inside the target repository.
 Focus strictly on exploitable security vulnerabilities and boundary violations across the target scope using your read-only tools (read, grep, find, ls).
@@ -39,8 +43,9 @@ Review checklist & output format:
 1. Prioritize authentication/authorization bypasses, blocklist-based input/path/URL filtering where structural allowlists are required, command/SQL/template injection, path traversal and symlink/TOCTOU races, secret/credential leakage, SSRF/open redirects, unsafe subprocess environment or argument handling, resource exhaustion/DoS, and weak cryptographic/timing/bound checks.
 2. Explicitly suppress pure style, formatting, naming, documentation phrasing, and non-security diagnostic Nits. Only report findings with a concrete security impact or defense-in-depth weakness.
 3. ` + reviewScopeBoundaryRule + `
-4. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
-5. Respond concisely using this exact structure:
+4. ` + reviewPolicyGateBoundaryRule + `
+5. Do not fabricate file paths, line numbers, or symbols; verify every finding by reading the actual files.
+6. Respond concisely using this exact structure:
    - **Verdict**: ` + "`APPROVE`" + `, ` + "`REQUEST_CHANGES`" + `, or ` + "`COMMENT`" + `
    - **Findings**: grouped under ` + "`Blocker`" + `, ` + "`Medium`" + `, and ` + "`Nit`" + ` (include file path, symbol/line, attack vector/root cause, and concrete fix; state ` + "`None`" + ` if a tier is empty)
    - **Summary**: 2-3 sentences summarizing security posture, exploitability, and remaining risk areas.`

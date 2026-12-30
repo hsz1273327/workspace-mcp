@@ -470,7 +470,7 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 	// evaluateGitReleasePolicy is strictly read-only and pins an immutable commit OID, so
 	// we intentionally do not acquire a local repo write lock across dry_run or remote forge calls.
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
-	validatedOID, err := m.evaluateGitReleasePolicy(ctx, repoRoot, resolvedDir, project, tgt, tag)
+	validatedTarget, err := m.evaluateGitReleasePolicy(ctx, repoRoot, resolvedDir, project, tgt, tag)
 	if err != nil {
 		return nil, err
 	}
@@ -489,12 +489,9 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 	}
 	var cli string
 	var args []string
-	releaseTarget := tgt
-	if releaseTarget != "" && validatedOID != "" {
-		//Why: Pin --target to the exact validated commit OID so a concurrent remote branch
-		// push cannot cause the forge to publish an unvalidated tree.
-		releaseTarget = validatedOID
-	}
+	//Why: Pin --target to the exact validated commit OID from ValidatedReleaseTarget so a
+	// concurrent remote branch push cannot cause the forge to publish an unvalidated tree.
+	releaseTarget := validatedTarget.ResolveForgeTarget(tgt)
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
 		args = []string{"release", "create", tag, "--repo", slug, "--title", title, "--notes", notes}
