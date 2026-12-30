@@ -213,7 +213,7 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 		}
 		checkOversizedByteStateMachineFunc(fset, target, key, imports, opts.stateMachineAllowlist, &res)
 		checkUnannotatedHandRolledFunc(fset, file, target, key, imports, &res)
-		checkNestedFuncLits(fset, file, fn.Body, slashPath, funcName, imports, opts, &res)
+		checkNestedFuncLitsInBlock(fset, file, fn.Body, slashPath, funcName, imports, opts, &res)
 		prevDeclEndLine = fset.Position(fn.End()).Line
 	}
 	return res, nil
@@ -283,8 +283,43 @@ func exprBaseIdent(expr ast.Expr) string {
 	}
 }
 
-func collectPackageStringBindings(file *ast.File) map[string]string {
-	bindings := make(map[string]string)
+// stringEnv tracks the conservative set of static string values an identifier may hold
+// at the current program point (supporting branch/loop mutation propagation).
+type stringEnv map[string][]string
+
+func cloneStringEnv(src stringEnv) stringEnv {
+	dst := make(stringEnv, len(src)+4)
+	for k, vals := range src {
+		cp := make([]string, len(vals))
+		copy(cp, vals)
+		dst[k] = cp
+	}
+	return dst
+}
+
+func mergeStringSet(existing, added []string) []string {
+	if len(added) == 0 {
+		return existing
+	}
+	seen := make(map[string]bool, len(existing)+len(added))
+	out := make([]string, 0, len(existing)+len(added))
+	for _, v := range existing {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	for _, v := range added {
+		if !seen[v] {
+			seen[v] = true
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func collectPackageStringBindings(file *ast.File) stringEnv {
+	bindings := make(stringEnv)
 	for _, decl := range file.Decls {
 		gd, ok := decl.(*ast.GenDecl)
 		if !ok || (gd.Tok != token.CONST && gd.Tok != token.VAR) {
@@ -297,8 +332,8 @@ func collectPackageStringBindings(file *ast.File) map[string]string {
 			}
 			for i, name := range vs.Names {
 				if i < len(vs.Values) {
-					if val, ok := evalStaticString(vs.Values[i], bindings, 0); ok {
-						bindings[name.Name] = val
+					if vals := evalStaticStrings(vs.Values[i], bindings, 0); len(vals) > 0 {
+						bindings[name.Name] = vals
 					}
 				}
 			}
@@ -307,48 +342,48 @@ func collectPackageStringBindings(file *ast.File) map[string]string {
 	return bindings
 }
 
-func cloneStringEnv(src map[string]string) map[string]string {
-	dst := make(map[string]string, len(src)+4)
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
-}
-
-// Why: Fold string literal concatenation (e.g. "ls-" + "files") and simple local/package
-// const/var string bindings so banned git plumbing subcommands cannot evade detection
-// via string splitting or variable indirection.
-func evalStaticString(expr ast.Expr, bindings map[string]string, depth int) (string, bool) {
+// Why: Fold string literal concatenation (e.g. "ls-" + "files") and conservatively expand
+// possible string values across branch/loop assignments so banned git plumbing subcommands
+// cannot evade detection via string splitting, variable indirection, or conditional mutation.
+func evalStaticStrings(expr ast.Expr, bindings stringEnv, depth int) []string {
 	if expr == nil || depth > 8 {
-		return "", false
+		return nil
 	}
 	switch e := expr.(type) {
 	case *ast.BasicLit:
 		if e.Kind != token.STRING {
-			return "", false
+			return nil
 		}
 		val, err := strconv.Unquote(e.Value)
 		if err != nil {
-			return "", false
+			return nil
 		}
-		return val, true
+		return []string{val}
 	case *ast.ParenExpr:
-		return evalStaticString(e.X, bindings, depth+1)
+		return evalStaticStrings(e.X, bindings, depth+1)
 	case *ast.Ident:
-		val, ok := bindings[e.Name]
-		return val, ok
+		return bindings[e.Name]
 	case *ast.BinaryExpr:
 		if e.Op != token.ADD {
-			return "", false
+			return nil
 		}
-		left, okL := evalStaticString(e.X, bindings, depth+1)
-		right, okR := evalStaticString(e.Y, bindings, depth+1)
-		if !okL || !okR {
-			return "", false
+		lefts := evalStaticStrings(e.X, bindings, depth+1)
+		rights := evalStaticStrings(e.Y, bindings, depth+1)
+		if len(lefts) == 0 || len(rights) == 0 {
+			return nil
 		}
-		return left + right, true
+		var out []string
+		for _, l := range lefts {
+			for _, r := range rights {
+				if len(out) >= 16 {
+					return out
+				}
+				out = mergeStringSet(out, []string{l + r})
+			}
+		}
+		return out
 	default:
-		return "", false
+		return nil
 	}
 }
 
@@ -357,7 +392,7 @@ func checkPackageDecls(
 	file *ast.File,
 	slashPath string,
 	imports map[string]string,
-	pkgStrings map[string]string,
+	pkgStrings stringEnv,
 	opts scanOptions,
 	res *scanResult,
 ) {
@@ -373,46 +408,134 @@ func checkPackageDecls(
 			if !ok {
 				continue
 			}
+			doc := vs.Doc
+			if doc == nil {
+				doc = gd.Doc
+			}
 			for i, name := range vs.Names {
 				if i >= len(vs.Values) {
 					continue
 				}
 				key := allowKey{File: slashPath, Func: gd.Tok.String() + " " + name.Name}
 				valExpr := vs.Values[i]
-				if val, ok := evalStaticString(valExpr, pkgStrings, 0); ok {
-					if _, banned := bannedGitPlumbingSubcommands[val]; banned {
-						recordGitPlumbingHits(key, []gitPlumbingHit{{line: fset.Position(valExpr.Pos()).Line, cmd: val}}, opts.gitAllowlist, res)
+				if vals := evalStaticStrings(valExpr, pkgStrings, 0); len(vals) > 0 {
+					var directHits []gitPlumbingHit
+					for _, val := range vals {
+						if _, banned := bannedGitPlumbingSubcommands[val]; banned {
+							directHits = append(directHits, gitPlumbingHit{line: fset.Position(valExpr.Pos()).Line, cmd: val})
+						}
+					}
+					if len(directHits) > 0 {
+						recordGitPlumbingHits(key, directHits, opts.gitAllowlist, res)
 						continue
 					}
 				}
 				checkGitPlumbingRule(fset, valExpr, key, imports, pkgStrings, opts.gitAllowlist, res)
-
-				if lit, ok := valExpr.(*ast.FuncLit); ok && lit.Body != nil {
-					doc := vs.Doc
-					if doc == nil {
-						doc = gd.Doc
-					}
-					target := funcTarget{
-						name:            name.Name,
-						funcType:        lit.Type,
-						body:            lit.Body,
-						doc:             doc,
-						startPos:        gd.Pos(),
-						prevDeclEndLine: prevEndLine,
-					}
-					checkOversizedByteStateMachineFunc(fset, target, key, imports, opts.stateMachineAllowlist, res)
-					checkUnannotatedHandRolledFunc(fset, file, target, key, imports, res)
-					checkNestedFuncLits(fset, file, lit.Body, slashPath, key.Func, imports, opts, res)
-				}
+				//Why: Inspect every FuncLit anywhere inside package-level initializers (including
+				// map/struct/slice composite literals and call arguments), not only direct RHS FuncLits.
+				checkFuncLitsInExpr(fset, file, valExpr, slashPath, key.Func, name.Name, doc, gd.Pos(), prevEndLine, imports, opts, res)
 			}
 		}
 		prevEndLine = fset.Position(gd.End()).Line
 	}
 }
 
-// Why: Check function literals inside functions (e.g. local parser closures or long
-// inline state machines) so moving a parser into a closure cannot bypass Rules 2 & 3.
-func checkNestedFuncLits(
+func checkFuncLitsInExpr(
+	fset *token.FileSet,
+	file *ast.File,
+	expr ast.Expr,
+	slashPath string,
+	outerScope string,
+	enclosingName string,
+	doc *ast.CommentGroup,
+	declStartPos token.Pos,
+	prevEndLine int,
+	imports map[string]string,
+	opts scanOptions,
+	res *scanResult,
+) {
+	if expr == nil {
+		return
+	}
+	switch e := expr.(type) {
+	case *ast.FuncLit:
+		if e.Body == nil {
+			return
+		}
+		line := fset.Position(e.Pos()).Line
+		keyFunc := outerScope
+		if enclosingName != "" && !strings.HasSuffix(outerScope, enclosingName) {
+			keyFunc = outerScope + "." + enclosingName
+		} else if enclosingName == "" {
+			keyFunc = fmt.Sprintf("%s.funcLit@L%d", outerScope, line)
+		}
+		startPos := declStartPos
+		if !startPos.IsValid() {
+			startPos = e.Pos()
+		}
+		key := allowKey{File: slashPath, Func: keyFunc}
+		target := funcTarget{
+			name:            enclosingName,
+			funcType:        e.Type,
+			body:            e.Body,
+			doc:             doc,
+			startPos:        startPos,
+			prevDeclEndLine: prevEndLine,
+		}
+		checkOversizedByteStateMachineFunc(fset, target, key, imports, opts.stateMachineAllowlist, res)
+		if enclosingName != "" {
+			checkUnannotatedHandRolledFunc(fset, file, target, key, imports, res)
+		}
+		checkNestedFuncLitsInBlock(fset, file, e.Body, slashPath, keyFunc, imports, opts, res)
+	case *ast.CompositeLit:
+		for _, elt := range e.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				keyHint := compositeKeyHint(kv.Key)
+				combined := combineNameHint(enclosingName, keyHint)
+				checkFuncLitsInExpr(fset, file, kv.Value, slashPath, outerScope, combined, nil, kv.Pos(), fset.Position(kv.Pos()).Line-1, imports, opts, res)
+			} else {
+				checkFuncLitsInExpr(fset, file, elt, slashPath, outerScope, enclosingName, nil, elt.Pos(), fset.Position(elt.Pos()).Line-1, imports, opts, res)
+			}
+		}
+	case *ast.CallExpr:
+		checkFuncLitsInExpr(fset, file, e.Fun, slashPath, outerScope, enclosingName, nil, token.NoPos, prevEndLine, imports, opts, res)
+		for _, arg := range e.Args {
+			checkFuncLitsInExpr(fset, file, arg, slashPath, outerScope, enclosingName, nil, arg.Pos(), fset.Position(arg.Pos()).Line-1, imports, opts, res)
+		}
+	case *ast.ParenExpr:
+		checkFuncLitsInExpr(fset, file, e.X, slashPath, outerScope, enclosingName, doc, declStartPos, prevEndLine, imports, opts, res)
+	case *ast.UnaryExpr:
+		checkFuncLitsInExpr(fset, file, e.X, slashPath, outerScope, enclosingName, doc, declStartPos, prevEndLine, imports, opts, res)
+	}
+}
+
+func compositeKeyHint(key ast.Expr) string {
+	switch k := key.(type) {
+	case *ast.Ident:
+		return k.Name
+	case *ast.BasicLit:
+		if k.Kind == token.STRING {
+			if v, err := strconv.Unquote(k.Value); err == nil {
+				return v
+			}
+		}
+	}
+	return ""
+}
+
+func combineNameHint(base, suffix string) string {
+	if base == "" {
+		return suffix
+	}
+	if suffix == "" {
+		return base
+	}
+	return base + "_" + suffix
+}
+
+// Why: Walk statements sequentially inside each block so local parser closures inherit the
+// exact preceding statement's end line for //Why: hand-rolled comment attribution.
+func checkNestedFuncLitsInBlock(
 	fset *token.FileSet,
 	file *ast.File,
 	body *ast.BlockStmt,
@@ -422,54 +545,64 @@ func checkNestedFuncLits(
 	opts scanOptions,
 	res *scanResult,
 ) {
-	namedLits := make(map[*ast.FuncLit]string)
-	ast.Inspect(body, func(n ast.Node) bool {
-		switch stmt := n.(type) {
+	if body == nil {
+		return
+	}
+	prevEndLine := fset.Position(body.Lbrace).Line
+	for _, stmt := range body.List {
+		switch st := stmt.(type) {
 		case *ast.AssignStmt:
-			for i, lhs := range stmt.Lhs {
-				if ident, ok := lhs.(*ast.Ident); ok && i < len(stmt.Rhs) {
-					if lit, ok := stmt.Rhs[i].(*ast.FuncLit); ok {
-						namedLits[lit] = ident.Name
+			for i, rhs := range st.Rhs {
+				nameHint := ""
+				if i < len(st.Lhs) {
+					if ident, ok := st.Lhs[i].(*ast.Ident); ok {
+						nameHint = ident.Name
+					}
+				}
+				checkFuncLitsInExpr(fset, file, rhs, slashPath, outerName, nameHint, nil, st.Pos(), prevEndLine, imports, opts, res)
+			}
+		case *ast.DeclStmt:
+			if gd, ok := st.Decl.(*ast.GenDecl); ok {
+				for _, spec := range gd.Specs {
+					if vs, ok := spec.(*ast.ValueSpec); ok {
+						for i, val := range vs.Values {
+							nameHint := ""
+							if i < len(vs.Names) {
+								nameHint = vs.Names[i].Name
+							}
+							checkFuncLitsInExpr(fset, file, val, slashPath, outerName, nameHint, vs.Doc, st.Pos(), prevEndLine, imports, opts, res)
+						}
 					}
 				}
 			}
-		case *ast.ValueSpec:
-			for i, name := range stmt.Names {
-				if i < len(stmt.Values) {
-					if lit, ok := stmt.Values[i].(*ast.FuncLit); ok {
-						namedLits[lit] = name.Name
-					}
-				}
+		case *ast.ExprStmt:
+			checkFuncLitsInExpr(fset, file, st.X, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+		case *ast.ReturnStmt:
+			for _, r := range st.Results {
+				checkFuncLitsInExpr(fset, file, r, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
 			}
+		case *ast.GoStmt:
+			checkFuncLitsInExpr(fset, file, st.Call, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+		case *ast.DeferStmt:
+			checkFuncLitsInExpr(fset, file, st.Call, slashPath, outerName, "", nil, st.Pos(), prevEndLine, imports, opts, res)
+		case *ast.BlockStmt:
+			checkNestedFuncLitsInBlock(fset, file, st, slashPath, outerName, imports, opts, res)
+		case *ast.IfStmt:
+			checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
+			if elseBlock, ok := st.Else.(*ast.BlockStmt); ok {
+				checkNestedFuncLitsInBlock(fset, file, elseBlock, slashPath, outerName, imports, opts, res)
+			}
+		case *ast.ForStmt:
+			checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
+		case *ast.RangeStmt:
+			checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
+		case *ast.SwitchStmt:
+			checkNestedFuncLitsInBlock(fset, file, st.Body, slashPath, outerName, imports, opts, res)
+		case *ast.CaseClause:
+			checkNestedFuncLitsInBlock(fset, file, &ast.BlockStmt{Lbrace: st.Colon, List: st.Body}, slashPath, outerName, imports, opts, res)
 		}
-		return true
-	})
-
-	ast.Inspect(body, func(n ast.Node) bool {
-		lit, ok := n.(*ast.FuncLit)
-		if !ok || lit.Body == nil {
-			return true
-		}
-		line := fset.Position(lit.Pos()).Line
-		localName := namedLits[lit]
-		keyFunc := fmt.Sprintf("%s.funcLit@L%d", outerName, line)
-		if localName != "" {
-			keyFunc = outerName + "." + localName
-		}
-		key := allowKey{File: slashPath, Func: keyFunc}
-		target := funcTarget{
-			name:            localName,
-			funcType:        lit.Type,
-			body:            lit.Body,
-			startPos:        lit.Pos(),
-			prevDeclEndLine: line - 1,
-		}
-		checkOversizedByteStateMachineFunc(fset, target, key, imports, opts.stateMachineAllowlist, res)
-		if localName != "" {
-			checkUnannotatedHandRolledFunc(fset, file, target, key, imports, res)
-		}
-		return true
-	})
+		prevEndLine = fset.Position(stmt.End()).Line
+	}
 }
 
 type gitPlumbingHit struct {
@@ -484,44 +617,59 @@ type gitPlumbingScanner struct {
 	seen          map[string]bool
 }
 
-func (s *gitPlumbingScanner) checkExprValue(expr ast.Expr, env map[string]string) {
-	val, ok := evalStaticString(expr, env, 0)
-	if !ok {
-		return
+func (s *gitPlumbingScanner) checkExprValue(expr ast.Expr, env stringEnv) {
+	vals := evalStaticStrings(expr, env, 0)
+	for _, val := range vals {
+		if _, banned := bannedGitPlumbingSubcommands[val]; !banned {
+			continue
+		}
+		line := s.fset.Position(expr.Pos()).Line
+		dedup := fmt.Sprintf("%d:%s", line, val)
+		if !s.seen[dedup] {
+			s.seen[dedup] = true
+			s.hits = append(s.hits, gitPlumbingHit{line: line, cmd: val})
+		}
 	}
-	if _, banned := bannedGitPlumbingSubcommands[val]; !banned {
-		return
-	}
-	line := s.fset.Position(expr.Pos()).Line
-	dedup := fmt.Sprintf("%d:%s", line, val)
-	if !s.seen[dedup] {
-		s.seen[dedup] = true
-		s.hits = append(s.hits, gitPlumbingHit{line: line, cmd: val})
+}
+
+// propagateOuterMutations merges mutations to pre-existing outer variables back from a
+// child branch/block scope while keeping newly declared (:= / var) bindings block-scoped.
+func propagateOuterMutations(parent, child stringEnv, declaredInChild map[string]bool) {
+	for k, vals := range child {
+		if declaredInChild[k] {
+			continue
+		}
+		if _, existed := parent[k]; existed {
+			parent[k] = mergeStringSet(parent[k], vals)
+		}
 	}
 }
 
 // Why: Walk statements and expressions in lexical source order with block-scoped string
-// environments so `+=`, reassignments after use, slice-element mutations (`args[0] = "cat-file"`),
-// and nested closures are evaluated accurately without flow-insensitive conflation.
-func (s *gitPlumbingScanner) walkStmt(stmt ast.Stmt, env map[string]string) {
+// value sets, propagating outer-variable mutations out of conditionals/loops/blocks while
+// isolating newly declared bindings and closure scopes.
+func (s *gitPlumbingScanner) walkStmt(stmt ast.Stmt, env stringEnv, declared map[string]bool) {
 	if stmt == nil {
 		return
 	}
 	switch st := stmt.(type) {
 	case *ast.BlockStmt:
 		child := cloneStringEnv(env)
+		childDecl := make(map[string]bool)
 		for _, sub := range st.List {
-			s.walkStmt(sub, child)
+			s.walkStmt(sub, child, childDecl)
 		}
+		propagateOuterMutations(env, child, childDecl)
 	case *ast.DeclStmt:
 		if gd, ok := st.Decl.(*ast.GenDecl); ok {
 			for _, spec := range gd.Specs {
 				if vs, ok := spec.(*ast.ValueSpec); ok {
 					for i, name := range vs.Names {
+						declared[name.Name] = true
 						if i < len(vs.Values) {
 							s.walkExpr(vs.Values[i], env)
-							if val, ok := evalStaticString(vs.Values[i], env, 0); ok {
-								env[name.Name] = val
+							if vals := evalStaticStrings(vs.Values[i], env, 0); len(vals) > 0 {
+								env[name.Name] = vals
 							} else {
 								delete(env, name.Name)
 							}
@@ -541,20 +689,29 @@ func (s *gitPlumbingScanner) walkStmt(stmt ast.Stmt, env map[string]string) {
 			rhs := st.Rhs[i]
 			switch target := lhs.(type) {
 			case *ast.Ident:
-				rhsVal, ok := evalStaticString(rhs, env, 0)
+				if st.Tok == token.DEFINE {
+					declared[target.Name] = true
+				}
+				rhsVals := evalStaticStrings(rhs, env, 0)
 				if st.Tok == token.ADD_ASSIGN {
-					if prev, hasPrev := env[target.Name]; hasPrev && ok {
-						env[target.Name] = prev + rhsVal
+					prevVals := env[target.Name]
+					if len(prevVals) > 0 && len(rhsVals) > 0 {
+						var combined []string
+						for _, p := range prevVals {
+							for _, r := range rhsVals {
+								combined = mergeStringSet(combined, []string{p + r})
+							}
+						}
+						env[target.Name] = combined
 					} else {
 						delete(env, target.Name)
 					}
-				} else if ok {
-					env[target.Name] = rhsVal
+				} else if len(rhsVals) > 0 {
+					env[target.Name] = rhsVals
 				} else {
 					delete(env, target.Name)
 				}
 			case *ast.IndexExpr:
-				// Mutating a slice/map element directly to a banned git plumbing subcommand.
 				s.checkExprValue(rhs, env)
 			}
 		}
@@ -573,50 +730,69 @@ func (s *gitPlumbingScanner) walkStmt(stmt ast.Stmt, env map[string]string) {
 		s.walkExpr(st.Value, env)
 	case *ast.IfStmt:
 		child := cloneStringEnv(env)
-		s.walkStmt(st.Init, child)
+		childDecl := make(map[string]bool)
+		s.walkStmt(st.Init, child, childDecl)
 		s.walkExpr(st.Cond, child)
-		s.walkStmt(st.Body, child)
-		s.walkStmt(st.Else, child)
+		s.walkStmt(st.Body, child, childDecl)
+		if st.Else != nil {
+			elseEnv := cloneStringEnv(env)
+			elseDecl := make(map[string]bool)
+			s.walkStmt(st.Else, elseEnv, elseDecl)
+			propagateOuterMutations(env, elseEnv, elseDecl)
+		}
+		propagateOuterMutations(env, child, childDecl)
 	case *ast.ForStmt:
 		child := cloneStringEnv(env)
-		s.walkStmt(st.Init, child)
+		childDecl := make(map[string]bool)
+		s.walkStmt(st.Init, child, childDecl)
 		s.walkExpr(st.Cond, child)
-		s.walkStmt(st.Post, child)
-		s.walkStmt(st.Body, child)
+		s.walkStmt(st.Body, child, childDecl)
+		s.walkStmt(st.Post, child, childDecl)
+		propagateOuterMutations(env, child, childDecl)
 	case *ast.RangeStmt:
 		child := cloneStringEnv(env)
+		childDecl := make(map[string]bool)
 		s.walkExpr(st.X, child)
-		s.walkStmt(st.Body, child)
+		s.walkStmt(st.Body, child, childDecl)
+		propagateOuterMutations(env, child, childDecl)
 	case *ast.SwitchStmt:
 		child := cloneStringEnv(env)
-		s.walkStmt(st.Init, child)
+		childDecl := make(map[string]bool)
+		s.walkStmt(st.Init, child, childDecl)
 		s.walkExpr(st.Tag, child)
-		s.walkStmt(st.Body, child)
+		s.walkStmt(st.Body, child, childDecl)
+		propagateOuterMutations(env, child, childDecl)
 	case *ast.TypeSwitchStmt:
 		child := cloneStringEnv(env)
-		s.walkStmt(st.Init, child)
-		s.walkStmt(st.Assign, child)
-		s.walkStmt(st.Body, child)
+		childDecl := make(map[string]bool)
+		s.walkStmt(st.Init, child, childDecl)
+		s.walkStmt(st.Assign, child, childDecl)
+		s.walkStmt(st.Body, child, childDecl)
+		propagateOuterMutations(env, child, childDecl)
 	case *ast.CaseClause:
-		// Intentionally skip st.List so switch allowlists like `case "ls-files":` are not flagged.
+		// Skip st.List so switch allowlists like `case "ls-files":` are not flagged.
 		child := cloneStringEnv(env)
+		childDecl := make(map[string]bool)
 		for _, sub := range st.Body {
-			s.walkStmt(sub, child)
+			s.walkStmt(sub, child, childDecl)
 		}
+		propagateOuterMutations(env, child, childDecl)
 	case *ast.SelectStmt:
-		s.walkStmt(st.Body, env)
+		s.walkStmt(st.Body, env, declared)
 	case *ast.CommClause:
 		child := cloneStringEnv(env)
-		s.walkStmt(st.Comm, child)
+		childDecl := make(map[string]bool)
+		s.walkStmt(st.Comm, child, childDecl)
 		for _, sub := range st.Body {
-			s.walkStmt(sub, child)
+			s.walkStmt(sub, child, childDecl)
 		}
+		propagateOuterMutations(env, child, childDecl)
 	case *ast.LabeledStmt:
-		s.walkStmt(st.Stmt, env)
+		s.walkStmt(st.Stmt, env, declared)
 	}
 }
 
-func (s *gitPlumbingScanner) walkExpr(expr ast.Expr, env map[string]string) {
+func (s *gitPlumbingScanner) walkExpr(expr ast.Expr, env stringEnv) {
 	if expr == nil {
 		return
 	}
@@ -642,8 +818,8 @@ func (s *gitPlumbingScanner) walkExpr(expr ast.Expr, env map[string]string) {
 			s.walkExpr(arg, env)
 		}
 	case *ast.FuncLit:
-		// Isolate closure scope so inner assignments cannot bleed into outer statements.
-		s.walkStmt(e.Body, cloneStringEnv(env))
+		// Isolate closure scope so inner assignments cannot bleed into outer sequential calls.
+		s.walkStmt(e.Body, cloneStringEnv(env), make(map[string]bool))
 	case *ast.UnaryExpr:
 		s.walkExpr(e.X, env)
 	case *ast.BinaryExpr:
@@ -673,7 +849,7 @@ func checkGitPlumbingRule(
 	root ast.Node,
 	key allowKey,
 	imports map[string]string,
-	pkgStrings map[string]string,
+	pkgStrings stringEnv,
 	allowlist map[allowKey]gitPlumbingAllowEntry,
 	res *scanResult,
 ) {
@@ -685,7 +861,7 @@ func checkGitPlumbingRule(
 	env := cloneStringEnv(pkgStrings)
 	switch node := root.(type) {
 	case ast.Stmt:
-		scanner.walkStmt(node, env)
+		scanner.walkStmt(node, env, make(map[string]bool))
 	case ast.Expr:
 		scanner.walkExpr(node, env)
 	}
@@ -754,11 +930,10 @@ func checkOversizedByteStateMachineFunc(
 	} else {
 		//Why: Require explicit character/byte literal comparisons (>= 3) plus numeric indexing
 		// and a loop to distinguish genuine byte-indexing state-machine parsers from normal
-		// business logic that happens to loop over slices or maps.
+		// business logic. Intentionally do NOT auto-exempt based on unrelated vetted calls
+		// (e.g. json.Valid/json.Unmarshal) — oversized byte state machines require explicit
+		// review and a pinned budget in reviewedByteStateMachineAllowlist.
 		if !hasByteOrStringParam(target.funcType) || stats.forLoops == 0 || stats.numericIndexOps == 0 || stats.charLiterals < 3 {
-			return
-		}
-		if callsAnyVettedParser(target.funcType, target.body, imports) {
 			return
 		}
 	}
@@ -875,15 +1050,6 @@ func inspectByteScanningStats(body *ast.BlockStmt, imports map[string]string) by
 		return true
 	})
 	return s
-}
-
-func callsAnyVettedParser(ft *ast.FuncType, body *ast.BlockStmt, imports map[string]string) bool {
-	for _, spec := range standardFormatSpecs {
-		if callsVettedParser(ft, body, imports, spec) {
-			return true
-		}
-	}
-	return false
 }
 
 // Why: Match only known parse/decode entrypoints on vetted imports (and methods on
@@ -1009,8 +1175,8 @@ func matchStandardFormatParserName(name string) (formatSpec, bool) {
 }
 
 // Why: Accept //Why: hand-rolled only in the function's own doc comment, an immediately
-// preceding detached comment strictly after the previous declaration's end line, or a
-// leading body comment before the first statement — preventing comments from adjacent
+// preceding detached comment strictly after the previous declaration/statement end line,
+// or a leading body comment before the first statement — preventing comments from adjacent
 // functions or deep nested closures from accidentally exempting a parser.
 func hasHandRolledWhyComment(fset *token.FileSet, file *ast.File, target funcTarget) bool {
 	if target.doc != nil {
@@ -1085,7 +1251,23 @@ func TestRepoParserGuardrails(t *testing.T) {
 	matchedGit := make(map[allowKey]bool)
 	matchedState := make(map[allowKey]bool)
 
-	scanFile := func(path string) error {
+	//Why: Recursively walk the entire repository root (skipping only .git, hidden dirs,
+	// vendor, node_modules, and testdata) so future top-level packages (e.g. pkg/, tools/)
+	// are automatically covered by the guardrail.
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if path != root && (strings.HasPrefix(name, ".") || name == "vendor" || name == "testdata" || name == "node_modules") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
 		rel, err := filepath.Rel(root, path)
 		if err != nil {
 			return err
@@ -1106,43 +1288,9 @@ func TestRepoParserGuardrails(t *testing.T) {
 			matchedState[k] = true
 		}
 		return nil
-	}
-
-	rootEntries, err := os.ReadDir(root)
+	})
 	if err != nil {
-		t.Fatalf("readdir root: %v", err)
-	}
-	for _, entry := range rootEntries {
-		if !entry.IsDir() && strings.HasSuffix(entry.Name(), ".go") && !strings.HasSuffix(entry.Name(), "_test.go") {
-			if err := scanFile(filepath.Join(root, entry.Name())); err != nil {
-				t.Fatalf("scan root file %s: %v", entry.Name(), err)
-			}
-		}
-	}
-
-	for _, subdir := range []string{"cmd", "internal"} {
-		base := filepath.Join(root, subdir)
-		if _, err := os.Stat(base); os.IsNotExist(err) {
-			continue
-		}
-		err := filepath.WalkDir(base, func(path string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			if d.IsDir() {
-				if d.Name() == "testdata" || d.Name() == "vendor" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
-				return nil
-			}
-			return scanFile(path)
-		})
-		if err != nil {
-			t.Fatalf("walk %s: %v", subdir, err)
-		}
+		t.Fatalf("walk repo root: %v", err)
 	}
 
 	if len(allViolations) > 0 {

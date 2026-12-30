@@ -252,14 +252,14 @@ func readGitConfigFromRepo(repo *git.Repository, raw []byte) (int, error) {
 }
 
 func TestGuardrailBypassResistance(t *testing.T) {
-	t.Run("git plumbing package const, +=, reassignment after use, and slice element write", func(t *testing.T) {
+	t.Run("git plumbing package const, +=, reassignment, conditional mutation, and slice element write", func(t *testing.T) {
 		src := `package sample
 
 import "os/exec"
 
 const pkgSubcmd = "cat-file"
 
-func sneakyPlumbing() {
+func sneakyPlumbing(cond bool) {
 	sub := "ls-"
 	sub += "files"
 	_ = exec.Command("git", sub)
@@ -268,6 +268,12 @@ func sneakyPlumbing() {
 	_ = exec.Command("git", reassigned)
 	reassigned = "status"
 	_ = exec.Command("git", reassigned)
+
+	condSub := "status"
+	if cond {
+		condSub = "cat-file"
+	}
+	_ = exec.Command("git", condSub)
 
 	args := []string{"status"}
 	args[0] = "ls-tree"
@@ -280,8 +286,8 @@ func sneakyPlumbing() {
 		if err != nil {
 			t.Fatalf("scan sneaky git: %v", err)
 		}
-		if len(res.violations) < 5 {
-			t.Fatalf("expected >= 5 %s violations (pkg const, +=, pre-reassign, slice write, const use), got %d: %v", ruleGitPlumbingCLI, len(res.violations), res.violations)
+		if len(res.violations) < 6 {
+			t.Fatalf("expected >= 6 %s violations (pkg const, +=, pre-reassign, conditional mutation, slice write, const use), got %d: %v", ruleGitPlumbingCLI, len(res.violations), res.violations)
 		}
 	})
 
@@ -308,17 +314,19 @@ func outerSafe() {
 		}
 	})
 
-	t.Run("package-level and nested function literals are checked for parser rules", func(t *testing.T) {
+	t.Run("package-level composite literal func lits and nested closures are checked", func(t *testing.T) {
 		var sb strings.Builder
 		sb.WriteString(`package sample
 
-var parseJSONPayload = func(raw []byte) bool {
-	for i := 0; i < len(raw); i++ {
-		if raw[i] == '{' {
-			return true
+var parsers = map[string]func([]byte) bool{
+	"json": func(raw []byte) bool {
+		for i := 0; i < len(raw); i++ {
+			if raw[i] == '{' {
+				return true
+			}
 		}
-	}
-	return false
+		return false
+	},
 }
 
 func wrapper() {
@@ -348,19 +356,19 @@ func wrapper() {
 			}
 		}
 		if gotHandRolled != 1 || gotStateMachine != 1 {
-			t.Fatalf("expected 1 %s + 1 %s violation for func literals, got %v", ruleUnannotatedHandRolled, ruleOversizedByteStateMachine, res.violations)
+			t.Fatalf("expected 1 %s + 1 %s violation for composite-lit & nested func literals, got %v", ruleUnannotatedHandRolled, ruleOversizedByteStateMachine, res.violations)
 		}
 	})
 
-	t.Run("unrelated vetted package call json.Marshal does not exempt hand-rolled parser", func(t *testing.T) {
+	t.Run("unrelated vetted parser call json.Valid does not exempt oversized byte state machine", func(t *testing.T) {
 		var sb strings.Builder
 		sb.WriteString(`package sample
 
 import "encoding/json"
 
-//Why: hand-rolled cannot bypass oversized byte state machine even when calling json.Marshal.
-func scanCustomJSON(raw []byte) []byte {
-	_, _ = json.Marshal(len(raw))
+//Why: hand-rolled cannot bypass oversized byte state machine even when calling json.Valid.
+func scanCustomWireProtocol(raw []byte) []byte {
+	_ = json.Valid(raw)
 	var out []byte
 	for i := 0; i < len(raw); i++ {
 		switch raw[i] {
@@ -373,9 +381,9 @@ func scanCustomJSON(raw []byte) []byte {
 		}
 		sb.WriteString("\t}\n\treturn out\n}\n")
 
-		res, err := scanSource("internal/sample/marshal_bypass.go", []byte(sb.String()), scanOptions{})
+		res, err := scanSource("internal/sample/vetted_crossformat_bypass.go", []byte(sb.String()), scanOptions{})
 		if err != nil {
-			t.Fatalf("scan marshal bypass: %v", err)
+			t.Fatalf("scan cross-format bypass: %v", err)
 		}
 		var gotStateMachine int
 		for _, v := range res.violations {
@@ -384,7 +392,35 @@ func scanCustomJSON(raw []byte) []byte {
 			}
 		}
 		if gotStateMachine != 1 {
-			t.Fatalf("expected 1 %s violation when only json.Marshal is called, got %v", ruleOversizedByteStateMachine, res.violations)
+			t.Fatalf("expected 1 %s violation when unrelated json.Valid is called, got %v", ruleOversizedByteStateMachine, res.violations)
+		}
+	})
+
+	t.Run("annotated local parser closure with preceding //Why: hand-rolled is accepted", func(t *testing.T) {
+		src := `package sample
+
+func outer() {
+	x := 1
+	_ = x
+
+	//Why: hand-rolled minimal JSON brace probe for unit fixture.
+	parseJSONLocal := func(raw []byte) bool {
+		for i := 0; i < len(raw); i++ {
+			if raw[i] == '{' {
+				return true
+			}
+		}
+		return false
+	}
+	_ = parseJSONLocal
+}
+`
+		res, err := scanSource("internal/sample/local_annotated.go", []byte(src), scanOptions{})
+		if err != nil {
+			t.Fatalf("scan local annotated closure: %v", err)
+		}
+		if len(res.violations) != 0 {
+			t.Fatalf("expected 0 violations for annotated local parser closure, got %v", res.violations)
 		}
 	})
 
