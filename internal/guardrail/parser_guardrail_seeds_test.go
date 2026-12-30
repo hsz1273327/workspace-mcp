@@ -496,3 +496,37 @@ func runShell(sh func(string)) {
 `
 	assertViolations(t, "internal/sample/git_global_flags.go", redGlobalFlags, emptyOpts, ruleGitPlumbingCLI)
 }
+
+func TestSeedsRev3564_ImportBoundaryRangeAndCutPrefix(t *testing.T) {
+	emptyOpts := scanOptions{}
+
+	// Rule 1A (import-level): ANY unallowlisted os/exec import (including named return / anonymous struct / slice) is blocked at import time.
+	redNamedReturn := `package sample
+import "os/exec"
+func hidden() (cmd exec.Cmd) {
+	cmd.Path = "git"
+	return cmd
+}
+`
+	assertViolations(t, "internal/sample/exec_named_ret.go", redNamedReturn, emptyOpts, ruleUnallowlistedExecCommand)
+
+	// Rule 2: idiomatic `for _, b := range buf { switch b { case '"': ... } }` without IndexExpr.
+	var rangeSB strings.Builder
+	rangeSB.WriteString("package sample\nfunc scanRangeBytes(buf []byte) int {\n\tn := 0\n\tfor _, b := range buf {\n\t\tswitch b {\n\t\tcase '\"', '\\\\':\n\t\t\tn++\n\t\t}\n")
+	for i := 0; i < 55; i++ {
+		fmt.Fprintf(&rangeSB, "\t\t_ = n + %d\n", i)
+	}
+	rangeSB.WriteString("\t}\n\treturn n\n}\n")
+	assertViolations(t, "internal/sample/sm_range.go", rangeSB.String(), emptyOpts, ruleOversizedByteStateMachine)
+
+	// Rule 3: strings.CutPrefix / CutSuffix without a loop.
+	redCutPrefix := `package sample
+import "strings"
+func parseJSONObject(raw string) string {
+	s, _ := strings.CutPrefix(raw, "{")
+	s, _ = strings.CutSuffix(s, "}")
+	return s
+}
+`
+	assertViolations(t, "internal/sample/json_cutprefix.go", redCutPrefix, emptyOpts, ruleUnannotatedHandRolled)
+}

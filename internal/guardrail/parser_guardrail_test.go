@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	ruleUnallowlistedExecCommand  = "unallowlisted-exec-command"
+	ruleUnallowlistedExecCommand  = "unallowlisted-subprocess-import"
 	ruleGitPlumbingCLI            = "git-plumbing-cli"
 	ruleOversizedByteStateMachine = "oversized-byte-state-machine"
 	ruleUnannotatedHandRolled     = "unannotated-hand-rolled-parser"
@@ -64,52 +64,71 @@ type stateMachineAllowEntry struct {
 	reason   string
 }
 
-// reviewedExecCommandAllowlist is the default-deny allowlist of every production
-// function permitted to construct an os/exec subprocess (*exec.Cmd).
+// restrictedSubprocessImports lists packages whose imports are controlled by
+// reviewedSubprocessImportAllowlist (compiler-enforced file-level import boundary).
 //
-// Why: Enforcing an allowlist on the subprocess boundary itself eliminates the
-// blocklist whack-a-mole of trying to statically evaluate arbitrary Go string
-// expressions (fmt.Sprintf, variables, closures) to detect hidden `git` calls.
-// Local //Why: comments cannot bypass this rule.
-var reviewedExecCommandAllowlist = map[allowKey]string{
-	{File: "internal/runtime/control.go", Func: "DevContainerExecutor.PrepareLifecycleCommandWithCleanup"}: "devcontainer up/rebuild lifecycle command",
-	{File: "internal/runtime/control.go", Func: "DevContainerExecutor.runDevContainerRebuild"}:             "devcontainer rebuild execution",
-	{File: "internal/runtime/preview.go", Func: "DevContainerExecutor.ReadFile"}:                           "devcontainer container-path preview read",
-	{File: "internal/runtime/runtime.go", Func: "DevContainerExecutor.PrepareCommand"}:                     "devcontainer exec wrapper",
-	{File: "internal/runtime/runtime.go", Func: "DevContainerExecutor.cleanupDevContainerExecByID"}:        "devcontainer exec cleanup",
-	{File: "internal/runtime/runtime.go", Func: "DevContainerExecutor.isDevContainerRunning"}:              "docker ps running check",
-	{File: "internal/runtime/runtime.go", Func: "DevContainerExecutor.runDevContainerUp"}:                  "devcontainer up startup",
-	{File: "internal/runtime/runtime.go", Func: "DevContainerExecutor.stopDevContainerByFolder"}:           "docker stop devcontainer",
-	{File: "internal/runtime/runtime.go", Func: "DirectExecutor.PrepareCommand"}:                           "direct host command execution",
-	{File: "internal/security/git_safe_config.go", Func: "parseGitConfigWithGit"}:                          "git config --no-includes --file - --list -z",
-	{File: "internal/security/landlock_linux.go", Func: "MaybeRunLandlockHelper"}:                          "landlock helper self-exec via syscall.Exec",
-	{File: "internal/security/landlock_linux.go", Func: "PrepareLandlockCommand"}:                          "landlock sandboxed subprocess launcher",
-	{File: "internal/security/landlock_other.go", Func: "PrepareLandlockCommand"}:                          "non-linux command launcher fallback",
-	{File: "internal/subagent/review_git.go", Func: "Engine.runGitOutput"}:                                 "isolated review git command helper",
-	{File: "internal/subagent/runner_docker.go", Func: "Engine.ReclaimIdle"}:                               "docker rm idle subagent container",
-	{File: "internal/subagent/runner_docker.go", Func: "Engine.ensureDispatchDockerContainer"}:             "docker inspect/run/rm dispatch container",
-	{File: "internal/subagent/runner_docker.go", Func: "Engine.forceRemoveDockerContainer"}:                "docker rm -f subagent container",
-	{File: "internal/subagent/runner_docker.go", Func: "Engine.killDockerRun"}:                             "docker kill subagent container",
-	{File: "internal/subagent/runner_docker.go", Func: "Engine.prepareDockerCommand"}:                      "docker run/exec subagent command",
-	{File: "internal/subagent/runner_docker.go", Func: "Engine.removeManagedContainers"}:                   "docker rm managed containers on shutdown",
-	{File: "internal/task/clone_repo.go", Func: "Manager.runCloneSync"}:                                    "control-plane git clone sync",
-	{File: "internal/task/clone_repo.go", Func: "Manager.startCloneBG"}:                                    "control-plane git clone background",
-	{File: "internal/task/forge_workflow_gate.go", Func: "gitHasHeadStrict"}:                               "git rev-parse HEAD strict check",
-	{File: "internal/task/git_commit_msg.go", Func: "readReusedCommitMessage"}:                             "git log commit message reuse",
-	{File: "internal/task/git_commit_msg.go", Func: "resolveGitCommentPrefix"}:                             "git config core.commentChar lookup",
-	{File: "internal/task/git_commit_policy.go", Func: "ensureSameGitTopLevel"}:                            "git rev-parse --show-toplevel check",
-	{File: "internal/task/git_commit_policy.go", Func: "gitCurrentBranch"}:                                 "git symbolic-ref/rev-parse branch check",
-	{File: "internal/task/git_commit_policy.go", Func: "gitNameOnlyListInDir"}:                             "git name-only/ls-files helper",
-	{File: "internal/task/git_release_policy.go", Func: "execGitLsRemoteBounded"}:                          "bounded git ls-remote verification",
-	{File: "internal/task/git_release_policy.go", Func: "hasOriginRemote"}:                                 "git config remote.origin.url check",
-	{File: "internal/task/git_release_policy.go", Func: "resolveLocalCommitOIDStrict"}:                     "git rev-parse commit verification",
-	{File: "internal/task/git_release_policy.go", Func: "resolveRemoteTargetSpec"}:                         "git rev-parse symbolic-full-name check",
-	{File: "internal/task/git_workflow_bg.go", Func: "Manager.startGitWorkflowBG"}:                         "control-plane git fetch/pull/push background",
-	{File: "internal/task/runtime_ops.go", Func: "probeDockerHealthWithEnv"}:                               "docker info health probe",
-	{File: "internal/task/runtime_ops_gc.go", Func: "Manager.removeOrphanReviewWorktree"}:                  "git worktree remove/prune cleanup",
-	{File: "internal/task/runtime_ops_gc.go", Func: "runBoundedDockerPruneWithEnv"}:                        "bounded docker prune GC",
-	{File: "internal/task/sync_exec.go", Func: "Manager.execControlCLI"}:                                   "control-plane sync git/gh/tea execution",
-	{File: "internal/workspace/search_git.go", Func: "Service.GitStatus"}:                                  "git status --porcelain=v1 -z",
+// Why: Enforcing the boundary at `import` declarations eliminates the infinite
+// Go syntax whack-a-mole of enumerating `exec.Cmd` construction forms (new,
+// zero-value var, named return, struct embedding, slices, type aliases).
+// Rules 1B, 2, and 3 below are best-effort regression lints against accidental
+// hand-rolled parsers during normal development, not an adversarial sandbox.
+var restrictedSubprocessImports = map[string]bool{
+	"os/exec":               true,
+	"syscall":               true,
+	"golang.org/x/sys/unix": true,
+}
+
+// reviewedSubprocessImportAllowlist maps each production file permitted to import
+// restricted subprocess/syscall packages to the exact subset it may import.
+// Local //Why: comments cannot bypass this rule, and every entry/package is
+// checked for staleness.
+var reviewedSubprocessImportAllowlist = map[string][]string{
+	"cmd/workspace-mcp/main.go":                 {"syscall"},
+	"internal/mcp/audit_error.go":               {"os/exec", "syscall"},
+	"internal/mcp/dispatch.go":                  {"os/exec"},
+	"internal/mcp/review.go":                    {"os/exec"},
+	"internal/mcp/server_tools.go":              {"os/exec"},
+	"internal/procutil/pgid_other.go":           {"os/exec", "syscall"},
+	"internal/procutil/pgid_unix.go":            {"os/exec", "syscall"},
+	"internal/procutil/pidfd_linux.go":          {"golang.org/x/sys/unix", "os/exec", "syscall"},
+	"internal/procutil/pidfd_other.go":          {"os/exec", "syscall"},
+	"internal/procutil/procutil.go":             {"os/exec", "syscall"},
+	"internal/procutil/tagged_linux.go":         {"golang.org/x/sys/unix", "syscall"},
+	"internal/procutil/tagged_other.go":         {"syscall"},
+	"internal/procutil/wait_bsd.go":             {"golang.org/x/sys/unix", "os/exec"},
+	"internal/procutil/wait_linux.go":           {"golang.org/x/sys/unix", "os/exec"},
+	"internal/procutil/wait_other.go":           {"os/exec"},
+	"internal/runtime/control.go":               {"os/exec"},
+	"internal/runtime/preview.go":               {"os/exec"},
+	"internal/runtime/runtime.go":               {"os/exec"},
+	"internal/safefs/open_unix.go":              {"golang.org/x/sys/unix"},
+	"internal/security/git_safe_config.go":      {"os/exec"},
+	"internal/security/landlock_linux.go":       {"os/exec", "syscall"},
+	"internal/security/landlock_other.go":       {"os/exec"},
+	"internal/security/safefs_linux.go":         {"golang.org/x/sys/unix"},
+	"internal/security/safefs_unix.go":          {"golang.org/x/sys/unix", "syscall"},
+	"internal/sideload/publish/syncdir_unix.go": {"syscall"},
+	"internal/subagent/driver.go":               {"os/exec"},
+	"internal/subagent/engine.go":               {"os/exec"},
+	"internal/subagent/review_git.go":           {"os/exec"},
+	"internal/subagent/runner_direct.go":        {"os/exec", "syscall"},
+	"internal/subagent/runner_docker.go":        {"os/exec", "syscall"},
+	"internal/task/bg_watch.go":                 {"os/exec", "syscall"},
+	"internal/task/clone_repo.go":               {"os/exec", "syscall"},
+	"internal/task/devcontainer_control.go":     {"os/exec"},
+	"internal/task/external_bg.go":              {"os/exec"},
+	"internal/task/forge_workflow_gate.go":      {"os/exec"},
+	"internal/task/git_commit_msg.go":           {"os/exec"},
+	"internal/task/git_commit_policy.go":        {"os/exec"},
+	"internal/task/git_release_policy.go":       {"os/exec"},
+	"internal/task/git_workflow_bg.go":          {"os/exec"},
+	"internal/task/manager.go":                  {"os/exec"},
+	"internal/task/runtime_ops.go":              {"os/exec"},
+	"internal/task/runtime_ops_gc.go":           {"os/exec"},
+	"internal/task/supervisor.go":               {"os/exec"},
+	"internal/task/supervisor_lifecycle.go":     {"syscall"},
+	"internal/task/sync_exec.go":                {"os/exec", "syscall"},
+	"internal/workspace/search_git.go":          {"os/exec"},
 }
 
 // reviewedGitPlumbingAllowlist lists the only production scopes permitted to reference
@@ -179,6 +198,10 @@ var reviewedByteStateMachineAllowlist = map[allowKey]stateMachineAllowEntry{
 	{File: "internal/task/clone_repo_url.go", Func: "parseCanonicalCloneURLWithPolicy"}: {
 		maxLines: 100,
 		reason:   "canonical Git clone URL scheme/SCP-style policy validator",
+	},
+	{File: "internal/task/control_cli_policy.go", Func: "isOutsideWorkspaceFilePathInDir"}: {
+		maxLines: 70,
+		reason:   "control-plane CLI file path boundary checker",
 	},
 	{File: "internal/task/credentials_hosts.go", Func: "extractGitArgRemoteURLs"}: {
 		maxLines: 75,
@@ -259,16 +282,16 @@ var parserVerbs = []string{
 }
 
 type scanOptions struct {
-	execAllowlist         map[allowKey]string
+	subprocessImportAllow map[string][]string
 	gitAllowlist          map[allowKey]gitPlumbingAllowEntry
 	stateMachineAllowlist map[allowKey]stateMachineAllowEntry
 }
 
 type scanResult struct {
-	violations        []violation
-	matchedExecAllow  map[allowKey]bool
-	matchedGitAllow   map[allowKey]map[string]bool
-	matchedStateAllow map[allowKey]bool
+	violations         []violation
+	matchedImportAllow map[string]map[string]bool
+	matchedGitAllow    map[allowKey]map[string]bool
+	matchedStateAllow  map[allowKey]bool
 }
 
 type fileImports struct {
@@ -340,14 +363,16 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 		return scanResult{}, err
 	}
 	res := scanResult{
-		matchedExecAllow:  make(map[allowKey]bool),
-		matchedGitAllow:   make(map[allowKey]map[string]bool),
-		matchedStateAllow: make(map[allowKey]bool),
+		matchedImportAllow: make(map[string]map[string]bool),
+		matchedGitAllow:    make(map[allowKey]map[string]bool),
+		matchedStateAllow:  make(map[allowKey]bool),
 	}
 
 	slashPath := filepath.ToSlash(relPath)
 	imports := collectImports(file)
 	cmap := ast.NewCommentMap(fset, file, file.Comments)
+
+	checkSubprocessImportBoundary(fset, file, slashPath, imports, opts, &res)
 
 	for _, decl := range file.Decls {
 		switch d := decl.(type) {
@@ -356,16 +381,11 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 				continue
 			}
 			funcName := formatFuncName(d)
-			checkExecBoundary(fset, slashPath, funcName, d.Body, imports, opts, &res)
 			checkGitPlumbingLiterals(fset, slashPath, funcName, d.Body, opts, &res)
 			checkOversizedStateMachine(fset, slashPath, funcName, d.Body, isIOWriterMethod(d), imports, opts, &res)
 			checkUnannotatedHandRolledParser(fset, slashPath, funcName, d.Recv, d.Type, d.Body, collectNodeComments(d.Doc, cmap, d, d.Body), imports, &res)
 
 		case *ast.GenDecl:
-			if d.Tok == token.TYPE {
-				checkExecBoundary(fset, slashPath, pkgInitScope, d, imports, opts, &res)
-				continue
-			}
 			if d.Tok != token.VAR && d.Tok != token.CONST {
 				continue
 			}
@@ -374,22 +394,17 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 				if !ok {
 					continue
 				}
-				if len(vs.Values) == 0 {
-					checkExecBoundary(fset, slashPath, pkgInitScope, vs, imports, opts, &res)
-				}
 				for i, val := range vs.Values {
 					scopeName := pkgInitScope
 					if i < len(vs.Names) && vs.Names[i].Name != "_" {
 						scopeName = vs.Names[i].Name
 					}
 					if fl, ok := val.(*ast.FuncLit); ok && fl.Body != nil {
-						checkExecBoundary(fset, slashPath, scopeName, fl.Body, imports, opts, &res)
 						checkGitPlumbingLiterals(fset, slashPath, scopeName, fl.Body, opts, &res)
 						checkOversizedStateMachine(fset, slashPath, scopeName, fl.Body, false, imports, opts, &res)
 						checkUnannotatedHandRolledParser(fset, slashPath, scopeName, nil, fl.Type, fl.Body, collectNodeComments(vs.Doc, cmap, d, vs, fl, fl.Body), imports, &res)
 						continue
 					}
-					checkExecBoundary(fset, slashPath, pkgInitScope, val, imports, opts, &res)
 					checkGitPlumbingLiterals(fset, slashPath, pkgInitScope, val, opts, &res)
 				}
 			}
@@ -399,128 +414,54 @@ func scanSource(relPath string, src []byte, opts scanOptions) (scanResult, error
 	return res, nil
 }
 
-// Rule 1A: Default-deny allowlist on subprocess construction and direct process exec APIs.
-var directSpawnAPIs = map[string][]string{
-	"os/exec":               {"Command", "CommandContext"},
-	"os":                    {"StartProcess"},
-	"syscall":               {"Exec", "ForkExec", "StartProcess"},
-	"golang.org/x/sys/unix": {"Exec"},
-}
-
-func checkExecBoundary(fset *token.FileSet, slashPath, funcName string, root ast.Node, imports fileImports, opts scanOptions, res *scanResult) {
-	hasRelevantImport := false
-	for pkgPath := range directSpawnAPIs {
-		if imports.allPaths[pkgPath] {
-			hasRelevantImport = true
-			break
+// Rule 1A: Compiler-enforced file-level import allowlist on subprocess/syscall packages
+// plus direct os.StartProcess rejection.
+func checkSubprocessImportBoundary(fset *token.FileSet, file *ast.File, slashPath string, imports fileImports, opts scanOptions, res *scanResult) {
+	allowedPkgs := opts.subprocessImportAllow[slashPath]
+	for _, imp := range file.Imports {
+		pkgPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil || !restrictedSubprocessImports[pkgPath] {
+			continue
 		}
-	}
-	if !hasRelevantImport {
-		return
-	}
-
-	matchPkgIdent := func(expr ast.Expr, pkgPath string, names ...string) bool {
-		if !imports.allPaths[pkgPath] {
-			return false
-		}
-		switch e := expr.(type) {
-		case *ast.SelectorExpr:
-			id, ok := e.X.(*ast.Ident)
-			if !ok || imports.aliasToPath[id.Name] != pkgPath {
-				return false
+		if containsString(allowedPkgs, pkgPath) {
+			if res.matchedImportAllow[slashPath] == nil {
+				res.matchedImportAllow[slashPath] = make(map[string]bool)
 			}
-			return containsString(names, e.Sel.Name)
-		case *ast.Ident:
-			return imports.dotPaths[pkgPath] && containsString(names, e.Name)
-		default:
-			return false
-		}
-	}
-
-	matchDirectSpawn := func(expr ast.Expr) (string, bool) {
-		for pkgPath, names := range directSpawnAPIs {
-			if matchPkgIdent(expr, pkgPath, names...) {
-				return pkgPath, true
-			}
-		}
-		return "", false
-	}
-
-	//Why: Reject any type alias, defined type, or struct field embedding value-type
-	// os/exec.Cmd (e.g. `type C = exec.Cmd` or `type C struct{ exec.Cmd }`) so callers
-	// cannot construct runnable zero-value Cmd wrappers via indirection; pointer types
-	// (`*exec.Cmd`) are excluded because helper wrappers legitimately pass `*exec.Cmd`.
-	containsValueExecCmdType := func(expr ast.Expr) bool {
-		if expr == nil {
-			return false
-		}
-		found := false
-		ast.Inspect(expr, func(n ast.Node) bool {
-			if found {
-				return false
-			}
-			if _, isPtr := n.(*ast.StarExpr); isPtr {
-				return false
-			}
-			if e, ok := n.(ast.Expr); ok && matchPkgIdent(e, "os/exec", "Cmd") {
-				found = true
-				return false
-			}
-			return true
-		})
-		return found
-	}
-
-	key := allowKey{File: slashPath, Func: funcName}
-	ast.Inspect(root, func(n ast.Node) bool {
-		var hitPos token.Pos
-		var kind string
-		switch node := n.(type) {
-		case *ast.SelectorExpr:
-			if pkgPath, ok := matchDirectSpawn(node); ok {
-				hitPos = node.Pos()
-				kind = pkgPath + "." + node.Sel.Name
-			}
-		case *ast.Ident:
-			if pkgPath, ok := matchDirectSpawn(node); ok {
-				hitPos = node.Pos()
-				kind = pkgPath + "." + node.Name
-			}
-		case *ast.CompositeLit:
-			if matchPkgIdent(node.Type, "os/exec", "Cmd") {
-				hitPos = node.Pos()
-				kind = "os/exec.Cmd"
-			}
-		case *ast.CallExpr:
-			if id, ok := node.Fun.(*ast.Ident); ok && id.Name == "new" && len(node.Args) == 1 && matchPkgIdent(node.Args[0], "os/exec", "Cmd") {
-				hitPos = node.Pos()
-				kind = "new(os/exec.Cmd)"
-			}
-		case *ast.ValueSpec:
-			if node.Type != nil && matchPkgIdent(node.Type, "os/exec", "Cmd") {
-				hitPos = node.Pos()
-				kind = "var os/exec.Cmd"
-			}
-		case *ast.TypeSpec:
-			if containsValueExecCmdType(node.Type) {
-				hitPos = node.Pos()
-				kind = "type alias/wrapper of os/exec.Cmd"
-			}
-		}
-		if !hitPos.IsValid() {
-			return true
-		}
-		if _, allowed := opts.execAllowlist[key]; allowed {
-			res.matchedExecAllow[key] = true
-			return true
+			res.matchedImportAllow[slashPath][pkgPath] = true
+			continue
 		}
 		res.violations = append(res.violations, violation{
 			Rule: ruleUnallowlistedExecCommand,
 			File: slashPath,
-			Line: fset.Position(hitPos).Line,
-			Func: funcName,
-			Msg:  fmt.Sprintf("%s subprocess construction/exec is outside reviewedExecCommandAllowlist (local //Why: comments cannot bypass this rule)", kind),
+			Line: fset.Position(imp.Pos()).Line,
+			Func: pkgInitScope,
+			Msg:  fmt.Sprintf("import %q is outside reviewedSubprocessImportAllowlist (local //Why: comments cannot bypass this rule)", pkgPath),
 		})
+	}
+	if !imports.allPaths["os"] {
+		return
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		var hitPos token.Pos
+		switch node := n.(type) {
+		case *ast.SelectorExpr:
+			if id, ok := node.X.(*ast.Ident); ok && imports.aliasToPath[id.Name] == "os" && node.Sel.Name == "StartProcess" {
+				hitPos = node.Pos()
+			}
+		case *ast.Ident:
+			if imports.dotPaths["os"] && node.Name == "StartProcess" {
+				hitPos = node.Pos()
+			}
+		}
+		if hitPos.IsValid() {
+			res.violations = append(res.violations, violation{
+				Rule: ruleUnallowlistedExecCommand,
+				File: slashPath,
+				Line: fset.Position(hitPos).Line,
+				Func: pkgInitScope,
+				Msg:  "os.StartProcess is forbidden outside reviewedSubprocessImportAllowlist (local //Why: comments cannot bypass this rule)",
+			})
+		}
 		return true
 	})
 }
@@ -661,10 +602,13 @@ func isByteStateMachineBody(body *ast.BlockStmt, isWriter bool, imports fileImpo
 
 	hasIndexCall := false
 	hasIndexExpr := false
+	hasRangeStmt := false
 	hasCharOrHexLit := false
 
 	ast.Inspect(body, func(n ast.Node) bool {
 		switch node := n.(type) {
+		case *ast.RangeStmt:
+			hasRangeStmt = true
 		case *ast.IndexExpr:
 			if lit, ok := node.Index.(*ast.BasicLit); ok && lit.Kind == token.STRING {
 				return true
@@ -696,7 +640,7 @@ func isByteStateMachineBody(body *ast.BlockStmt, isWriter bool, imports fileImpo
 		return true
 	})
 
-	return hasIndexCall || (hasIndexExpr && hasCharOrHexLit)
+	return hasIndexCall || ((hasIndexExpr || hasRangeStmt) && hasCharOrHexLit)
 }
 
 func isIOWriterMethod(fn *ast.FuncDecl) bool {
@@ -724,8 +668,10 @@ func isIOWriterMethod(fn *ast.FuncDecl) bool {
 
 // Rule 3: Require vetted library parse entrypoint or `//Why: hand-rolled` rationale.
 var manualStringParseFuncs = map[string]bool{
-	"Split": true, "SplitN": true, "SplitAfter": true, "Cut": true,
-	"Index": true, "IndexByte": true, "IndexAny": true, "LastIndex": true,
+	"Split": true, "SplitN": true, "SplitAfter": true, "SplitAfterN": true,
+	"Cut": true, "CutPrefix": true, "CutSuffix": true,
+	"Index": true, "IndexByte": true, "IndexAny": true,
+	"LastIndex": true, "LastIndexByte": true, "LastIndexAny": true,
 	"TrimPrefix": true, "TrimSuffix": true, "Fields": true, "FieldsFunc": true,
 }
 
@@ -1154,13 +1100,13 @@ func findRepoRoot(t *testing.T) string {
 func TestRepoParserGuardrails(t *testing.T) {
 	repoRoot := findRepoRoot(t)
 	opts := scanOptions{
-		execAllowlist:         reviewedExecCommandAllowlist,
+		subprocessImportAllow: reviewedSubprocessImportAllowlist,
 		gitAllowlist:          reviewedGitPlumbingAllowlist,
 		stateMachineAllowlist: reviewedByteStateMachineAllowlist,
 	}
 
 	var allViolations []violation
-	matchedExec := make(map[allowKey]bool)
+	matchedImport := make(map[string]map[string]bool)
 	matchedGit := make(map[allowKey]map[string]bool)
 	matchedState := make(map[allowKey]bool)
 
@@ -1195,8 +1141,13 @@ func TestRepoParserGuardrails(t *testing.T) {
 				return fmt.Errorf("parse %s: %w", rel, err)
 			}
 			allViolations = append(allViolations, res.violations...)
-			for k := range res.matchedExecAllow {
-				matchedExec[k] = true
+			for fileKey, pkgs := range res.matchedImportAllow {
+				if matchedImport[fileKey] == nil {
+					matchedImport[fileKey] = make(map[string]bool)
+				}
+				for pkg := range pkgs {
+					matchedImport[fileKey][pkg] = true
+				}
 			}
 			for k, cmds := range res.matchedGitAllow {
 				if matchedGit[k] == nil {
@@ -1230,9 +1181,11 @@ func TestRepoParserGuardrails(t *testing.T) {
 		t.Fatal(sb.String())
 	}
 
-	for key := range opts.execAllowlist {
-		if !matchedExec[key] {
-			t.Errorf("stale reviewedExecCommandAllowlist entry (no longer invokes os/exec): %s (%s)", key.File, key.Func)
+	for fileKey, pkgs := range opts.subprocessImportAllow {
+		for _, pkg := range pkgs {
+			if !matchedImport[fileKey][pkg] {
+				t.Errorf("stale reviewedSubprocessImportAllowlist entry (import %q no longer present): %s", pkg, fileKey)
+			}
 		}
 	}
 	for key, entry := range opts.gitAllowlist {
