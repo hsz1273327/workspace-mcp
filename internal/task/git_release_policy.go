@@ -239,6 +239,44 @@ func parseGitLsRemoteOutput(out string) map[string]string {
 	return refs
 }
 
+// resolveRemoteTargetSpec classifies a validated local target ref via git rev-parse
+// --symbolic-full-name so verifyRemoteReleaseAlignment queries the matching remote
+// namespace (branch, tag, or commit-SHA scan) instead of assuming refs/heads/<target>.
+func resolveRemoteTargetSpec(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, targetRef, tag string) (string, []string, bool, error) {
+	src := &gitIndexDocSource{ctx: ctx, repoRoot: repoRoot, resolvedDir: resolvedDir, cmdEnv: cmdEnv}
+	cmd := exec.Command("git", src.gitBaseArgs("rev-parse", "--symbolic-full-name", targetRef)...)
+	cmd.Dir = repoRoot
+	cmd.Env = gitCLocaleEnv(cmdEnv)
+	out, err := procutil.OutputWithContext(ctx, cmd)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", nil, false, ctx.Err()
+		}
+		return "", nil, false, fmt.Errorf("git release policy gate: classify target ref %q: %w", targetRef, err)
+	}
+	symbolic := strings.TrimSpace(string(out))
+	switch {
+	case symbolic == "":
+		//Why: Raw commit SHAs and detached HEAD have no symbolic ref name; scan remote
+		// branch and tag tips on origin to verify the commit is already published remotely.
+		return "", []string{"refs/heads/*", "refs/tags/*"}, true, nil
+	case strings.HasPrefix(symbolic, "refs/heads/"):
+		return symbolic, []string{symbolic}, false, nil
+	case strings.HasPrefix(symbolic, "refs/remotes/origin/"):
+		branchRef := "refs/heads/" + strings.TrimPrefix(symbolic, "refs/remotes/origin/")
+		return branchRef, []string{branchRef}, false, nil
+	case strings.HasPrefix(symbolic, "refs/tags/"):
+		return symbolic, []string{symbolic, symbolic + "^{}"}, false, nil
+	default:
+		return "", nil, false, fmt.Errorf(
+			"git release policy gate blocked release for tag %q: target ref %q resolves to unsupported namespace %q",
+			tag,
+			targetRef,
+			symbolic,
+		)
+	}
+}
+
 func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, targetRef, tag, localCommitOID string, lsRemoteFn remoteRefResolverFunc) error {
 	trimmedTag := strings.TrimSpace(tag)
 	trimmedTarget := strings.TrimSpace(targetRef)
@@ -262,10 +300,16 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 	tagRef := "refs/tags/" + trimmedTag
 	peeledTagRef := tagRef + "^{}"
 	queryRefs := []string{tagRef, peeledTagRef}
-	headRef := ""
+	remoteTargetRef := ""
+	isCommitTarget := false
 	if trimmedTarget != "" {
-		headRef = "refs/heads/" + trimmedTarget
-		queryRefs = append(queryRefs, headRef)
+		var targetQueries []string
+		var specErr error
+		remoteTargetRef, targetQueries, isCommitTarget, specErr = resolveRemoteTargetSpec(ctx, repoRoot, resolvedDir, cmdEnv, trimmedTarget, trimmedTag)
+		if specErr != nil {
+			return specErr
+		}
+		queryRefs = append(queryRefs, targetQueries...)
 	}
 	remoteRefs, err := lsRemoteFn(ctx, queryRefs...)
 	if err != nil {
@@ -296,12 +340,41 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 			tagRef,
 		)
 	}
-	if remoteBranchOID := remoteRefs[headRef]; remoteBranchOID != "" && remoteBranchOID != localCommitOID {
+	if isCommitTarget {
+		for _, oid := range remoteRefs {
+			if oid == localCommitOID {
+				return nil
+			}
+		}
 		return fmt.Errorf(
-			"git release policy gate blocked release for tag %q: remote branch %q on origin (%s) differs from local validated commit (%s); push or fetch before releasing",
+			"git release policy gate blocked release for tag %q: target commit %q (%s) does not match any branch or tag on origin; push the target branch or tag before releasing",
 			trimmedTag,
-			headRef,
-			remoteBranchOID,
+			trimmedTarget,
+			localCommitOID,
+		)
+	}
+
+	remoteTargetOID := remoteRefs[remoteTargetRef]
+	if strings.HasPrefix(remoteTargetRef, "refs/tags/") {
+		if peeled := remoteRefs[remoteTargetRef+"^{}"]; peeled != "" {
+			remoteTargetOID = peeled
+		}
+	}
+	//Why: Require the remote target ref to exist on origin (not merely "if present, match");
+	// an absent remote branch or tag would fail open on unpushed or mistyped release targets.
+	if remoteTargetOID == "" {
+		return fmt.Errorf(
+			"git release policy gate blocked release for tag %q: remote target ref %q does not exist on origin; push the target ref before releasing",
+			trimmedTag,
+			remoteTargetRef,
+		)
+	}
+	if remoteTargetOID != localCommitOID {
+		return fmt.Errorf(
+			"git release policy gate blocked release for tag %q: remote target ref %q on origin (%s) differs from local validated commit (%s); push or fetch before releasing",
+			trimmedTag,
+			remoteTargetRef,
+			remoteTargetOID,
 			localCommitOID,
 		)
 	}

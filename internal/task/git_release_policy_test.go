@@ -326,8 +326,69 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if _, err := evaluateGitReleasePolicyWithEnv(
 			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
 			"master", "v0.7.0", env, docsDisabledPolicy, divergedBranchRemote,
-		); err == nil || !strings.Contains(err.Error(), "remote branch \"refs/heads/master\" on origin") {
+		); err == nil || !strings.Contains(err.Error(), "remote target ref \"refs/heads/master\" on origin") {
 			t.Fatalf("expected remote branch divergence error, got %v", err)
+		}
+
+		// 5b. Explicit target branch absent on origin -> fail closed (must not fail open).
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"master", "v0.7.0", env, docsDisabledPolicy, unpushedRemote,
+		); err == nil || !strings.Contains(err.Error(), "remote target ref \"refs/heads/master\" does not exist on origin") {
+			t.Fatalf("expected missing remote branch error, got %v", err)
+		}
+
+		// 5c. Fully-qualified branch target (refs/heads/master) aligned -> passes.
+		if oid, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"refs/heads/master", "v0.7.0", env, docsDisabledPolicy, alignedBranchRemote,
+		); err != nil || oid != headOID {
+			t.Fatalf("expected fully-qualified target refs/heads/master to pass, got oid=%q err=%v", oid, err)
+		}
+
+		// 5d. Commit SHA target: passes when published on origin, fails closed when absent.
+		var queriedCommitRefs []string
+		commitMatchRemote := func(_ context.Context, refs ...string) (map[string]string, error) {
+			queriedCommitRefs = append([]string{}, refs...)
+			return map[string]string{"refs/heads/master": headOID}, nil
+		}
+		if oid, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			headOID, "v0.7.0", env, docsDisabledPolicy, commitMatchRemote,
+		); err != nil || oid != headOID {
+			t.Fatalf("expected published commit SHA target to pass, got oid=%q err=%v", oid, err)
+		}
+		if !strings.Contains(strings.Join(queriedCommitRefs, ","), "refs/heads/*") {
+			t.Fatalf("expected commit SHA target to query remote branch/tag namespaces, got %v", queriedCommitRefs)
+		}
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			headOID, "v0.7.0", env, docsDisabledPolicy, unpushedRemote,
+		); err == nil || !strings.Contains(err.Error(), "does not match any branch or tag on origin") {
+			t.Fatalf("expected unpushed commit SHA target to fail closed, got %v", err)
+		}
+
+		// 5e. Local tag target (v0.6.0) used as explicit target for a new release tag v0.6.1:
+		// passes when refs/tags/v0.6.0 matches on origin, fails closed when absent.
+		var queriedTagTargetRefs []string
+		syncedTagTargetRemote := func(_ context.Context, refs ...string) (map[string]string, error) {
+			queriedTagTargetRefs = append([]string{}, refs...)
+			return map[string]string{"refs/tags/v0.6.0": cleanOID}, nil
+		}
+		if oid, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"v0.6.0", "v0.6.1", env, enabledPolicy, syncedTagTargetRemote,
+		); err != nil || oid != cleanOID {
+			t.Fatalf("expected aligned tag target v0.6.0 to pass, got oid=%q err=%v", oid, err)
+		}
+		if !strings.Contains(strings.Join(queriedTagTargetRefs, ","), "refs/tags/v0.6.0^{}") {
+			t.Fatalf("expected tag target to query refs/tags/v0.6.0^{}, got %v", queriedTagTargetRefs)
+		}
+		if _, err := evaluateGitReleasePolicyWithEnv(
+			context.Background(), repoDir, repoDir, "github.com/org/tag-ref",
+			"v0.6.0", "v0.6.1", env, enabledPolicy, unpushedRemote,
+		); err == nil || !strings.Contains(err.Error(), "remote target ref \"refs/tags/v0.6.0\" does not exist on origin") {
+			t.Fatalf("expected missing remote tag target to fail closed, got %v", err)
 		}
 
 		// 6. Origin configured but remote ref verifier nil -> fail closed.
