@@ -467,7 +467,13 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 	}
 	//Why: Validate tag/title/target and control-plane release policy before dry-run return
 	// so dry_run previews catch leftover docs/design/*.md or broken bilingual docs early.
+	// Acquire the repo write lock so concurrent local git mutations cannot race with release validation.
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
+	releaseWrite, lockErr := m.acquireSyncGitWriteLock(ctx, repoRoot, project, true)
+	if lockErr != nil {
+		return nil, lockErr
+	}
+	defer releaseWrite()
 	if err := m.evaluateGitReleasePolicy(ctx, repoRoot, resolvedDir, project, tgt, tag); err != nil {
 		return nil, err
 	}

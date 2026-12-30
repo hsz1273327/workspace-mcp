@@ -16,8 +16,8 @@ import (
 )
 
 func isDesignDocPath(relPath string) bool {
-	slashed := filepath.ToSlash(relPath)
-	return strings.HasPrefix(slashed, "docs/design/") && strings.HasSuffix(strings.ToLower(slashed), ".md")
+	lower := strings.ToLower(filepath.ToSlash(relPath))
+	return strings.HasPrefix(lower, "docs/design/") && strings.HasSuffix(lower, ".md")
 }
 
 // evaluateGitReleasePolicy enforces control-plane release/tag guardrails across all
@@ -40,13 +40,19 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 		return nil
 	}
 
-	ref, err := resolveReleaseTargetRef(ctx, repoRoot, resolvedDir, cmdEnv, targetRef, tag)
+	//Why: Guard against nested-repository work_dir bypass where resolvedDir points to a
+	// subdirectory with its own .git while repoRoot is the outer repository.
+	if err := ensureSameGitTopLevel(ctx, repoRoot, resolvedDir, cmdEnv); err != nil {
+		return fmt.Errorf("git release policy gate: %w", err)
+	}
+
+	displayRef, commitOID, err := resolveReleaseCommitOID(ctx, repoRoot, resolvedDir, cmdEnv, targetRef, tag)
 	if err != nil {
 		return err
 	}
-	treeFiles, err := listGitTreeFiles(ctx, repoRoot, resolvedDir, cmdEnv, ref)
+	treeFiles, err := listGitTreeFiles(ctx, repoRoot, resolvedDir, cmdEnv, commitOID)
 	if err != nil {
-		return fmt.Errorf("git release policy gate: inspect target tree %q: %w", ref, err)
+		return fmt.Errorf("git release policy gate: inspect target tree %q (%s): %w", displayRef, commitOID, err)
 	}
 
 	// 1. Retired docs/design/*.md cleanup gate at tag/release time.
@@ -64,7 +70,7 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 			sort.Strings(leftover)
 			return fmt.Errorf(
 				"git release policy gate blocked release/tag for ref %q: retired design docs still present (%s); archive and remove docs/design/*.md during review/ closure before tagging or releasing",
-				ref,
+				displayRef,
 				strings.Join(leftover, ", "),
 			)
 		}
@@ -72,48 +78,71 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 
 	// 2. Full-tree bilingual documentation parity and top-of-file switcher link gate.
 	if eff.requireBilingualParity || eff.checkBilingualLinks {
-		if err := checkReleaseBilingualDocs(ctx, repoRoot, resolvedDir, cmdEnv, ref, treeFiles, eff); err != nil {
+		if err := checkReleaseBilingualDocs(ctx, repoRoot, resolvedDir, cmdEnv, displayRef, commitOID, treeFiles, eff); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func resolveReleaseTargetRef(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, targetRef, tag string) (string, error) {
-	ref := strings.TrimSpace(targetRef)
-	if ref == "" {
-		trimmedTag := strings.TrimSpace(tag)
-		if trimmedTag != "" && !strings.HasPrefix(trimmedTag, "-") && !strings.ContainsAny(trimmedTag, "\r\n\x00") {
-			//Why: When create_release omits target, prefer an existing local tag ref so
-			// callers who tagged a release branch and switched back still validate the exact
-			// commit tree being released; fall back to HEAD when the tag is created remotely.
-			tagRef := "refs/tags/" + trimmedTag
-			if gitRefExists(ctx, repoRoot, resolvedDir, cmdEnv, tagRef+"^{commit}") {
-				ref = tagRef
-			}
-		}
+// validateReleaseRefSyntax rejects revspec metacharacters (such as HEAD:docs subtree
+// syntax, ranges, or parent/reflog modifiers) so release policy always resolves a whole
+// commit tree rather than a subtree or ambiguous expression.
+func validateReleaseRefSyntax(ref, label string) error {
+	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, " \t\r\n\x00:~^@{") || strings.Contains(ref, "..") {
+		return fmt.Errorf("git release policy gate: invalid %s %q (must be a plain branch, tag, or commit SHA)", label, ref)
 	}
-	if ref == "" {
+	return nil
+}
+
+// resolveReleaseCommitOID resolves the release/tag target once to an immutable commit OID.
+// For create_release (tag != ""), omitting target requires refs/tags/<tag> to exist locally
+// instead of silently falling back to HEAD, which could diverge from the remote release target.
+func resolveReleaseCommitOID(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, targetRef, tag string) (string, string, error) {
+	ref := strings.TrimSpace(targetRef)
+	trimmedTag := strings.TrimSpace(tag)
+	if ref != "" {
+		if err := validateReleaseRefSyntax(ref, "target ref"); err != nil {
+			return "", "", err
+		}
+	} else if trimmedTag != "" {
+		if err := validateReleaseRefSyntax(trimmedTag, "tag"); err != nil {
+			return "", "", err
+		}
+		ref = "refs/tags/" + trimmedTag
+	} else {
 		ref = "HEAD"
 	}
-	if strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\r\n\x00") {
-		return "", fmt.Errorf("git release policy gate: invalid target ref %q", ref)
-	}
-	return ref, nil
-}
 
-func gitRefExists(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, refExpr string) bool {
 	src := &gitIndexDocSource{ctx: ctx, repoRoot: repoRoot, resolvedDir: resolvedDir, cmdEnv: cmdEnv}
-	cmd := exec.Command("git", src.gitBaseArgs("rev-parse", "--verify", "--quiet", refExpr)...)
+	cmd := exec.Command("git", src.gitBaseArgs("rev-parse", "--verify", "--quiet", ref+"^{commit}")...)
 	cmd.Dir = repoRoot
 	cmd.Env = gitCLocaleEnv(cmdEnv)
-	_, err := procutil.OutputWithContext(ctx, cmd)
-	return err == nil
+	out, err := procutil.OutputWithContext(ctx, cmd)
+	if err != nil {
+		if ctx != nil && ctx.Err() != nil {
+			return "", "", ctx.Err()
+		}
+		if trimmedTag != "" && strings.TrimSpace(targetRef) == "" {
+			return "", "", fmt.Errorf(
+				"git release policy gate blocked release for tag %q: local tag %q could not be resolved to a commit (create or fetch the tag locally, or specify an explicit target ref): %w",
+				trimmedTag,
+				ref,
+				err,
+			)
+		}
+		return "", "", fmt.Errorf("git release policy gate: resolve commit for ref %q: %w", ref, err)
+	}
+	oid := strings.TrimSpace(string(out))
+	if oid == "" {
+		return "", "", fmt.Errorf("git release policy gate: empty commit OID for ref %q", ref)
+	}
+	return ref, oid, nil
 }
 
-func listGitTreeFiles(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string) ([]string, error) {
+func listGitTreeFiles(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, commitOID string) ([]string, error) {
 	src := &gitIndexDocSource{ctx: ctx, repoRoot: repoRoot, resolvedDir: resolvedDir, cmdEnv: cmdEnv}
-	cmd := exec.Command("git", src.gitBaseArgs("ls-tree", "-r", "-z", "--name-only", ref)...)
+	cmd := exec.Command("git", src.gitBaseArgs("ls-tree", "-r", "-z", "--name-only", commitOID)...)
 	cmd.Dir = repoRoot
 	cmd.Env = gitCLocaleEnv(cmdEnv)
 	out, err := procutil.OutputWithContext(ctx, cmd)
@@ -121,7 +150,7 @@ func listGitTreeFiles(ctx context.Context, repoRoot, resolvedDir string, cmdEnv 
 		if ctx != nil && ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
-		return nil, fmt.Errorf("git ls-tree %q: %w", ref, err)
+		return nil, fmt.Errorf("git ls-tree %q: %w", commitOID, err)
 	}
 	var files []string
 	for _, raw := range bytes.Split(out, []byte{0}) {
@@ -149,7 +178,13 @@ func (s *gitTreeDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, b
 	if _, ok := s.treeSet[relPath]; !ok {
 		return nil, false, nil
 	}
-	return s.indexSrc.ReadPrefix(relPath, maxBytes)
+	//Why: treeSet already proves relPath exists in the immutable commitOID tree, so read the
+	// blob prefix directly without a redundant gitIndexDocSource.Exists subprocess.
+	data, err := s.indexSrc.readBlobPrefix(relPath, maxBytes)
+	if err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
 }
 
 // bilingualRequiredBase returns the canonical base document required when a localized
@@ -171,11 +206,13 @@ func bilingualRequiredBase(relPath string) (string, bool) {
 	return "", false
 }
 
-func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, ref string, treeFiles []string, eff effectiveGitCommitPolicy) error {
+func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, displayRef, commitOID string, treeFiles []string, eff effectiveGitCommitPolicy) error {
 	treeSet := make(map[string]struct{}, len(treeFiles))
 	var bilingualDocs []string
 	for _, f := range treeFiles {
 		treeSet[f] = struct{}{}
+		//Why: Milestone contracts under docs/design/*.md are internal single-language specs
+		// governed by block_release_with_design_docs rather than bilingual user-facing docs.
 		if isBilingualMarkdownPath(f) && !isDesignDocPath(f) {
 			bilingualDocs = append(bilingualDocs, f)
 		}
@@ -192,7 +229,7 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 			}
 		}
 		if len(missing) > 0 {
-			return fmt.Errorf("git release policy gate blocked release/tag for ref %q: orphan bilingual documentation found: %s", ref, strings.Join(missing, "; "))
+			return fmt.Errorf("git release policy gate blocked release/tag for ref %q: orphan bilingual documentation found: %s", displayRef, strings.Join(missing, "; "))
 		}
 	}
 
@@ -202,7 +239,7 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 				ctx:         ctx,
 				repoRoot:    repoRoot,
 				resolvedDir: resolvedDir,
-				refPrefix:   ref,
+				refPrefix:   commitOID,
 				cmdEnv:      cmdEnv,
 			},
 			treeSet: treeSet,
@@ -237,10 +274,10 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 			}
 		}
 		if len(broken) > 0 {
-			return fmt.Errorf("git release policy gate blocked release/tag for ref %q: broken top-of-file relative markdown links: %s", ref, strings.Join(broken, "; "))
+			return fmt.Errorf("git release policy gate blocked release/tag for ref %q: broken top-of-file relative markdown links: %s", displayRef, strings.Join(broken, "; "))
 		}
 		if len(missingSwitchers) > 0 {
-			return fmt.Errorf("git release policy gate blocked release/tag for ref %q: paired bilingual docs missing top-of-file language switcher: %s", ref, strings.Join(missingSwitchers, "; "))
+			return fmt.Errorf("git release policy gate blocked release/tag for ref %q: paired bilingual docs missing top-of-file language switcher: %s", displayRef, strings.Join(missingSwitchers, "; "))
 		}
 	}
 	return nil

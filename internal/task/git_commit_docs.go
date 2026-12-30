@@ -228,6 +228,14 @@ func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, 
 	if !exists {
 		return nil, false, nil
 	}
+	data, err := s.readBlobPrefix(relPath, maxBytes)
+	if err != nil {
+		return nil, false, err
+	}
+	return data, true, nil
+}
+
+func (s *gitIndexDocSource) readBlobPrefix(relPath string, maxBytes int64) ([]byte, error) {
 	readCtx, cancel := context.WithCancel(s.ctx)
 	defer cancel()
 	cmd := exec.Command("git", s.gitBaseArgs("cat-file", "blob", s.objectSpec(relPath))...)
@@ -243,12 +251,12 @@ func (s *gitIndexDocSource) ReadPrefix(relPath string, maxBytes int64) ([]byte, 
 	cmd.Stdout = stdoutBuf
 	waitErr := procutil.RunWithContext(readCtx, cmd)
 	if s.ctx != nil && s.ctx.Err() != nil {
-		return nil, false, s.ctx.Err()
+		return nil, s.ctx.Err()
 	}
 	if waitErr != nil && !stdoutBuf.reachedLimit {
-		return nil, false, waitErr
+		return nil, waitErr
 	}
-	return stdoutBuf.buf.Bytes(), true, nil
+	return stdoutBuf.buf.Bytes(), nil
 }
 
 type cappedPrefixWriter struct {
