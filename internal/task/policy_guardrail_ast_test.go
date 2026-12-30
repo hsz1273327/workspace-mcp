@@ -200,7 +200,7 @@ func scanBareGitConfigReadPackage(sources map[string]any, allowlist map[string]s
 
 		var walk func(n ast.Node, funcName string)
 		walk = func(n ast.Node, funcName string) {
-			if n == nil {
+			if n == nil || validated[n] {
 				return
 			}
 			switch node := n.(type) {
@@ -245,17 +245,11 @@ func scanBareGitConfigReadPackage(sources map[string]any, allowlist map[string]s
 					}
 				}
 			case *ast.BinaryExpr:
-				if validated[node] {
-					return
-				}
 				if s, ok := evalConstString(node, info); ok && s == "config" {
 					record(node.Pos(), funcName)
 					return
 				}
 			case *ast.BasicLit:
-				if validated[node] {
-					return
-				}
 				if s, ok := evalConstString(node, info); ok && s == "config" {
 					record(node.Pos(), funcName)
 					return
@@ -548,6 +542,15 @@ func bad() {
 }
 `,
 		},
+		{
+			name: "unscoped parenthesized config reports exactly one violation",
+			src: `package sample
+import "os/exec"
+func bad() {
+	_ = exec.Command("git", ("config"), "--get", "user.email")
+}
+`,
+		},
 	}
 	for _, tc := range redCases {
 		t.Run("red/"+tc.name, func(t *testing.T) {
@@ -601,6 +604,16 @@ func bad() {
 import "os/exec"
 func good() {
 	_ = exec.Command("git", "config", "--local", "--get", "remote.origin.url")
+}
+`,
+		},
+		{
+			name: "exec.Command with parenthesized and converted config plus immediate --local",
+			src: `package sample
+import "os/exec"
+func good() {
+	_ = exec.Command("git", ("config"), "--local", "--get", "remote.origin.url")
+	_ = exec.Command("git", string("config"), "--local", "--get", "user.email")
 }
 `,
 		},
