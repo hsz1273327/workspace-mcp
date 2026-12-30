@@ -35,7 +35,7 @@ type ForgeWorkflowPolicy struct {
 
 // WorkflowCheckpointInput defines one structured checkpoint item for create_issue.
 type WorkflowCheckpointInput struct {
-	Kind string `json:"kind"` // research, dev, test, docs, review
+	Kind string `json:"kind"` // research, dev, test, docs, review, signoff
 	Text string `json:"text"`
 }
 
