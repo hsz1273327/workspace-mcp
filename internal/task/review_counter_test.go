@@ -276,3 +276,121 @@ func TestWorkflowGuidanceFnPanicDoesNotLeakTask(t *testing.T) {
 	}
 	mgr.Shutdown()
 }
+
+func TestWorkflowGuidanceFnNotEvaluatedOnCommitOrCapRejection(t *testing.T) {
+	// 1. Post-Start commitBG failure must not evaluate WorkflowGuidanceFn.
+	mgr, proj := newTestManagerWithReminder(t, true, 2)
+	called := false
+	_, err := mgr.launchBGTask(bgLaunchSpec{
+		IDPrefix:     "rev",
+		Kind:         BGTaskKindReview,
+		Project:      proj,
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: commit-fail",
+		WorkflowGuidanceFn: func() string {
+			called = true
+			mgr.RecordReviewRound(proj, "feature/commit-fail")
+			return "should-not-run"
+		},
+		Reserve: func(string) (func(string, *bgTask) error, func(), error) {
+			return func(_ string, bt *bgTask) error {
+				if bt != nil && bt.cmd != nil {
+					_ = bt.cmd.Wait()
+				}
+				return errors.New("simulated commitBG failure")
+			}, func() {}, nil
+		},
+		Prepare: func(ctx context.Context, _, _ string) (*bgPreparedCmd, error) {
+			return &bgPreparedCmd{
+				Cmd:         exec.CommandContext(ctx, "true"),
+				RuntimeMode: runtime.ModeDirect,
+			}, nil
+		},
+	})
+	if err == nil {
+		t.Fatal("expected launchBGTask error when commitBG fails")
+	}
+	if called {
+		t.Fatal("WorkflowGuidanceFn must not be invoked when commitBG fails")
+	}
+	if c, rem := mgr.RecordReviewRound(proj, "feature/commit-fail"); c != 1 || rem {
+		t.Fatalf("expected counter unaffected by commitBG failure, got (%d, %v)", c, rem)
+	}
+
+	// 2. MaxBGTasks admission rejection must not evaluate WorkflowGuidanceFn for
+	// either StartExternalBG or StartInProcessBG.
+	root := t.TempDir()
+	guard, err := security.NewPathGuard(root, config.UnrestrictedAllowlist())
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	outProc := security.NewOutputProcessor(t.TempDir(), 32768, nil)
+	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
+	cappedMgr := NewManager(guard, router, outProc, Limits{
+		DefaultSyncTimeout:           10 * time.Second,
+		MaxSyncTimeout:               30 * time.Second,
+		MaxBGTasks:                   1,
+		WorkflowGuidanceEnabled:      true,
+		ReviewLessonReminderInterval: 2,
+	})
+	t.Cleanup(cappedMgr.Shutdown)
+
+	started := make(chan struct{})
+	release := make(chan struct{})
+	blocker, err := cappedMgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:     "bg",
+		Project:      proj,
+		WorkDir:      t.TempDir(),
+		CommandLabel: "slot-holder",
+		Run: func(ctx context.Context, _ io.Writer) (int, error) {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return 0, nil
+		},
+	})
+	if err != nil {
+		t.Fatalf("StartInProcessBG slot-holder failed: %v", err)
+	}
+	<-started
+	defer func() {
+		close(release)
+		_, _ = cappedMgr.WaitBG(context.Background(), blocker.ID, 0, 4096, 5*time.Second)
+	}()
+
+	if _, err := cappedMgr.StartExternalBG(ExternalBGOptions{
+		IDPrefix:     "rev",
+		Project:      proj,
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: cap-reject-ext",
+		WorkflowGuidanceFn: func() string {
+			cappedMgr.RecordReviewRound(proj, "feature/cap-reject")
+			return "should-not-run"
+		},
+		Prepare: func(ctx context.Context) (*exec.Cmd, func(), error) {
+			return exec.CommandContext(ctx, "true"), nil, nil
+		},
+	}); err == nil {
+		t.Fatal("expected StartExternalBG rejection when MaxBGTasks is full")
+	}
+	if _, err := cappedMgr.StartInProcessBG(InProcessBGOptions{
+		IDPrefix:     "rev",
+		Project:      proj,
+		WorkDir:      t.TempDir(),
+		CommandLabel: "review_code[diff]: cap-reject-inproc",
+		WorkflowGuidanceFn: func() string {
+			cappedMgr.RecordReviewRound(proj, "feature/cap-reject")
+			return "should-not-run"
+		},
+		Run: func(context.Context, io.Writer) (int, error) {
+			return 0, nil
+		},
+	}); err == nil {
+		t.Fatal("expected StartInProcessBG rejection when MaxBGTasks is full")
+	}
+	if c, rem := cappedMgr.RecordReviewRound(proj, "feature/cap-reject"); c != 1 || rem {
+		t.Fatalf("expected counter unaffected by MaxBGTasks rejection, got (%d, %v)", c, rem)
+	}
+}

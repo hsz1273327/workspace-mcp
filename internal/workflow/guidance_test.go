@@ -554,6 +554,7 @@ func TestNormalizeBranchRef(t *testing.T) {
 		{"refs/pull/123/head", ""},
 		{"828269d", ""},
 		{"0123456789abcdef0123456789abcdef01234567", ""},
+		{"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", ""},
 		{"feature/a~1", ""},
 		{"feature/a^2", ""},
 		{"master..feature/a", ""},
