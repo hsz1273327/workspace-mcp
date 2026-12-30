@@ -26,6 +26,7 @@
 ├── .devcontainer/
 │   └── devcontainer.json           # 本仓库自带的 Go 1.25 DevContainer 开发环境配置
 ├── .github/workflows/
+│   ├── design-guardrail.yml        # 轻量 design/** 护栏：拦截非文档改动并对超过 25 KiB 的设计文档输出非阻塞告警
 │   ├── feature-test.yml            # 功能分支测试、Lint、编译与按需 Docker 构建校验（仅 feature 前缀分支触发）
 │   ├── release.yml                 # Release 触发的跨平台交叉编译与产物发布
 │   └── docker-release.yaml         # Release 触发的多架构容器镜像发布（GHCR + 可选 Docker Hub）
@@ -85,7 +86,7 @@ cp config.example.yaml config.yaml
    - **`review/<slug>`（交互式全范围审计加固）**：专用于风险收敛与安全加固的独立分支，执行自主异构双向审查循环（`修复 -> 推送 -> CI -> 独立 review_code` + 自查）；多轮迭代期间保持 PR 开启，仅当双方均报告清零（**0 Blocker 且 0 Major**）且全部 CI 通过时退出（内置有界震荡熔断机制）。
    - **`doc/<slug>`**：纯文档分支，与源码改动严格隔离（`enforce_doc_branch_only`）。
    - **无人值守 `v0.6.0`（`#131`）**：控制面 `IssueRunner` 按单工单严格运行 `mode="diff"` 差异审查循环，不执行无边界全仓审计。
-2. **分支 CI 校验矩阵**：`.github/workflows/feature-test.yml` 在推送 `feature*`、`fix*`、`review*` 分支（或手动触发）时自动运行，执行 `go vet`、`go test -race`、`golangci-lint`、跨平台编译与按需 Docker 构建校验。
+2. **分支 CI 校验矩阵**：`.github/workflows/feature-test.yml` 在推送 `feature*`、`fix*`、`review*` 分支（或手动触发）时自动运行，执行 `go vet`、`go test -race`、`golangci-lint`、跨平台编译与按需 Docker 构建校验；`.github/workflows/design-guardrail.yml` 在推送 `design/**` 分支或对应 PR 时执行轻量检查（`scripts/check-design-branch.sh`），对 `docs/**` 与根目录 `README*.md` 以外的非文档改动直接 fail-closed 拦截，并对超过 25 KiB 的 `docs/design/*.md` 发出非阻塞告警。
 3. **合并与发布**：CI 全部通过后通过 Pull Request 合并至 `master`；发布 GitHub Release 时自动触发 `.github/workflows/release.yml`（跨平台二进制 + `checksums.txt`）与 `.github/workflows/docker-release.yaml`（`linux/amd64` + `linux/arm64` 多架构容器镜像）。
 
 ## 许可证

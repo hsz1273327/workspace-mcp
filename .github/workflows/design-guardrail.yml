@@ -1,0 +1,45 @@
+name: Design Branch Guardrail
+
+# Lightweight CI guardrail for design/** branches (and PRs from design/**):
+# blocks production/non-doc edits and warns when any docs/design/*.md exceeds 25 KiB.
+on:
+  push:
+    branches:
+      - 'design/**'
+  pull_request:
+    branches:
+      - master
+  workflow_dispatch:
+
+concurrency:
+  group: design-guardrail-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  design-guardrail:
+    name: Design Branch Guardrail
+    if: github.event_name != 'pull_request' || startsWith(github.head_ref, 'design/')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 0
+
+      - name: Check Design Branch Scope & Doc Size
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_REF: ${{ github.base_ref }}
+        run: |
+          set -euo pipefail
+          BASE_BRANCH="master"
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_REF}" ]; then
+            BASE_BRANCH="${PR_BASE_REF}"
+          fi
+          if ! git rev-parse --verify "origin/${BASE_BRANCH}^{commit}" >/dev/null 2>&1; then
+            git fetch --no-tags --depth=1 origin "${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
+          fi
+          bash scripts/check-design-branch.sh "origin/${BASE_BRANCH}"

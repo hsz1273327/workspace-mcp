@@ -26,6 +26,7 @@ A self-hosted control-plane Model Context Protocol (MCP) server written in Go fo
 ├── .devcontainer/
 │   └── devcontainer.json           # Self-hosted Go 1.25 DevContainer for developing workspace-mcp
 ├── .github/workflows/
+│   ├── design-guardrail.yml        # Lightweight design/** guardrail: blocks non-doc edits & warns on >25 KiB design docs
 │   ├── feature-test.yml            # Vet, race tests, lint, compile & on-demand Docker check (feature* branches only)
 │   ├── release.yml                 # Cross-platform binary build & GitHub Release asset upload
 │   └── docker-release.yaml         # Multi-arch (amd64/arm64) container publish on Release
@@ -86,7 +87,7 @@ See [docs/deployment-and-resources.md](docs/deployment-and-resources.md) for the
    - **`review/<slug>` (interactive full-scope audit)**: Dedicated hardening/audit branch that runs an autonomous heterogeneous bilateral review loop (`fix -> push -> CI -> independent review_code` + self-check). Keep the PR open across rounds and stop only when both sides report clean (**0 Blocker & 0 Major**) and all CI checks are green (with a bounded oscillation circuit-breaker).
    - **`doc/<slug>`**: Documentation-only branch isolated from source-code changes (`enforce_doc_branch_only`).
    - **Unattended `v0.6.0` (`#131`)**: The control-plane `IssueRunner` runs strictly `mode="diff"` review loops per issue rather than unbounded full-repo audits.
-2. **Branch CI Matrix**: `.github/workflows/feature-test.yml` runs automatically on pushes to `feature*`, `fix*`, and `review*` branches (plus `workflow_dispatch`) to execute `go vet`, `go test -race`, `golangci-lint`, cross-platform compilation, and on-demand Docker build checks.
+2. **Branch CI Matrix**: `.github/workflows/feature-test.yml` runs automatically on pushes to `feature*`, `fix*`, and `review*` branches (plus `workflow_dispatch`) to execute `go vet`, `go test -race`, `golangci-lint`, cross-platform compilation, and on-demand Docker build checks; `.github/workflows/design-guardrail.yml` runs a lightweight check on `design/**` pushes and PRs (`scripts/check-design-branch.sh`) that fails closed on any non-doc edit outside `docs/**` or root `README*.md` and emits a non-blocking warning when any `docs/design/*.md` exceeds 25 KiB.
 3. **Pull Request & Release**: Merge verified branches into `master` via Pull Request. Publish a GitHub Release to trigger `.github/workflows/release.yml` (cross-compiled binaries + `checksums.txt`) and `.github/workflows/docker-release.yaml` (multi-arch `linux/amd64` + `linux/arm64` images).
 
 ## License

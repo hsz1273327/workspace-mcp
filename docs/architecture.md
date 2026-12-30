@@ -95,5 +95,6 @@
 ## 6. GitHub Actions 自动化与部署
 
 - **功能分支验证（`.github/workflows/feature-test.yml`）**：仅在推送 `feature` 前缀分支（或手动触发）时执行 `go vet`、`go test -race`、`golangci-lint`、编译检查及按需单架构 Docker 构建验证，合并到 `master` 时不触发。
+- **设计分支轻量护栏（`.github/workflows/design-guardrail.yml`）**：在 `design/**` 分支推送及对应 PR 上运行 `scripts/check-design-branch.sh`，以白名单 fail-closed 阻断 `docs/**` 与根目录 `README*.md` 之外的生产源码/脚本/配置改动，并对超过 25 KiB 的 `docs/design/*.md` 输出非阻塞 `::warning` 提示。
 - **二进制发布（`.github/workflows/release.yml`）**：发布 GitHub Release 时交叉编译 `linux/amd64`、`linux/arm64`、`darwin/amd64`、`darwin/arm64`、`windows/amd64` 产物，生成 `checksums.txt` 并上传为 Release 附件。
 - **多架构容器镜像发布（`.github/workflows/docker-release.yaml`）**：发布 GitHub Release 时构建并推送 `linux/amd64` 与 `linux/arm64` 镜像至 GHCR，配置 Docker Hub Secret 时自动双推。
