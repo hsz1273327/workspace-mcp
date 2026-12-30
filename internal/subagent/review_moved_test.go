@@ -6,6 +6,8 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+
+	"github.com/bluekeyes/go-gitdiff/gitdiff"
 	"testing"
 )
 
@@ -658,5 +660,89 @@ diff --git a/internal/bar/b.go b/internal/bar/b.go
 	crossReport := analyzeDiffMovedBlocks(crossPkgSplit, dir)
 	if len(crossReport.ExactMoves) != 1 || crossReport.ExactMoves[0].SamePackage {
 		t.Fatalf("expected bar -> bar_test split resolved via workDir to have SamePackage=false, got %+v", crossReport.ExactMoves)
+	}
+}
+
+func TestAnalyzeDiffMovedBlocks_LeadingBlockCommentPositiveExtraction(t *testing.T) {
+	// Positive test with workDir == "" so fallback cannot mask extractGoPackageFromDiffFile:
+	// both files have a multi-line block-comment license header with an edit inside the header
+	// before `package foo`. Leading-hunk PackageClauseOnly parsing must resolve both sides to
+	// `foo` and classify the unchanged move as SamePackage=true.
+	patch := `diff --git a/internal/foo/src.go b/internal/foo/src.go
+--- a/internal/foo/src.go
++++ b/internal/foo/src.go
+@@ -1,14 +1,8 @@
+ /*
+- * Copyright 2025 Example Corp.
++ * Copyright 2026 Example Corp.
+  * All rights reserved.
+  *
+  * Licensed under MIT.
+  */
+ package foo
+ 
+-func movedHelper(x int) int {
+-	a := x + 1
+-	b := a * 2
+-	c := b + 3
+-	return c
+-}
+diff --git a/internal/foo/dst.go b/internal/foo/dst.go
+--- a/internal/foo/dst.go
++++ b/internal/foo/dst.go
+@@ -1,5 +1,11 @@
+ /*
+  * Copyright 2026 Example Corp.
+  */
+ package foo
+ 
++func movedHelper(x int) int {
++	a := x + 1
++	b := a * 2
++	c := b + 3
++	return c
++}
+`
+	report := analyzeDiffMovedBlocks(patch, "")
+	if len(report.ExactMoves) != 1 {
+		t.Fatalf("expected 1 exact move, got %+v", report.ExactMoves)
+	}
+	if !report.ExactMoves[0].SamePackage {
+		t.Fatalf("expected same-package move under multi-line block-comment header with empty workDir to have SamePackage=true: %+v", report.ExactMoves[0])
+	}
+}
+
+func TestGoPackageResolver_RenameGuardRejectsWorkDirOldSide(t *testing.T) {
+	dir := t.TempDir()
+	// Both old.go and new.go exist on disk in head workDir with `package foo_test`.
+	// If the OldName != NewName guard were removed, resolve("old.go", file, false) would
+	// erroneously read head workDir/old.go and return "foo_test".
+	if err := os.WriteFile(filepath.Join(dir, "old.go"), []byte("package foo_test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "new.go"), []byte("package foo_test\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	renamePatch := `diff --git a/old.go b/new.go
+similarity index 80%
+rename from old.go
+rename to new.go
+--- a/old.go
++++ b/new.go
+@@ -20,2 +20,2 @@
+ // mid-file hunk without package clause
+-func oldLine() int { return 1 }
++func oldLine() int { return 2 }
+`
+	files, _, err := gitdiff.Parse(strings.NewReader(renamePatch))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("gitdiff.Parse failed: err=%v files=%d", err, len(files))
+	}
+	resolver := newGoPackageResolver(dir)
+	if got := resolver.resolve("old.go", files[0], false); got != "" {
+		t.Fatalf("expected old-side resolution on renamed file to refuse head workDir and return empty, got %q", got)
+	}
+	if got := resolver.resolve("new.go", files[0], true); got != "foo_test" {
+		t.Fatalf("expected new-side resolution on renamed file to resolve from workDir as foo_test, got %q", got)
 	}
 }
