@@ -160,6 +160,8 @@ func isShellInterpreter(base string) bool {
 	}
 }
 
+//Why: hand-rolled short-flag cluster scanner for already-tokenized shell interpreter flags;
+// full shell syntax parsing is delegated to mvdan.cc/sh/v3/syntax in shell_guard.go.
 func parseShellInterpShortFlag(tok string) (hasCmdFlag, takesOptArg bool) {
 	if len(tok) < 2 || (tok[0] != '-' && tok[0] != '+') || strings.HasPrefix(tok, "--") || strings.Contains(tok, "=") {
 		return false, false
