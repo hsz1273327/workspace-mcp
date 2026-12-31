@@ -213,6 +213,27 @@ func (c *Client) Do(reqCtx, moduleCtx context.Context, req Request) (*Response, 
 	}, nil
 }
 
+// HTTPClient returns a shallow copy of the underlying hardened *http.Client
+// sharing the SSRF/IP-locking Transport and redirect policy without exposing
+// mutable state of c.
+// Why: Allows Streamable HTTP MCP clients (mcpbridge) to reuse httpx's exact
+// DialContext IP locks and redirect rules without duplicating security code.
+func (c *Client) HTTPClient() *http.Client {
+	if c == nil || c.httpClient == nil {
+		return nil
+	}
+	return &http.Client{
+		Transport:     c.httpClient.Transport,
+		CheckRedirect: c.httpClient.CheckRedirect,
+	}
+}
+
+// PrepareHeaders validates static and secret headers, resolves headers_env
+// fail-closed (missing_secret_env), and returns a redactor seeded with secrets.
+func (c *Client) PrepareHeaders(headers, headersEnv map[string]string) (http.Header, *redact.Redactor, error) {
+	return c.prepareHeaders(Request{Headers: headers, HeadersEnv: headersEnv})
+}
+
 func (c *Client) prepareHeaders(req Request) (http.Header, *redact.Redactor, error) {
 	staticNorm, err := netguard.NormalizeHeaderMap(req.Headers, netguard.ValidateStaticHeaderName)
 	if err != nil {

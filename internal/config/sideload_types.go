@@ -15,6 +15,7 @@ type SideloadConfig struct {
 	Blender        BlenderConfig         `json:"blender" yaml:"blender"`
 	ComfyUI        ComfyUIConfig         `json:"comfyui" yaml:"comfyui"`
 	CustomAPITools []CustomAPIToolConfig `json:"custom_api_tools,omitempty" yaml:"custom_api_tools,omitempty"`
+	MCPServers     []MCPServerConfig     `json:"mcp_servers,omitempty" yaml:"mcp_servers,omitempty"`
 }
 
 // BlenderConfig configures the optional sideloaded Blender render/export runner.
@@ -81,6 +82,25 @@ type CustomAPIEndpointConfig struct {
 	ReadOnly       *bool             `json:"read_only,omitempty" yaml:"read_only,omitempty"`
 }
 
+// MCPServerConfig configures a downstream Streamable HTTP MCP server whose
+// discovered tools are bridged into workspace-mcp at startup.
+type MCPServerConfig struct {
+	Name              string            `json:"name" yaml:"name"`
+	Enabled           *bool             `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	URL               string            `json:"url" yaml:"url"`
+	ToolPrefix        string            `json:"tool_prefix,omitempty" yaml:"tool_prefix,omitempty"`
+	Required          bool              `json:"required,omitempty" yaml:"required,omitempty"`
+	Headers           map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
+	HeadersEnv        map[string]string `json:"headers_env,omitempty" yaml:"headers_env,omitempty"`
+	AllowedTools      []string          `json:"allowed_tools,omitempty" yaml:"allowed_tools,omitempty"`
+	ReadOnlyTools     []string          `json:"read_only_tools,omitempty" yaml:"read_only_tools,omitempty"`
+	TrustReadOnlyHint bool              `json:"trust_readonly_hint,omitempty" yaml:"trust_readonly_hint,omitempty"`
+	Timeout           Duration          `json:"timeout" yaml:"timeout"`
+	MaxConcurrent     int               `json:"max_concurrent" yaml:"max_concurrent"`
+	AllowRedirects    bool              `json:"allow_redirects,omitempty" yaml:"allow_redirects,omitempty"`
+	AllowPrivateDNS   bool              `json:"allow_private_dns,omitempty" yaml:"allow_private_dns,omitempty"`
+}
+
 // DefaultClientConfig returns a baseline BuiltinOAuthClientConfig with omitted-key
 // (Unrestricted) allowlist states so programmatic callers can construct clients
 // matching config-file omission semantics.
@@ -115,6 +135,22 @@ func (t CustomAPIToolConfig) IsEnabled() bool {
 	return *t.Enabled
 }
 
+// DefaultMCPServer returns a baseline MCPServerConfig with documented defaults.
+func DefaultMCPServer() MCPServerConfig {
+	return MCPServerConfig{
+		Timeout:       Duration{Duration: 30 * time.Second},
+		MaxConcurrent: 4,
+	}
+}
+
+// IsEnabled reports the effective enabled state of an MCP server entry (nil defaults to true).
+func (s MCPServerConfig) IsEnabled() bool {
+	if s.Enabled == nil {
+		return true
+	}
+	return *s.Enabled
+}
+
 // UnmarshalJSON seeds default allowlist presence states before decoding a client entry
 // so omitted keys in auth.oauth.builtin.clients map entries stay AllowlistUnrestricted.
 func (c *BuiltinOAuthClientConfig) UnmarshalJSON(data []byte) error {
@@ -145,5 +181,21 @@ func (t *CustomAPIToolConfig) UnmarshalJSON(data []byte) error {
 		return err
 	}
 	*t = CustomAPIToolConfig(aux)
+	return nil
+}
+
+// UnmarshalJSON seeds documented defaults before decoding an MCPServerConfig entry
+// so omitted numeric/duration fields get defaults while explicit <= 0 values fail validation.
+func (s *MCPServerConfig) UnmarshalJSON(data []byte) error {
+	//Why: Reject explicit JSON null entries in mcp_servers instead of silently adopting seeded defaults.
+	if bytes.Equal(bytes.TrimSpace(data), []byte("null")) {
+		return fmt.Errorf("MCP server config cannot be null")
+	}
+	type serverAlias MCPServerConfig
+	aux := serverAlias(DefaultMCPServer())
+	if err := decodeStrictJSON(data, &aux); err != nil {
+		return err
+	}
+	*s = MCPServerConfig(aux)
 	return nil
 }
