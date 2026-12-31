@@ -5,6 +5,7 @@ package procutil
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"sync"
@@ -67,24 +68,144 @@ func TestWaitWithContextClosesOwnedPinBeforeReturningAndPreservesNewerPin(t *tes
 		t.Fatalf("expected owned pin detached and closed before WaitWithContext returned")
 	}
 
-	// Verify closePinIfSame never detaches/closes a newer pin installed on the reused guard.
-	cmd2 := exec.Command("sleep", "2")
+	// Exercise a real late bounded-fallback waiter race on a reused ReapGuard:
+	// hold cmd1's waiter in waitBeforeReapInWaitFn while cmd1 returns via bounded
+	// fallback, then reuse the same guard for cmd2 and release cmd1's waiter.
+	origWait := waitBeforeReapInWaitFn
+	origSafe := processKillSafeAfterReapInWaitFn
+	origPin := pinProcessGroupInWaitFn
+	defer func() {
+		waitBeforeReapInWaitFn = origWait
+		processKillSafeAfterReapInWaitFn = origSafe
+		pinProcessGroupInWaitFn = origPin
+	}()
+
+	releaseOldWaiter := make(chan struct{})
+	oldWaiterEntered := make(chan struct{})
+	waitBeforeReapInWaitFn = func(_ *exec.Cmd) bool {
+		close(oldWaiterEntered)
+		<-releaseOldWaiter
+		return false
+	}
+	processKillSafeAfterReapInWaitFn = func(_ *exec.Cmd) bool { return false }
+	pinProcessGroupInWaitFn = func(_ *exec.Cmd) *ProcessGroupPin { return nil }
+
+	// Deliberately omit ConfigureManagedProcessGroup so KillProcessGroup fails
+	// with ESRCH and triggers bounded fallback while the waiter goroutine is held.
+	cmd1 := exec.Command("sleep", "30")
+	cmd1.WaitDelay = 80 * time.Millisecond
+	if err := cmd1.Start(); err != nil {
+		t.Fatalf("cmd1.Start: %v", err)
+	}
+	t.Cleanup(func() { _ = cmd1.Process.Kill() })
+
+	ctx1, cancel1 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel1()
+	err1, timedOut1 := WaitWithContext(ctx1, cmd1, reaped, nil)
+	if !timedOut1 || err1 == nil {
+		t.Fatalf("expected bounded fallback error for cmd1, got (err=%v, timedOut=%v)", err1, timedOut1)
+	}
+	<-oldWaiterEntered
+
+	// Reuse the same ReapGuard for cmd2 before cmd1's late waiter exits.
+	cmd2 := exec.Command("sleep", "5")
 	if err := cmd2.Start(); err != nil {
 		t.Fatalf("cmd2.Start: %v", err)
 	}
 	defer func() {
+		reaped.ClosePin()
 		_ = cmd2.Process.Kill()
 		_ = cmd2.Wait()
 	}()
-	reaped.Pin(cmd2)
-	reaped.closePinIfSame(installedPin)
+	if !reaped.Pin(cmd2) {
+		t.Fatalf("expected reaped.Pin(cmd2) to succeed")
+	}
+	// Kill cmd1 and let its late waiter finish and run markReapedIfGen + closePinIfSame.
+	_ = cmd1.Process.Kill()
+	close(releaseOldWaiter)
+	procPath := fmt.Sprintf("/proc/%d", cmd1.Process.Pid)
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		if _, err := os.Stat(procPath); errors.Is(err, os.ErrNotExist) {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond)
+
+	if reaped.IsReaped() {
+		t.Fatalf("late bounded-fallback waiter poisoned reaped flag for newer cmd2")
+	}
 	reaped.mu.Lock()
 	currentPin := reaped.pin
 	reaped.mu.Unlock()
 	if currentPin == nil || !currentPin.MatchesCmd(cmd2) {
-		t.Fatalf("stale closePinIfSame unexpectedly detached newer command's pin")
+		t.Fatalf("late bounded-fallback waiter unexpectedly detached newer cmd2 pin")
 	}
-	reaped.ClosePin()
+}
+
+func TestWaitWithContextDetachesMismatchedPinWhenReplacementPinFails(t *testing.T) {
+	if !probeLinuxPidfdUsable() {
+		t.Skip("pidfd not supported in this environment")
+	}
+	cmdOld := exec.Command("sleep", "5")
+	if err := cmdOld.Start(); err != nil {
+		t.Fatalf("cmdOld.Start: %v", err)
+	}
+	defer func() {
+		_ = cmdOld.Process.Kill()
+		_ = cmdOld.Wait()
+	}()
+	guard := &ReapGuard{}
+	if !guard.Pin(cmdOld) {
+		t.Fatalf("expected guard.Pin(cmdOld) to succeed")
+	}
+	guard.mu.Lock()
+	oldPin := guard.pin
+	guard.mu.Unlock()
+
+	origPin := pinProcessGroupInWaitFn
+	pinProcessGroupInWaitFn = func(_ *exec.Cmd) *ProcessGroupPin { return nil }
+	defer func() { pinProcessGroupInWaitFn = origPin }()
+
+	cmdNew := exec.Command("true")
+	ConfigureManagedProcessGroup(cmdNew)
+	if err := cmdNew.Start(); err != nil {
+		t.Fatalf("cmdNew.Start: %v", err)
+	}
+	if err, _ := WaitWithContext(context.Background(), cmdNew, guard, nil); err != nil {
+		t.Fatalf("WaitWithContext(cmdNew): %v", err)
+	}
+	if oldPin.Pinned() || guard.Pinned() {
+		t.Fatalf("expected mismatched old pin to be detached and closed when replacement pin returned nil")
+	}
+}
+
+func TestProcessGroupPinMatchesCmdRejectsDifferentProcessWithSamePID(t *testing.T) {
+	if !probeLinuxPidfdUsable() {
+		t.Skip("pidfd not supported in this environment")
+	}
+	cmd := exec.Command("sleep", "5")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+	pin := PinProcessGroup(cmd)
+	if pin == nil {
+		t.Skip("pidfd_open unavailable")
+	}
+	defer pin.Close()
+	if !pin.MatchesCmd(cmd) {
+		t.Fatalf("expected pin to match its own started cmd")
+	}
+	// Simulate PID reuse with a distinct *os.Process instance carrying the same numeric PID.
+	recycled := &exec.Cmd{Process: &os.Process{Pid: cmd.Process.Pid}}
+	if pin.MatchesCmd(recycled) {
+		t.Fatalf("MatchesCmd must reject a distinct *os.Process even when numeric PID matches")
+	}
 }
 
 func TestProcessGroupPinConcurrentSignalAndCloseRace(t *testing.T) {

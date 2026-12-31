@@ -110,6 +110,7 @@ type ProcessGroupPin struct {
 	once   sync.Once
 	closed atomic.Bool
 	fd     int
+	proc   *os.Process
 	pid    int
 }
 
@@ -125,12 +126,15 @@ func PinProcessGroup(cmd *exec.Cmd) *ProcessGroupPin {
 	if err != nil {
 		return nil
 	}
-	return &ProcessGroupPin{fd: fd, pid: cmd.Process.Pid}
+	return &ProcessGroupPin{fd: fd, proc: cmd.Process, pid: cmd.Process.Pid}
 }
 
-// MatchesCmd reports whether p is pinned to cmd's current leader PID.
+// MatchesCmd reports whether p is pinned to cmd's exact started os.Process
+// instance and leader PID.
+// Why: Matching only numeric PID would falsely match a recycled PID after reap.
 func (p *ProcessGroupPin) MatchesCmd(cmd *exec.Cmd) bool {
-	return p.Pinned() && cmd != nil && cmd.Process != nil && cmd.Process.Pid > 0 && p.pid == cmd.Process.Pid
+	return p.Pinned() && cmd != nil && cmd.Process != nil && cmd.ProcessState == nil &&
+		cmd.Process.Pid > 0 && p.proc == cmd.Process && p.pid == cmd.Process.Pid
 }
 
 // Pinned reports whether this handle holds an open pidfd for the started leader

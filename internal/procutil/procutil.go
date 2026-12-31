@@ -84,6 +84,7 @@ func ExtractExitCode(cmd *exec.Cmd, err error) int {
 type ReapGuard struct {
 	mu               sync.Mutex
 	reaped           bool
+	gen              uint64
 	pin              *ProcessGroupPin
 	safePostReapKill atomic.Bool
 }
@@ -95,21 +96,31 @@ func (g *ReapGuard) Pin(cmd *exec.Cmd) bool {
 	if g == nil {
 		return false
 	}
-	//Why: Detach and close any previously attached pin BEFORE evaluating
-	// ProcessKillSafeAfterReap so /proc/self/fd inspection only observes Go's
-	// internal os.Process pidfd and never aliases our own earlier pin.
+	//Why: Detach and close any previously attached pin and advance the guard's
+	// generation BEFORE evaluating ProcessKillSafeAfterReap so /proc/self/fd
+	// inspection only observes Go's internal os.Process pidfd and any late
+	// bounded-fallback waiter from an earlier command cannot poison reaped/pin.
 	g.mu.Lock()
 	old := g.pin
 	g.pin = nil
+	g.gen++
+	myGen := g.gen
+	g.reaped = false
 	g.mu.Unlock()
 	old.Close()
 	hasHandle := ProcessKillSafeAfterReap(cmd)
 	pin := PinProcessGroup(cmd)
-	g.safePostReapKill.Store(hasHandle && (runtime.GOOS != "linux" || pin.Pinned()))
+	safe := hasHandle && (runtime.GOOS != "linux" || pin.Pinned())
 	g.mu.Lock()
-	g.pin = pin
+	if g.gen == myGen {
+		g.pin = pin
+		g.safePostReapKill.Store(safe)
+		g.mu.Unlock()
+		return pin.Pinned()
+	}
 	g.mu.Unlock()
-	return pin.Pinned()
+	pin.Close()
+	return false
 }
 
 // SafePostReapKill reports whether Pin observed a race-free kernel handle for cmd.
@@ -167,6 +178,20 @@ func (g *ReapGuard) MarkReaped() {
 	g.mu.Unlock()
 }
 
+// markReapedIfGen marks the guard reaped only when its active generation still
+// matches gen, preventing a late bounded-fallback waiter from an earlier command
+// from poisoning a newer command that reused the same ReapGuard.
+func (g *ReapGuard) markReapedIfGen(gen uint64) {
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	if g.gen == gen {
+		g.reaped = true
+	}
+	g.mu.Unlock()
+}
+
 // IsReaped reports whether MarkReaped has been called.
 func (g *ReapGuard) IsReaped() bool {
 	if g == nil {
@@ -195,6 +220,26 @@ func (g *ReapGuard) DoIfNotReaped(fn func()) bool {
 	// the leader. Strictly refuse raw -pid signaling once MarkReaped() is called
 	// even when a pidfd pin is attached.
 	if g.reaped {
+		return false
+	}
+	fn()
+	return true
+}
+
+// doIfNotReapedForGen is a generation-scoped variant of DoIfNotReaped so a
+// stale WaitWithContext cancellation path never signals under a newer command's
+// reset reaped flag.
+func (g *ReapGuard) doIfNotReapedForGen(gen uint64, fn func()) bool {
+	if fn == nil {
+		return false
+	}
+	if g == nil {
+		fn()
+		return true
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.gen != gen || g.reaped {
 		return false
 	}
 	fn()
@@ -243,36 +288,61 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	reaped.mu.Lock()
 	existingPin := reaped.pin
 	existingSafe := reaped.safePostReapKill.Load()
+	myGen := reaped.gen
 	reaped.mu.Unlock()
 	var safePostReapKill bool
 	var ownedPin *ProcessGroupPin
-	//Why: Only reuse an existing pin when it matches cmd's current leader PID so
-	// reusing a ReapGuard across commands never inherits a stale command's pin or flag.
+	//Why: Only reuse an existing pin when it matches cmd's exact started os.Process
+	// instance and leader PID so reusing a ReapGuard across commands (even after
+	// PID recycling) never inherits a stale command's pin or safePostReapKill flag.
 	if existingPin.MatchesCmd(cmd) {
 		safePostReapKill = existingSafe
 		ownedPin = existingPin
 	} else {
+		//Why: Detach and close any mismatched prior pin and advance generation
+		// BEFORE evaluating ProcessKillSafeAfterReap so (1) /proc/self/fd never
+		// aliases a stale pin, (2) a nil replacement pin never leaves the mismatched
+		// pin attached to reaped.pin, and (3) a late waiter from an earlier command
+		// cannot mark this generation reaped.
+		reaped.mu.Lock()
+		var stalePin *ProcessGroupPin
+		if reaped.pin == existingPin {
+			stalePin = reaped.pin
+			reaped.pin = nil
+		}
+		reaped.gen++
+		myGen = reaped.gen
+		reaped.reaped = false
+		reaped.mu.Unlock()
+		stalePin.Close()
+
 		//Why: Evaluate ProcessKillSafeAfterReap BEFORE PinProcessGroup opens our own
 		// pidfd so /proc/self/fd inspection only observes Go's internal os.Process pidfd.
 		hasHandle := processKillSafeAfterReapInWaitFn(cmd)
 		pin := pinProcessGroupInWaitFn(cmd)
 		pinned := pin.Pinned()
-		if pinned {
-			reaped.mu.Lock()
-			old := reaped.pin
-			reaped.pin = pin
-			reaped.mu.Unlock()
-			old.Close()
-			ownedPin = pin
-		} else {
-			pin.Close()
-		}
 		//Why: Require per-process kernel handle verification (ProcessKillSafeAfterReap)
 		// plus an active Linux pidfd pin before authorizing early MarkReaped() + post-reap
 		// os.Process.Kill() fallback, so partial pidfd syscall blocks (e.g. clone(CLONE_PIDFD)
 		// or pidfd_send_signal blocked by seccomp) never degrade to raw PID signaling.
 		safePostReapKill = hasHandle && (runtime.GOOS != "linux" || pinned)
-		reaped.safePostReapKill.Store(safePostReapKill)
+		reaped.mu.Lock()
+		if reaped.gen == myGen {
+			reaped.safePostReapKill.Store(safePostReapKill)
+			if pinned {
+				old := reaped.pin
+				reaped.pin = pin
+				reaped.mu.Unlock()
+				old.Close()
+				ownedPin = pin
+			} else {
+				reaped.mu.Unlock()
+				pin.Close()
+			}
+		} else {
+			reaped.mu.Unlock()
+			pin.Close()
+		}
 	}
 	var leaderExited atomic.Bool
 	waitDone := make(chan error, 1)
@@ -286,20 +356,20 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		if waitBeforeReapFn(cmd) {
 			KillProcessGroupOrProcess(cmd, syscall.SIGKILL)
 			leaderExited.Store(true)
-			reaped.MarkReaped()
+			reaped.markReapedIfGen(myGen)
 		} else if safePostReapKill {
 			//Why: WaitBeforeReap is unavailable, but this OS guarantees race-free
 			// os.Process.Kill() concurrently with cmd.Wait() (Windows HANDLE / Linux
 			// pidfd). Mark reaped BEFORE cmd.Wait() so cancellation falls back to
 			// cmd.Process.Kill() instead of racing raw kill(-pid) with kernel reap.
-			reaped.MarkReaped()
+			reaped.markReapedIfGen(myGen)
 		}
 		//Why: When WaitBeforeReap fails on platforms without race-free post-reap
 		// os.Process.Kill() (e.g. Darwin/BSD under kqueue FD exhaustion or Solaris/AIX),
 		// leave reaped unmarked until cmd.Wait() returns so cancellation can still
 		// terminate a live process instead of hanging indefinitely on <-waitDone.
 		err := cmd.Wait()
-		reaped.MarkReaped()
+		reaped.markReapedIfGen(myGen)
 		//Why: Detach and close only this waiter's ownedPin BEFORE signaling waitDone
 		// so neither a normal return nor a late bounded-fallback waiter can ever
 		// detach or close a newer command's pin if the caller reused ReapGuard.
@@ -328,13 +398,13 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 					// os.Process.Kill (e.g. Darwin/BSD/Solaris), prefer an open pidfd pin
 					// when group signaling fails, and never fall back to raw kill(pid)
 					// that could hit a recycled PID.
-					if !reaped.DoIfNotReaped(func() {
+					if !reaped.doIfNotReapedForGen(myGen, func() {
 						if err := KillProcessGroup(cmd, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.EINVAL) {
 							if safePostReapKill && cmd.Process != nil {
 								if ferr := processKillFallbackFn(cmd); ferr != nil && !errors.Is(ferr, os.ErrProcessDone) {
 									unsafeKillErr = errors.Join(err, ferr)
 								}
-							} else if pinErr := reaped.pin.Signal(syscall.SIGKILL); pinErr != nil {
+							} else if pinErr := ownedPin.Signal(syscall.SIGKILL); pinErr != nil {
 								unsafeKillErr = errors.Join(err, pinErr)
 							}
 						}
@@ -343,13 +413,8 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 							if ferr := processKillFallbackFn(cmd); ferr != nil && !errors.Is(ferr, os.ErrProcessDone) {
 								unsafeKillErr = ferr
 							}
-						} else {
-							reaped.mu.Lock()
-							pinErr := reaped.pin.Signal(syscall.SIGKILL)
-							reaped.mu.Unlock()
-							if pinErr != nil {
-								unsafeKillErr = pinErr
-							}
+						} else if pinErr := ownedPin.Signal(syscall.SIGKILL); pinErr != nil {
+							unsafeKillErr = pinErr
 						}
 					}
 				}

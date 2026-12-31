@@ -80,8 +80,8 @@ func openLeafRegularNoFollow(root *os.Root, base, origPath string) (*os.File, os
 // OpenRegularNoFollowOwnedByCurrentUID opens a regular non-symlink file beneath
 // anchorDir, walking every intermediate directory without following symlinks,
 // and verifies via kernel fstat that both the immediate parent directory (owned
-// by current UID and non-group/world-writable) and the opened file are owned by
-// the current UID.
+// by current UID and non-group/world-writable) and the opened file (owned by
+// current UID and non-group/world-writable) cannot be tampered with by other users.
 func OpenRegularNoFollowOwnedByCurrentUID(anchorDir, filePath string) (*os.File, os.FileInfo, error) {
 	root, base, err := openParentPinnedUnderBase(anchorDir, filePath)
 	if err != nil {
@@ -118,6 +118,12 @@ func OpenRegularNoFollowOwnedByCurrentUID(anchorDir, filePath string) (*os.File,
 	if int(st.Uid) != os.Getuid() {
 		_ = f.Close()
 		return nil, nil, fmt.Errorf("safefs: file %q is owned by uid %d, want %d", filePath, st.Uid, os.Getuid())
+	}
+	//Why: Reject group/world-writable file modes even inside an owner-owned
+	// parent directory so another local user cannot modify file contents in place.
+	if st.Mode&0o022 != 0 {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("safefs: file %q has unsafe permissions %#o", filePath, st.Mode&0o777)
 	}
 	return f, stat, nil
 }
