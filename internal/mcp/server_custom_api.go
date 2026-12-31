@@ -37,14 +37,18 @@ func hasEnabledCustomAPITools(cfg *config.Config) bool {
 }
 
 func buildAutoSideloadModules(deps Dependencies, authz *security.ClientAuthorizer) ([]SideloadModule, error) {
-	modules := make([]SideloadModule, 0, len(deps.SideloadModules)+1)
+	modules := make([]SideloadModule, 0, len(deps.SideloadModules)+2)
 	hasCustomAPI := false
+	hasMCPServers := false
 	for _, m := range deps.SideloadModules {
 		if m == nil {
 			continue
 		}
-		if m.Name() == customAPISideloadModuleName {
+		switch m.Name() {
+		case customAPISideloadModuleName:
 			hasCustomAPI = true
+		case mcpBridgeSideloadModuleName:
+			hasMCPServers = true
 		}
 		modules = append(modules, m)
 	}
@@ -54,6 +58,9 @@ func buildAutoSideloadModules(deps Dependencies, authz *security.ClientAuthorize
 			return nil, err
 		}
 		modules = append(modules, mod)
+	}
+	if !hasMCPServers && hasEnabledMCPServers(deps.Config) {
+		modules = append(modules, newMCPBridgeSideloadModule(deps, authz))
 	}
 	return modules, nil
 }

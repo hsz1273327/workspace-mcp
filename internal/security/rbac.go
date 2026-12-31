@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
@@ -50,7 +52,14 @@ func (m TrustMode) String() string {
 	}
 }
 
+// DynamicSideloadTool records runtime-discovered metadata for a proxied MCP->Tool.
+type DynamicSideloadTool struct {
+	Name     string
+	ReadOnly bool
+}
+
 type compiledClientPolicy struct {
+	role                         string
 	effectiveTools               map[string]bool
 	allowedProjects              config.StringAllowlist
 	maxBGWaitTimeout             time.Duration
@@ -71,6 +80,8 @@ type ClientAuthorizer struct {
 	workspaceRoot            string
 	workspaceAllowedProjects config.StringAllowlist
 	policies                 map[string]compiledClientPolicy
+	dynMu                    sync.Mutex
+	dynamicSideloads         atomic.Pointer[map[string]DynamicSideloadTool]
 }
 
 // NewAuthorizerFromPlan validates Stage B RBAC semantics from a sealed RuntimePlan.
@@ -238,13 +249,14 @@ func compileClientPolicy(clientID string, cv config.ClientPolicyView, view confi
 		return compiledClientPolicy{}, fmt.Errorf("%s.sideload_allowed_tools: %w", prefix, err)
 	}
 
+	mcpPrefixes := view.MCPServerPrefixes()
 	denied := make(map[string]bool)
 	for _, rawTool := range cv.DeniedTools() {
 		t := strings.TrimSpace(rawTool)
 		if t == "" {
 			continue
 		}
-		if !cat.Contains(t) {
+		if !cat.Contains(t) && !matchesMCPServerPrefix(t, mcpPrefixes) {
 			return compiledClientPolicy{}, fmt.Errorf("unknown %s.denied_tools entry %q", prefix, rawTool)
 		}
 		denied[t] = true
@@ -306,6 +318,15 @@ func compileClientPolicy(clientID string, cv config.ClientPolicyView, view confi
 			}
 			spec, ok := cat.Lookup(t)
 			if !ok {
+				//Why: Dynamic MCP->Tools (<prefix>_<tool>) are discovered at server startup after
+				// Stage B runs; accept valid prefix-matched names here and enforce ReadOnly/write
+				// gating fail-closed once discovered tools are registered.
+				if matchesMCPServerPrefix(t, mcpPrefixes) {
+					if !denied[t] {
+						effective[t] = true
+					}
+					continue
+				}
 				return compiledClientPolicy{}, fmt.Errorf("unknown %s.sideload_allowed_tools entry %q", prefix, rawTool)
 			}
 			if spec.Domain != toolmeta.DomainSideload {
@@ -373,6 +394,7 @@ func compileClientPolicy(clientID string, cv config.ClientPolicyView, view confi
 	hasSharedWrite := cv.AllowSharedSpaceWrite() && enabled.Contains(ToolSharedAssets) && effective[ToolSharedAssets]
 
 	return compiledClientPolicy{
+		role:                         role,
 		effectiveTools:               effective,
 		allowedProjects:              projects,
 		maxBGWaitTimeout:             cv.MaxBGWaitTimeout(),
@@ -431,23 +453,107 @@ func (a *ClientAuthorizer) TrustMode() TrustMode {
 	return a.trustMode
 }
 
+func matchesMCPServerPrefix(toolName string, prefixes []string) bool {
+	if len(prefixes) == 0 || toolmeta.ValidateToolName(toolName) != nil {
+		return false
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(toolName, p+"_") {
+			return true
+		}
+	}
+	return false
+}
+
+// IsStaticToolName reports whether toolName is registered in the static Stage A catalog
+// (built-in tools, fixed sideload specs, and declared custom_api_tools).
+func (a *ClientAuthorizer) IsStaticToolName(toolName string) bool {
+	if !a.isReady() {
+		return false
+	}
+	return a.catalog.Contains(strings.TrimSpace(toolName))
+}
+
+// RegisterDynamicSideloadTools atomically registers startup-discovered MCP->Tools
+// after verifying none collide with the static catalog or duplicate each other.
+func (a *ClientAuthorizer) RegisterDynamicSideloadTools(tools []DynamicSideloadTool) error {
+	if !a.isReady() {
+		return errors.New("security: authorizer is not initialized")
+	}
+	a.dynMu.Lock()
+	defer a.dynMu.Unlock()
+
+	next := make(map[string]DynamicSideloadTool, len(tools))
+	if cur := a.dynamicSideloads.Load(); cur != nil {
+		for k, v := range *cur {
+			next[k] = v
+		}
+	}
+	for _, dt := range tools {
+		name := strings.TrimSpace(dt.Name)
+		if err := toolmeta.ValidateToolName(name); err != nil {
+			return fmt.Errorf("security: invalid dynamic sideload tool name %q: %w", dt.Name, err)
+		}
+		if a.catalog.Contains(name) {
+			return fmt.Errorf("security: dynamic sideload tool %q collides with static catalog", name)
+		}
+		if _, dup := next[name]; dup {
+			return fmt.Errorf("security: duplicate dynamic sideload tool %q", name)
+		}
+		next[name] = DynamicSideloadTool{Name: name, ReadOnly: dt.ReadOnly}
+	}
+	a.dynamicSideloads.Store(&next)
+	return nil
+}
+
+func (a *ClientAuthorizer) lookupDynamicSideload(toolName string) (DynamicSideloadTool, bool) {
+	if a == nil {
+		return DynamicSideloadTool{}, false
+	}
+	cur := a.dynamicSideloads.Load()
+	if cur == nil {
+		return DynamicSideloadTool{}, false
+	}
+	dt, ok := (*cur)[toolName]
+	return dt, ok
+}
+
 // AuthorizeTool reports whether the caller in ctx is permitted to invoke toolName.
 func (a *ClientAuthorizer) AuthorizeTool(ctx context.Context, toolName string) bool {
 	if !a.isReady() {
 		return false
 	}
 	t := strings.TrimSpace(toolName)
-	if t == "" || !a.configuredEnabled.Contains(t) {
+	if t == "" {
+		return false
+	}
+	if a.configuredEnabled.Contains(t) {
+		if a.trustMode == TrustDeploymentWide {
+			return true
+		}
+		_, pol, ok := a.lookupClient(ctx)
+		if !ok {
+			return false
+		}
+		return pol.effectiveTools[t]
+	}
+	dyn, ok := a.lookupDynamicSideload(t)
+	if !ok {
 		return false
 	}
 	if a.trustMode == TrustDeploymentWide {
 		return true
 	}
 	_, pol, ok := a.lookupClient(ctx)
-	if !ok {
+	if !ok || !pol.effectiveTools[t] {
 		return false
 	}
-	return pol.effectiveTools[t]
+	//Why: Dynamic MCP->Tools read/write classification is only known at startup discovery;
+	// fail closed if a reviewer client was configured with a tool that turned out to be write-capable.
+	if !dyn.ReadOnly && pol.role == RoleReviewer {
+		return false
+	}
+	return true
 }
 
 // AuthorizeProject reports whether the caller in ctx is permitted to access projectID.
@@ -535,8 +641,14 @@ func (a *ClientAuthorizer) AuthorizeSideloadWrite(ctx context.Context, toolName 
 		return false
 	}
 	t := strings.TrimSpace(toolName)
-	spec, ok := a.catalog.Lookup(t)
-	if !ok || spec.Domain != toolmeta.DomainSideload || spec.Access != toolmeta.AccessWrite {
+	if spec, ok := a.catalog.Lookup(t); ok {
+		if spec.Domain != toolmeta.DomainSideload || spec.Access != toolmeta.AccessWrite {
+			return false
+		}
+		return a.AuthorizeTool(ctx, t)
+	}
+	dyn, ok := a.lookupDynamicSideload(t)
+	if !ok || dyn.ReadOnly {
 		return false
 	}
 	return a.AuthorizeTool(ctx, t)
