@@ -7,7 +7,6 @@ import (
 	"errors"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -81,7 +80,7 @@ func TestReapGuardStickyReapedAndSingleCommandFailClosed(t *testing.T) {
 
 	// 2. Attempting to reuse the reaped guard for a new live command cmd2 must
 	// keep the old guard reaped (so stale cmd1 Cancel closures stay blocked),
-	// while WaitWithContext isolates cmd2 onto a fresh local guard cleanly.
+	// and WaitWithContext must fail closed with ErrGuardOwnerMismatch.
 	cmd2 := exec.Command("sleep", "5")
 	ConfigureManagedProcessGroup(cmd2)
 	if err := cmd2.Start(); err != nil {
@@ -101,15 +100,15 @@ func TestReapGuardStickyReapedAndSingleCommandFailClosed(t *testing.T) {
 		t.Fatalf("stale cmd1 Cancel closure ran after Pin(cmd2) attempted reuse")
 	}
 
-	// Actually exercise WaitWithContext isolating live cmd2 from the reaped cmd1 guard.
+	// WaitWithContext must fail closed on owner mismatch instead of silently falling back.
 	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel2()
 	err2, timedOut2 := WaitWithContext(ctx2, cmd2, reaped, nil)
-	if !timedOut2 || err2 == nil {
-		t.Fatalf("expected isolated WaitWithContext(cmd2) to terminate on timeout, got (err=%v, timedOut=%v)", err2, timedOut2)
+	if timedOut2 || !errors.Is(err2, ErrGuardOwnerMismatch) {
+		t.Fatalf("expected WaitWithContext(cmd2) to fail closed with ErrGuardOwnerMismatch, got (err=%v, timedOut=%v)", err2, timedOut2)
 	}
 	if !reaped.IsReaped() {
-		t.Fatalf("isolated WaitWithContext(cmd2) unexpectedly cleared cmd1 guard's reaped flag")
+		t.Fatalf("WaitWithContext(cmd2) unexpectedly cleared cmd1 guard's reaped flag")
 	}
 
 	// 3. Passing an already-reaped command to WaitWithContext with an expired context
@@ -152,12 +151,13 @@ func TestWaitWithContextIsolatesMismatchedLiveGuardWithoutTouchingOldPin(t *test
 	if err := cmdNew.Start(); err != nil {
 		t.Fatalf("cmdNew.Start: %v", err)
 	}
-	if err, _ := WaitWithContext(context.Background(), cmdNew, guard, nil); err != nil {
-		t.Fatalf("WaitWithContext(cmdNew): %v", err)
+	defer func() { _ = cmdNew.Wait() }()
+	if err, timedOut := WaitWithContext(context.Background(), cmdNew, guard, nil); timedOut || !errors.Is(err, ErrGuardOwnerMismatch) {
+		t.Fatalf("expected WaitWithContext(cmdNew) to fail closed with ErrGuardOwnerMismatch, got (err=%v, timedOut=%v)", err, timedOut)
 	}
-	// Mismatched guard must be isolated: cmdOld's pin remains intact and guard is not prematurely reaped.
+	// Mismatched guard must fail closed without touching cmdOld's pin or prematurely reaping guard.
 	if !oldPin.Pinned() || !oldPin.MatchesCmd(cmdOld) {
-		t.Fatalf("expected cmdOld's pin to remain intact when WaitWithContext isolated cmdNew")
+		t.Fatalf("expected cmdOld's pin to remain intact when WaitWithContext rejected cmdNew")
 	}
 	if guard.IsReaped() {
 		t.Fatalf("WaitWithContext(cmdNew) must not mark cmdOld's live guard as reaped")
@@ -275,34 +275,6 @@ func TestWaitWithContextTransfersSameCmdPinFromReapedGuardWithoutAliasing(t *tes
 	if guard.Pinned() || origPin.Pinned() {
 		t.Fatalf("expected transferred pin detached from caller guard and closed after wait")
 	}
-}
-
-func countProcSelfPidfdsForPID(t *testing.T, pid int) int {
-	t.Helper()
-	entries, err := os.ReadDir("/proc/self/fd")
-	if err != nil {
-		t.Fatalf("ReadDir /proc/self/fd: %v", err)
-	}
-	wantLine := "Pid:\t" + strconv.Itoa(pid)
-	count := 0
-	for _, entry := range entries {
-		name := entry.Name()
-		target, err := os.Readlink("/proc/self/fd/" + name)
-		if err != nil || target != "anon_inode:[pidfd]" {
-			continue
-		}
-		info, err := os.ReadFile("/proc/self/fdinfo/" + name)
-		if err != nil {
-			continue
-		}
-		for _, line := range strings.Split(string(info), "\n") {
-			if strings.TrimSpace(line) == wantLine {
-				count++
-				break
-			}
-		}
-	}
-	return count
 }
 
 func TestReapGuardConcurrentSameCmdPinNoLeakOrFalseSafePostReapKill(t *testing.T) {
@@ -510,7 +482,7 @@ func TestWaitWithContextBoundedFallbackReleasesPinAndKeepsWaitInFlight(t *testin
 	waiterDone := func() bool {
 		guard.mu.Lock()
 		defer guard.mu.Unlock()
-		return !guard.waitInFlight && guard.reaped
+		return guard.state == reapStateReaped
 	}
 	defer func() {
 		_ = cmd.Process.Kill()
@@ -528,14 +500,10 @@ func TestWaitWithContextBoundedFallbackReleasesPinAndKeepsWaitInFlight(t *testin
 	}
 
 	guard.mu.Lock()
-	inFlight := guard.waitInFlight
-	pinOwned := guard.pinOwnedByWaiter
+	st := guard.state
 	guard.mu.Unlock()
-	if pinOwned {
-		t.Fatalf("expected pinOwnedByWaiter=false after bounded-fallback return")
-	}
-	if !inFlight {
-		t.Fatalf("expected waitInFlight=true while background cmd.Wait() is still blocked")
+	if st != reapStateWaitFallback {
+		t.Fatalf("expected state=%v after bounded-fallback return while background cmd.Wait() is still blocked, got %v", reapStateWaitFallback, st)
 	}
 	if guard.Pinned() {
 		t.Fatalf("expected guard pin released after bounded-fallback return")
