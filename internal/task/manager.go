@@ -112,8 +112,6 @@ const (
 	BGTaskKindReview       BGTaskKind = "review"
 	BGTaskKindSubagent     BGTaskKind = "subagent"
 	BGTaskKindExternal     BGTaskKind = "external"
-	BGTaskKindBlender      BGTaskKind = "blender_run"
-	BGTaskKindComfyUI      BGTaskKind = "comfyui_run"
 )
 
 // BGTaskInfo is an immutable snapshot of a background task's metadata.

@@ -79,7 +79,7 @@ func TestClientAuthorizer_NilAndZeroFailClosed(t *testing.T) {
 			if tc.a.MaxBGWaitTimeout(ctx) != 0 {
 				t.Fatal("expected MaxBGWaitTimeout=0")
 			}
-			if tc.a.AuthorizeSharedSpaceWrite(ctx) || tc.a.AuthorizeBuiltinWrite(ctx) || tc.a.AuthorizeSideloadWrite(ctx, "blender_run") {
+			if tc.a.AuthorizeSharedSpaceWrite(ctx) || tc.a.AuthorizeBuiltinWrite(ctx) || tc.a.AuthorizeSideloadWrite(ctx, "write_api") {
 				t.Fatal("expected all write checks false")
 			}
 			if _, err := tc.a.AuthorizeTaskSubmit(ctx, TaskScope{Kind: TaskScopeProject, Project: "github.com/org/repo"}, "start_bg"); err == nil {
@@ -123,7 +123,6 @@ func TestClientAuthorizer_TrustModesAndDomainSplit(t *testing.T) {
 		cfg.Sideload.Subagent.ReviewEnabled = true
 		cfg.Sideload.Subagent.DispatchEnabled = true
 		cfg.Sideload.Subagent.DockerImage = "pi:latest"
-		cfg.Sideload.Blender.Endpoint = "https://blender.example.com"
 		cfg.Sideload.CustomAPITools = []config.CustomAPIToolConfig{
 			{
 				ToolName:         "public_docs",
@@ -195,15 +194,12 @@ func TestClientAuthorizer_TrustModesAndDomainSplit(t *testing.T) {
 	revCtx := WithOAuthClientID(context.Background(), "rev")
 	mixedCtx := WithOAuthClientID(context.Background(), "mixed-only")
 
-	// Implicit sideload inheritance: dev gets public_docs, NOT secret_api, NOT blender_run.
+	// Implicit sideload inheritance: dev gets public_docs, NOT secret_api.
 	if !authz.AuthorizeTool(devCtx, "public_docs") {
 		t.Fatal("expected dev to implicitly inherit public_docs")
 	}
 	if authz.AuthorizeTool(devCtx, "secret_api") {
 		t.Fatal("expected dev NOT to implicitly inherit secret_api")
-	}
-	if authz.AuthorizeTool(devCtx, "blender_run") {
-		t.Fatal("expected dev NOT to implicitly inherit blender_run")
 	}
 	if !authz.AuthorizeBuiltinWrite(devCtx) || !authz.AuthorizeSharedSpaceWrite(devCtx) {
 		t.Fatal("expected dev to have builtin write and shared space write")
@@ -266,8 +262,13 @@ func TestStageB_ValidationErrors(t *testing.T) {
 		{
 			name: "sideload tool in allowed_tools rejected",
 			mutate: func(cfg *config.Config) {
+				api := config.DefaultCustomAPITool()
+				api.ToolName = "write_api"
+				api.URL = "https://api.example.com"
+				api.Endpoints = []config.CustomAPIEndpointConfig{{Name: "run", Method: "POST", Path: "/run"}}
+				cfg.Sideload.CustomAPITools = []config.CustomAPIToolConfig{api}
 				c := config.DefaultClientConfig()
-				c.AllowedTools = config.AllowlistFromSlice([]string{"blender_run"})
+				c.AllowedTools = config.AllowlistFromSlice([]string{"write_api"})
 				cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{"c1": c}
 			},
 			wantErr: "sideload domain",
@@ -284,32 +285,31 @@ func TestStageB_ValidationErrors(t *testing.T) {
 		{
 			name: "reviewer with write sideload tool rejected",
 			mutate: func(cfg *config.Config) {
+				api := config.DefaultCustomAPITool()
+				api.ToolName = "write_api"
+				api.URL = "https://api.example.com"
+				api.Endpoints = []config.CustomAPIEndpointConfig{{Name: "run", Method: "POST", Path: "/run"}}
+				cfg.Sideload.CustomAPITools = []config.CustomAPIToolConfig{api}
 				c := config.DefaultClientConfig()
 				c.Role = RoleReviewer
-				c.SideloadAllowedTools = config.AllowlistFromSlice([]string{"blender_run"})
+				c.SideloadAllowedTools = config.AllowlistFromSlice([]string{"write_api"})
 				cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{"c1": c}
 			},
 			wantErr: "non-read-only sideload",
 		},
 		{
-			name: "requires bg_task without bg_task rejected",
-			mutate: func(cfg *config.Config) {
-				c := config.DefaultClientConfig()
-				c.AllowedTools = config.AllowlistFromSlice([]string{"read_file"})
-				c.SideloadAllowedTools = config.AllowlistFromSlice([]string{"blender_run"})
-				cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{"c1": c}
-			},
-			wantErr: "bg_task",
-		},
-		{
 			name: "two write-capable clients rejected",
 			mutate: func(cfg *config.Config) {
+				api := config.DefaultCustomAPITool()
+				api.ToolName = "write_api"
+				api.URL = "https://api.example.com"
+				api.Endpoints = []config.CustomAPIEndpointConfig{{Name: "run", Method: "POST", Path: "/run"}}
+				cfg.Sideload.CustomAPITools = []config.CustomAPIToolConfig{api}
 				c1 := config.DefaultClientConfig()
 				c1.Role = RoleDeveloper
 				c2 := config.DefaultClientConfig()
 				c2.AllowedTools = config.AllowlistFromSlice([]string{"read_file", "bg_task"})
-				c2.SideloadAllowedTools = config.AllowlistFromSlice([]string{"blender_run"})
-				cfg.Sideload.Blender.Endpoint = "https://blender.example.com"
+				c2.SideloadAllowedTools = config.AllowlistFromSlice([]string{"write_api"})
 				cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{"c1": c1, "c2": c2}
 			},
 			wantErr: "at most one write-capable client",

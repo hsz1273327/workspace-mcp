@@ -263,7 +263,6 @@ func compileClientPolicy(clientID string, cv config.ClientPolicyView, view confi
 	}
 
 	effective := make(map[string]bool)
-	var explicitRequiresBG []string
 
 	// 1. Built-in domain resolution.
 	if !allowedBuiltins.IsUnrestricted() {
@@ -287,9 +286,6 @@ func compileClientPolicy(clientID string, cv config.ClientPolicyView, view confi
 			}
 			if !denied[t] {
 				effective[t] = true
-				if spec.RequiresBGTask {
-					explicitRequiresBG = append(explicitRequiresBG, t)
-				}
 			}
 		}
 	} else {
@@ -337,9 +333,6 @@ func compileClientPolicy(clientID string, cv config.ClientPolicyView, view confi
 			}
 			if !denied[t] {
 				effective[t] = true
-				if spec.RequiresBGTask {
-					explicitRequiresBG = append(explicitRequiresBG, t)
-				}
 			}
 		}
 	} else if role == RoleDeveloper || (role == "" && allowedBuiltins.IsUnrestricted()) {
@@ -358,13 +351,7 @@ func compileClientPolicy(clientID string, cv config.ClientPolicyView, view confi
 		}
 	}
 
-	// 3. Verify explicit RequiresBGTask tools have effective bg_task permission.
-	if len(explicitRequiresBG) > 0 && !effective[ToolBGTask] {
-		sort.Strings(explicitRequiresBG)
-		return compiledClientPolicy{}, fmt.Errorf("%s explicitly allows background-task tool(s) %s without effective %q permission", prefix, strings.Join(explicitRequiresBG, ", "), ToolBGTask)
-	}
-
-	// 4. Normalize per-client allowed_projects.
+	// 3. Normalize per-client allowed_projects.
 	projects, err := normalizeAllowlistProjects(cv.AllowedProjects(), prefix+".allowed_projects")
 	if err != nil {
 		return compiledClientPolicy{}, err
@@ -466,7 +453,7 @@ func matchesMCPServerPrefix(toolName string, prefixes []string) bool {
 }
 
 // IsStaticToolName reports whether toolName is registered in the static Stage A catalog
-// (built-in tools, fixed sideload specs, and declared custom_api_tools).
+// (built-in tools and declared custom_api_tools).
 func (a *ClientAuthorizer) IsStaticToolName(toolName string) bool {
 	if !a.isReady() {
 		return false

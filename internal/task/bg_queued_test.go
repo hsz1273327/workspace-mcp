@@ -31,8 +31,8 @@ func TestQueuedBG_QueueDepthAndStartSlotDecoupling(t *testing.T) {
 	m := NewManager(nil, nil, nil, Limits{MaxBGTasks: 1})
 	var canceled atomic.Bool
 	first, err := m.EnqueueBGTask(QueuedBGSpec{
-		IDPrefix:      "blender",
-		Kind:          BGTaskKindBlender,
+		IDPrefix:      "render",
+		Kind:          BGTaskKind("render_job"),
 		Project:       "github.com/test/repo",
 		OwnerClientID: "client-a",
 		SharedOutput:  true,
@@ -45,15 +45,15 @@ func TestQueuedBG_QueueDepthAndStartSlotDecoupling(t *testing.T) {
 	}
 	// Second task can enqueue even though MaxBGTasks==1 (queue depth is decoupled from running slots).
 	second, err := m.EnqueueBGTask(QueuedBGSpec{
-		IDPrefix:      "comfyui",
-		Kind:          BGTaskKindComfyUI,
+		IDPrefix:      "workflow",
+		Kind:          BGTaskKind("workflow_job"),
 		MaxQueueDepth: 2,
 	})
 	if err != nil {
 		t.Fatalf("EnqueueBGTask #2 failed: %v", err)
 	}
 	// Third task exceeds MaxQueueDepth==2.
-	if _, err := m.EnqueueBGTask(QueuedBGSpec{IDPrefix: "comfyui", Kind: BGTaskKindComfyUI, MaxQueueDepth: 2}); err == nil {
+	if _, err := m.EnqueueBGTask(QueuedBGSpec{IDPrefix: "workflow", Kind: BGTaskKind("workflow_job"), MaxQueueDepth: 2}); err == nil {
 		t.Fatal("expected queue depth limit error")
 	}
 
@@ -74,7 +74,7 @@ func TestQueuedBG_QueueDepthAndStartSlotDecoupling(t *testing.T) {
 		t.Fatalf("expected queued rollback to terminalize task, got ok=%v info=%+v", ok, failed)
 	}
 	// New task can now enqueue into the freed queue slot.
-	third, err := m.EnqueueBGTask(QueuedBGSpec{IDPrefix: "comfyui", Kind: BGTaskKindComfyUI, MaxQueueDepth: 2})
+	third, err := m.EnqueueBGTask(QueuedBGSpec{IDPrefix: "workflow", Kind: BGTaskKind("workflow_job"), MaxQueueDepth: 2})
 	if err != nil || third.Status != BGStatusQueued {
 		t.Fatalf("expected third task to enqueue after rollback, err=%v info=%+v", err, third)
 	}
@@ -86,16 +86,16 @@ func TestQueuedBG_SurvivesRetentionAndPrune(t *testing.T) {
 		MaxRetainedBGTasks: 1,
 		BGTaskRetention:    time.Millisecond,
 	})
-	queued, err := m.EnqueueBGTask(QueuedBGSpec{IDPrefix: "blender", Kind: BGTaskKindBlender})
+	queued, err := m.EnqueueBGTask(QueuedBGSpec{IDPrefix: "render", Kind: BGTaskKind("render_job")})
 	if err != nil {
 		t.Fatalf("EnqueueBGTask failed: %v", err)
 	}
-	fin1, err := m.EnqueueBGTask(QueuedBGSpec{IDPrefix: "blender", Kind: BGTaskKindBlender})
+	fin1, err := m.EnqueueBGTask(QueuedBGSpec{IDPrefix: "render", Kind: BGTaskKind("render_job")})
 	if err != nil {
 		t.Fatalf("EnqueueBGTask fin1 failed: %v", err)
 	}
 	m.FailQueuedBGTask(fin1.ID, BGStatusFailed, 1, "err1")
-	fin2, err := m.EnqueueBGTask(QueuedBGSpec{IDPrefix: "blender", Kind: BGTaskKindBlender})
+	fin2, err := m.EnqueueBGTask(QueuedBGSpec{IDPrefix: "render", Kind: BGTaskKind("render_job")})
 	if err != nil {
 		t.Fatalf("EnqueueBGTask fin2 failed: %v", err)
 	}
@@ -114,8 +114,8 @@ func TestQueuedBG_SurvivesRetentionAndPrune(t *testing.T) {
 func TestQueuedBG_PollAndReadLogHonorAuthorizeInfo(t *testing.T) {
 	m := NewManager(nil, nil, nil, Limits{MaxBGTasks: 2})
 	info, err := m.EnqueueBGTask(QueuedBGSpec{
-		IDPrefix:      "blender",
-		Kind:          BGTaskKindBlender,
+		IDPrefix:      "render",
+		Kind:          BGTaskKind("render_job"),
 		Project:       "github.com/test/repo",
 		OwnerClientID: "owner-1",
 	})
@@ -140,8 +140,8 @@ func TestQueuedBG_CleanupRunsBeforeDonePublish(t *testing.T) {
 	m := NewManager(nil, nil, nil, Limits{MaxBGTasks: 2})
 	var cleanupDone atomic.Bool
 	info, err := m.EnqueueBGTask(QueuedBGSpec{
-		IDPrefix: "blender",
-		Kind:     BGTaskKindBlender,
+		IDPrefix: "render",
+		Kind:     BGTaskKind("render_job"),
 		OnCancel: func() {
 			time.Sleep(20 * time.Millisecond)
 			cleanupDone.Store(true)
@@ -171,8 +171,8 @@ func TestQueuedBG_ShutdownTerminalizesQueuedTasksImmediately(t *testing.T) {
 	m := NewManager(nil, nil, nil, Limits{MaxBGTasks: 2})
 	var canceled atomic.Bool
 	info, err := m.EnqueueBGTask(QueuedBGSpec{
-		IDPrefix: "comfyui",
-		Kind:     BGTaskKindComfyUI,
+		IDPrefix: "workflow",
+		Kind:     BGTaskKind("workflow_job"),
 		OnCancel: func() { canceled.Store(true) },
 	})
 	if err != nil {
@@ -199,8 +199,8 @@ func TestQueuedBG_ShutdownTerminalizesQueuedTasksImmediately(t *testing.T) {
 func TestQueuedBG_StartRespectsRepoWriteAdmission(t *testing.T) {
 	m := NewManager(nil, nil, nil, Limits{MaxBGTasks: 2})
 	info, err := m.EnqueueBGTask(QueuedBGSpec{
-		IDPrefix: "blender",
-		Kind:     BGTaskKindBlender,
+		IDPrefix: "render",
+		Kind:     BGTaskKind("render_job"),
 		RepoRoot: "/tmp/repo-a",
 	})
 	if err != nil {
@@ -231,8 +231,8 @@ func TestQueuedBG_DrainWaitsForInFlightQueuedFinalization(t *testing.T) {
 	var cleanupFinished atomic.Bool
 
 	info, err := m.EnqueueBGTask(QueuedBGSpec{
-		IDPrefix: "comfyui",
-		Kind:     BGTaskKindComfyUI,
+		IDPrefix: "workflow",
+		Kind:     BGTaskKind("workflow_job"),
 		OnCancel: func() {
 			close(cleanupStarted)
 			<-releaseCleanup
