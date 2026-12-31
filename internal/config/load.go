@@ -119,15 +119,24 @@ func isSchemaSubtreePath(path []string) bool {
 	}
 }
 
-func checkRootLegacyKey(key string) error {
-	switch strings.ToLower(key) {
-	case "assets":
-		return errors.New(`top-level "assets" has moved to "sideload.assets" in v0.6.0; migrate your config file (WORKSPACE_MCP_ASSETS_* environment variables remain supported)`)
-	case "subagent":
-		return errors.New(`top-level "subagent" has moved to "sideload.subagent" in v0.6.0; migrate your config file (WORKSPACE_MCP_SUBAGENT_* environment variables remain supported)`)
-	default:
+func checkLegacyOrRemovedKey(path []string, key string) error {
+	lower := strings.ToLower(key)
+	if len(path) == 0 {
+		switch lower {
+		case "assets":
+			return errors.New(`top-level "assets" has moved to "sideload.assets" in v0.6.0; migrate your config file (WORKSPACE_MCP_ASSETS_* environment variables remain supported)`)
+		case "subagent":
+			return errors.New(`top-level "subagent" has moved to "sideload.subagent" in v0.6.0; migrate your config file (WORKSPACE_MCP_SUBAGENT_* environment variables remain supported)`)
+		}
 		return nil
 	}
+	if len(path) == 1 && strings.EqualFold(path[0], "sideload") {
+		switch lower {
+		case "blender", "comfyui":
+			return fmt.Errorf(`"sideload.%s" is not supported; configure Blender/ComfyUI as external Streamable HTTP MCP servers under "sideload.mcp_servers" (see docs/deployment-and-resources.md)`, lower)
+		}
+	}
+	return nil
 }
 
 func validateStructuredKeyASCII(key string) error {
@@ -224,10 +233,8 @@ func emitYAMLMappingJSON(buf *bytes.Buffer, node *yaml.Node, path []string, inSc
 			return fmt.Errorf("non-string mapping key %q (tag %q) is not permitted", kNode.Value, kNode.Tag)
 		}
 		key := kNode.Value
-		if len(path) == 0 {
-			if err := checkRootLegacyKey(strings.ToLower(key)); err != nil {
-				return err
-			}
+		if err := checkLegacyOrRemovedKey(path, key); err != nil {
+			return err
 		}
 		if !inSchema {
 			if err := validateStructuredKeyASCII(key); err != nil {
@@ -384,10 +391,8 @@ func emitJSONObject(buf *bytes.Buffer, dec *json.Decoder, path []string, inSchem
 		if !ok {
 			return fmt.Errorf("expected string key in JSON object, got %T", tok)
 		}
-		if len(path) == 0 {
-			if err := checkRootLegacyKey(strings.ToLower(key)); err != nil {
-				return err
-			}
+		if err := checkLegacyOrRemovedKey(path, key); err != nil {
+			return err
 		}
 		if !inSchema {
 			if err := validateStructuredKeyASCII(key); err != nil {

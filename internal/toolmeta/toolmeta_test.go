@@ -20,23 +20,22 @@ func TestBuildCatalogBuiltIn(t *testing.T) {
 		name   string
 		domain Domain
 		access AccessClass
-		bg     bool
 		roHint bool
 	}{
-		{"read_file", DomainBuiltin, AccessReadOnly, false, true},
-		{"review_code", DomainBuiltin, AccessReadOnly, false, true},
-		{"git_workflow", DomainBuiltin, AccessMixed, false, false},
-		{"forge_workflow", DomainBuiltin, AccessMixed, false, false},
-		{"bg_task", DomainBuiltin, AccessMixed, false, false},
-		{"shared_assets", DomainBuiltin, AccessMixed, false, false},
-		{"runtime_ops", DomainBuiltin, AccessMixed, false, false},
-		{"devcontainer_control", DomainBuiltin, AccessWrite, false, false},
+		{"read_file", DomainBuiltin, AccessReadOnly, true},
+		{"review_code", DomainBuiltin, AccessReadOnly, true},
+		{"git_workflow", DomainBuiltin, AccessMixed, false},
+		{"forge_workflow", DomainBuiltin, AccessMixed, false},
+		{"bg_task", DomainBuiltin, AccessMixed, false},
+		{"shared_assets", DomainBuiltin, AccessMixed, false},
+		{"runtime_ops", DomainBuiltin, AccessMixed, false},
+		{"devcontainer_control", DomainBuiltin, AccessWrite, false},
 	} {
 		sp, ok := cat.Lookup(tc.name)
 		if !ok {
 			t.Fatalf("expected %q in catalog", tc.name)
 		}
-		if sp.Domain != tc.domain || sp.Access != tc.access || sp.RequiresBGTask != tc.bg || sp.Access.ReadOnlyHint() != tc.roHint {
+		if sp.Domain != tc.domain || sp.Access != tc.access || sp.Access.ReadOnlyHint() != tc.roHint {
 			t.Fatalf("spec %q mismatch: got %+v", tc.name, sp)
 		}
 	}

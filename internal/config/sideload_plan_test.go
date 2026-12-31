@@ -2,6 +2,8 @@ package config
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -268,5 +270,31 @@ func TestStageA_AuthOriginBypassAndServiceTokenValidation(t *testing.T) {
 	cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example.com/cb"}
 	if _, err := Resolve(cfg); err == nil || !strings.Contains(err.Error(), "conflicts") {
 		t.Fatalf("expected origin conflict error, got %v", err)
+	}
+}
+
+func TestLoadRejectsRemovedBlenderAndComfyUISideloadKeys(t *testing.T) {
+	cases := []struct {
+		name string
+		ext  string
+		body string
+		want string
+	}{
+		{name: "yaml blender", ext: ".yaml", body: "sideload:\n  blender:\n    enabled: true\n", want: `"sideload.blender" is not supported`},
+		{name: "yaml comfyui", ext: ".yaml", body: "sideload:\n  comfyui:\n    enabled: true\n", want: `"sideload.comfyui" is not supported`},
+		{name: "json blender", ext: ".json", body: `{"sideload":{"blender":{"enabled":true}}}`, want: `"sideload.blender" is not supported`},
+		{name: "json comfyui", ext: ".json", body: `{"sideload":{"comfyui":{"enabled":true}}}`, want: `"sideload.comfyui" is not supported`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config"+tc.ext)
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			_, err := Load(path)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "sideload.mcp_servers") {
+				t.Fatalf("expected migration error containing %q and sideload.mcp_servers, got %v", tc.want, err)
+			}
+		})
 	}
 }

@@ -88,7 +88,7 @@ func (m *mcpBridgeSideloadModule) Start(srv *sdkmcp.Server, _ *http.ServeMux) er
 			bridge.StopAccepting()
 			bridge.CancelActive()
 			_ = bridge.Close()
-			return fmt.Errorf("mcp_servers tool %q (from %s/%s) collides with an existing built-in, fixed sideload, or custom_api_tools name",
+			return fmt.Errorf("mcp_servers tool %q (from %s/%s) collides with an existing built-in or custom_api_tools name",
 				dt.ExposedName, dt.ServerName, dt.RemoteName)
 		}
 		dynTools = append(dynTools, security.DynamicSideloadTool{
