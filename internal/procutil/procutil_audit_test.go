@@ -418,7 +418,7 @@ func TestWaitWithContextConcurrentWithPinNoAliasingOrLeak(t *testing.T) {
 	if aliasDetected.Load() {
 		t.Fatalf("concurrent Pin + WaitWithContext observed a sibling pidfd in /proc/self/fd during probe")
 	}
-	if got := countProcSelfPidfdsForPID(t, cmd.Process.Pid); got > baseline {
-		t.Fatalf("expected <= baseline (%d) pidfds after WaitWithContext + ClosePin, got %d (leaked pidfd)", baseline, got)
+	if got := countProcSelfPidfdsForPID(t, cmd.Process.Pid); got != 0 {
+		t.Fatalf("expected 0 pidfds for reaped PID %d after WaitWithContext + ClosePin, got %d (leaked pidfd)", cmd.Process.Pid, got)
 	}
 }

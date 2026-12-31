@@ -91,6 +91,7 @@ type ReapGuard struct {
 	pinMu            sync.Mutex
 	mu               sync.Mutex
 	reaped           bool
+	waitActive       bool
 	owner            *os.Process
 	pin              *ProcessGroupPin
 	safePostReapKill atomic.Bool
@@ -116,6 +117,14 @@ func (g *ReapGuard) Pin(cmd *exec.Cmd) bool {
 	if g.reaped || (g.owner != nil && g.owner != cmd.Process) {
 		g.mu.Unlock()
 		return false
+	}
+	//Why: Once WaitWithContext has taken ownership of this guard's pin (waitActive),
+	// Pin must never detach/close the in-flight waiter's ownedPin or open a sibling
+	// pidfd mid-wait; reuse the active matching pin if present.
+	if g.waitActive {
+		matched := g.pin.MatchesCmd(cmd)
+		g.mu.Unlock()
+		return matched
 	}
 	g.owner = cmd.Process
 	//Why: Detach and close any previously attached pin for this same cmd BEFORE
@@ -299,6 +308,9 @@ func acquirePinForWait(cmd *exec.Cmd, callerGuard *ReapGuard) (*ReapGuard, *Proc
 		activeGuard = localGuard
 	}
 	if existingPin.MatchesCmd(cmd) {
+		activeGuard.mu.Lock()
+		activeGuard.waitActive = true
+		activeGuard.mu.Unlock()
 		return activeGuard, existingPin, existingSafe
 	}
 
@@ -312,6 +324,7 @@ func acquirePinForWait(cmd *exec.Cmd, callerGuard *ReapGuard) (*ReapGuard, *Proc
 
 	var ownedPin *ProcessGroupPin
 	activeGuard.mu.Lock()
+	activeGuard.waitActive = true
 	if !activeGuard.reaped {
 		activeGuard.safePostReapKill.Store(safePostReapKill)
 		if pinned {
@@ -366,10 +379,12 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		// terminate a live process instead of hanging indefinitely on <-waitDone.
 		err := cmd.Wait()
 		reaped.MarkReaped()
-		//Why: Detach and close only this waiter's ownedPin BEFORE signaling waitDone
-		// so neither a normal return nor a late bounded-fallback waiter can ever
-		// detach or close a newer command's pin if the caller reused ReapGuard.
+		//Why: Detach and close only this waiter's ownedPin and clear waitActive
+		// BEFORE signaling waitDone so no concurrent Pin can disrupt an in-flight wait.
 		reaped.closePinIfSame(ownedPin)
+		reaped.mu.Lock()
+		reaped.waitActive = false
+		reaped.mu.Unlock()
 		waitDone <- err
 	}()
 
