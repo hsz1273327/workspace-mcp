@@ -240,11 +240,17 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 // on mid-batch failure. Once PublishStaged returns nil, the batch is in the
 // immutable StateCommitted terminal state.
 func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, error) {
-	if batch == nil || len(batch.items) == 0 {
+	if batch == nil {
 		return nil, errcode.New(errcode.InvalidArtifact, "no staged artifacts to publish")
 	}
+	//Why: Validate lifecycle state before len(batch.items) because releaseStagingResources
+	// clears items on committed and cleaned-up batches; checking items first would mask
+	// the explicit terminal/cleanup state error with a generic empty-batch message.
 	if batch.state != StateStaged {
 		return nil, errcode.Newf(errcode.InvalidArtifact, "cannot publish batch in state %s", batch.state)
+	}
+	if len(batch.items) == 0 {
+		return nil, errcode.New(errcode.InvalidArtifact, "no staged artifacts to publish")
 	}
 	if err := batch.transitionTo(StatePublishing); err != nil {
 		return nil, errcode.Wrap(errcode.InvalidArtifact, "invalid batch publish transition", err)

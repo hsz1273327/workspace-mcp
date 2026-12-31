@@ -12,7 +12,8 @@ const (
 	StateStaged
 	// StatePublishing means PublishStaged is executing inside the critical section.
 	StatePublishing
-	// StateRollingBack means a mid-publish failure triggered in-lock rollback.
+	// StateRollingBack means a publish failure (pre-link rejection or mid-publish error)
+	// is aborting the attempt and rolling back any moved items/created dirs before cleanup.
 	StateRollingBack
 	// StateCommitted is an immutable terminal state: targets are durably linked and fsynced.
 	StateCommitted
@@ -50,16 +51,16 @@ func (s BatchState) isTerminal() bool {
 // Why: Centralizing every permitted lifecycle transition in one explicit table
 // prevents scattered boolean flags (cleanupStarted/closed) from drifting into
 // illegal combinations (e.g. publish-after-cleanup or rollback-after-commit).
+// All non-committed teardown paths must route through StateCleaningUp before
+// reaching StateClosed so resources are never marked closed without cleanup.
 var validTransitions = map[BatchState]map[BatchState]bool{
 	StateStaging: {
 		StateStaged:     true,
 		StateCleaningUp: true,
-		StateClosed:     true,
 	},
 	StateStaged: {
 		StatePublishing: true,
 		StateCleaningUp: true,
-		StateClosed:     true,
 	},
 	StatePublishing: {
 		StateCommitted:   true,
@@ -67,7 +68,6 @@ var validTransitions = map[BatchState]map[BatchState]bool{
 	},
 	StateRollingBack: {
 		StateCleaningUp: true,
-		StateClosed:     true,
 	},
 	StateCleaningUp: {
 		StateCleaningUp: true,
@@ -97,6 +97,9 @@ func (b *StagedBatch) transitionTo(next BatchState) error {
 }
 
 // State returns the current explicit lifecycle state of the batch.
+// A nil batch is treated as already closed (StateClosed). StagedBatch is a
+// single-owner handle; callers must not invoke State concurrently with
+// PublishStaged or Cleanup without external synchronization.
 func (b *StagedBatch) State() BatchState {
 	if b == nil {
 		return StateClosed
