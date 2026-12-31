@@ -162,8 +162,86 @@ func TestMCPBridgeEndToEndDiscoveryInvokeAndShutdown(t *testing.T) {
 	// Graceful shutdown rejects subsequent calls with server_shutting_down.
 	rt.StopAccepting()
 	rt.CancelActive()
+	afterRec := postMCPJSONRPC(t, rt.Handler, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      3,
+		"method":  "tools/call",
+		"params": map[string]any{
+			"name":      "bl_inspect_scene",
+			"arguments": map[string]any{"msg": "cube"},
+		},
+	})
+	if afterRec.Code != http.StatusOK {
+		t.Fatalf("post-shutdown tools/call HTTP %d: %s", afterRec.Code, afterRec.Body.String())
+	}
+	afterResp := parseMCPResultJSON(t, afterRec.Body.Bytes())
+	afterRes := afterResp["result"].(map[string]any)
+	if afterRes["isError"] != true {
+		t.Fatalf("expected isError=true after StopAccepting, got %v", afterRes)
+	}
+	afterText := afterRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(afterText, string(errcode.ServerShuttingDown)) {
+		t.Fatalf("expected %s after StopAccepting, got %q", errcode.ServerShuttingDown, afterText)
+	}
 	if err := rt.Close(context.Background()); err != nil {
 		t.Fatalf("rt.Close: %v", err)
+	}
+}
+
+func TestMCPBridgeOptionalServerCollisionFailFast(t *testing.T) {
+	srvA := newMockDownstreamMCP(t, []*sdkmcp.Tool{
+		{Name: "b_c", Description: "A tool", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}, func(_ context.Context, _ *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		return &sdkmcp.CallToolResult{}, nil
+	})
+	srvB := newMockDownstreamMCP(t, []*sdkmcp.Tool{
+		{Name: "c", Description: "B tool", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}, func(_ context.Context, _ *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		return &sdkmcp.CallToolResult{}, nil
+	})
+
+	cfg := config.Default()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Sideload.MCPServers = []config.MCPServerConfig{
+		{Name: "srv_a", URL: srvA.URL, ToolPrefix: "a", Required: false, Timeout: config.Duration{Duration: 5 * time.Second}, MaxConcurrent: 1},
+		{Name: "srv_b", URL: srvB.URL, ToolPrefix: "a_b", Required: false, Timeout: config.Duration{Duration: 5 * time.Second}, MaxConcurrent: 1},
+	}
+
+	deps := newTestDepsBase(t, cfg, 2)
+	if _, err := NewHTTPRuntime(deps); err == nil || !strings.Contains(err.Error(), "collides") {
+		t.Fatalf("expected cross-server collision fail-fast even with required=false, got: %v", err)
+	}
+}
+
+func TestMCPBridgeDualWriterDynamicRBACRejected(t *testing.T) {
+	downstream := newMockDownstreamMCP(t, []*sdkmcp.Tool{
+		{Name: "mutate", Description: "Write tool", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}, func(_ context.Context, _ *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		return &sdkmcp.CallToolResult{}, nil
+	})
+
+	c1 := config.DefaultClientConfig()
+	c1.AllowedTools = config.AllowlistFromSlice([]string{"list_workspaces"})
+	c1.SideloadAllowedTools = config.AllowlistFromSlice([]string{"dyn_mutate"})
+
+	c2 := config.DefaultClientConfig()
+	c2.AllowedTools = config.AllowlistFromSlice([]string{"list_workspaces"})
+	c2.SideloadAllowedTools = config.AllowlistFromSlice([]string{"dyn_mutate"})
+
+	cfg := config.Default()
+	cfg.Auth.Mode = "oauth"
+	cfg.Auth.OAuth.Provider = "builtin"
+	cfg.Auth.LocalDevBypass = false
+	cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+	cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example.com/callback"}
+	cfg.Auth.OAuth.Builtin.Clients = map[string]config.BuiltinOAuthClientConfig{"c1": c1, "c2": c2}
+	cfg.Sideload.MCPServers = []config.MCPServerConfig{
+		{Name: "dyn", URL: downstream.URL, ToolPrefix: "dyn", Required: true, Timeout: config.Duration{Duration: 5 * time.Second}, MaxConcurrent: 1},
+	}
+
+	deps := newTestDepsBase(t, cfg, 2)
+	if _, err := NewHTTPRuntime(deps); err == nil || !strings.Contains(err.Error(), "at most one write-capable client") {
+		t.Fatalf("expected single-writer invariant rejection for two dynamic writers, got: %v", err)
 	}
 }
 

@@ -502,6 +502,31 @@ func (a *ClientAuthorizer) RegisterDynamicSideloadTools(tools []DynamicSideloadT
 		}
 		next[name] = DynamicSideloadTool{Name: name, ReadOnly: dt.ReadOnly}
 	}
+
+	//Why: Re-check the single-writer-client invariant once dynamic MCP->Tools read/write
+	// classification is known so two non-reviewer clients cannot both gain write capability.
+	if a.trustMode == TrustMultiClient {
+		var writers []string
+		for clientID, pol := range a.policies {
+			isWriter := pol.hasEffectiveWriteCapability
+			if !isWriter && pol.role != RoleReviewer {
+				for toolName, dt := range next {
+					if !dt.ReadOnly && pol.effectiveTools[toolName] {
+						isWriter = true
+						break
+					}
+				}
+			}
+			if isWriter {
+				writers = append(writers, clientID)
+			}
+		}
+		if len(writers) > 1 {
+			sort.Strings(writers)
+			return fmt.Errorf("auth.oauth.builtin.clients permits at most one write-capable client per workspace-mcp instance (found %d with dynamic MCP->Tools: %s); assign role \"reviewer\" or remove write tools from additional clients", len(writers), strings.Join(writers, ", "))
+		}
+	}
+
 	a.dynamicSideloads.Store(&next)
 	return nil
 }

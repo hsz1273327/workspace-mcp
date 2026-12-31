@@ -149,14 +149,14 @@ func (m *mcpBridgeSideloadModule) CancelActive() {
 	}
 }
 
-func (m *mcpBridgeSideloadModule) Close(_ context.Context) error {
+func (m *mcpBridgeSideloadModule) Close(ctx context.Context) error {
 	if m == nil {
 		return nil
 	}
 	m.mu.Lock()
+	m.stopping = true
 	cancel := m.cancel
 	b := m.bridge
-	m.bridge = nil
 	m.mu.Unlock()
 	if cancel != nil {
 		cancel()
@@ -164,7 +164,15 @@ func (m *mcpBridgeSideloadModule) Close(_ context.Context) error {
 	if b == nil {
 		return nil
 	}
-	return b.Close()
+	err := b.CloseContext(ctx)
+	if err == nil {
+		m.mu.Lock()
+		if m.bridge == b {
+			m.bridge = nil
+		}
+		m.mu.Unlock()
+	}
+	return err
 }
 
 func (m *mcpBridgeSideloadModule) makeToolHandler(dt mcpbridge.DiscoveredTool) sdkmcp.ToolHandler {
