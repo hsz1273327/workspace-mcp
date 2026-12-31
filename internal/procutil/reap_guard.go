@@ -28,16 +28,18 @@ var (
 //	reapStateInit (0)
 //	  ├──► reapStatePinned       (Pin attached a pidfd)
 //	  ├──► reapStatePreReaped    (MarkReaped called before WaitWithContext)
-//	  └──► reapStateWaiting      (acquireForWait claimed waiter ownership)
+//	  ├──► reapStateWaiting      (acquireForWait claimed waiter ownership)
+//	  └──► reapStateReaped       (acquireForWait observed externally reaped cmd.ProcessState)
 //
 //	reapStatePinned (1)
 //	  ├──► reapStatePinned       (same-cmd re-Pin)
 //	  ├──► reapStatePreReaped    (MarkReaped called before WaitWithContext)
-//	  └──► reapStateWaiting      (acquireForWait claimed waiter ownership)
+//	  ├──► reapStateWaiting      (acquireForWait claimed waiter ownership)
+//	  └──► reapStateReaped       (acquireForWait observed externally reaped cmd.ProcessState)
 //
 //	reapStatePreReaped (2)       [MarkReaped called before WaitWithContext]
 //	  ├──► reapStateReapingWait  (acquireForWait claimed single waiter for same cmd)
-//	  └──► reapStateReaped       (finishWait)
+//	  └──► reapStateReaped       (acquireForWait on ProcessState != nil, or finishWait)
 //
 //	reapStateWaiting (3)         [cmd.Wait goroutine in flight; waiter owns pin]
 //	  ├──► reapStateWaitFallback (bounded-fallback timeout detached & closed ownedPin)
@@ -80,6 +82,38 @@ func (s reapState) canClosePinExternally() bool {
 	return !s.isWaitInFlight()
 }
 
+// legalReapTransition enforces the explicit directed acyclic state graph above
+// (rejecting both backward transitions and illegal forward skips such as
+// PreReaped -> Waiting or Init -> WaitFallback).
+func legalReapTransition(from, to reapState) bool {
+	if from == to {
+		return true
+	}
+	switch from {
+	case reapStateInit, reapStatePinned:
+		return to == reapStatePinned || to == reapStatePreReaped ||
+			to == reapStateWaiting || to == reapStateReaped
+	case reapStatePreReaped:
+		return to == reapStateReapingWait || to == reapStateReaped
+	case reapStateWaiting:
+		return to == reapStateWaitFallback || to == reapStateReapingWait || to == reapStateReaped
+	case reapStateWaitFallback:
+		return to == reapStateReapingWait || to == reapStateReaped
+	case reapStateReapingWait:
+		return to == reapStateReaped
+	case reapStateReaped:
+		return false
+	default:
+		return false
+	}
+}
+
+var closedWaitDone = func() chan struct{} {
+	ch := make(chan struct{})
+	close(ch)
+	return ch
+}()
+
 // ReapGuard serializes child process reap completion with process-group signaling
 // so concurrent Cancel() paths never send raw signals to a PID/PGID after Wait() returns.
 // A ReapGuard is single-command and fail-closed: its lifecycle advances monotonically
@@ -94,12 +128,14 @@ type ReapGuard struct {
 	state            reapState
 	owner            *os.Process
 	pin              *ProcessGroupPin
+	waitDone         chan struct{}
 	safePostReapKill atomic.Bool
 }
 
-// transitionLocked advances g.state monotonically. Caller must hold g.mu.
+// transitionLocked advances g.state along a legal edge of the monotonic
+// lifecycle graph. Caller must hold g.mu.
 func (g *ReapGuard) transitionLocked(next reapState) bool {
-	if next < g.state {
+	if !legalReapTransition(g.state, next) {
 		return false
 	}
 	g.state = next
@@ -218,6 +254,35 @@ func (g *ReapGuard) IsReaped() bool {
 	return g.state.isReaped()
 }
 
+// WaitInFlight reports whether a WaitWithContext background cmd.Wait()
+// goroutine is currently active for this guard (including after a
+// bounded-fallback early return). Callers must not inspect cmd.ProcessState
+// or reuse cmd while WaitInFlight() is true.
+func (g *ReapGuard) WaitInFlight() bool {
+	if g == nil {
+		return false
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.state.isWaitInFlight()
+}
+
+// WaitDone returns a channel that is closed once the active WaitWithContext
+// background cmd.Wait() goroutine has finished and the guard has reached
+// terminal reapStateReaped. If no waiter is currently in flight, WaitDone
+// returns an already-closed channel.
+func (g *ReapGuard) WaitDone() <-chan struct{} {
+	if g == nil {
+		return closedWaitDone
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if g.state.isWaitInFlight() && g.waitDone != nil {
+		return g.waitDone
+	}
+	return closedWaitDone
+}
+
 // DoIfNotReaped runs fn while holding the guard's mutex iff the guard has not
 // reached a reaped state yet, eliminating check-then-act races between reaping
 // and signaling. Keep fn short and non-blocking (e.g. a single KillProcessGroup).
@@ -268,6 +333,10 @@ func (g *ReapGuard) finishWait(owned *ProcessGroupPin) {
 			g.pin = nil
 		}
 		g.transitionLocked(reapStateReaped)
+		if g.waitDone != nil && g.waitDone != closedWaitDone {
+			close(g.waitDone)
+			g.waitDone = closedWaitDone
+		}
 		g.mu.Unlock()
 	}
 	owned.Close()
@@ -342,6 +411,7 @@ func acquireForWait(cmd *exec.Cmd, callerGuard *ReapGuard) (*ReapGuard, *Process
 	} else {
 		callerGuard.transitionLocked(reapStateWaiting)
 	}
+	callerGuard.waitDone = make(chan struct{})
 	if pinMatched {
 		callerGuard.mu.Unlock()
 		return callerGuard, existingPin, existingSafe, nil

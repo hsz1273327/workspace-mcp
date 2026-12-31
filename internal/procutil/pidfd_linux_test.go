@@ -202,3 +202,31 @@ func TestProbeLinuxPidfdUsableRequiresFullSyscallSet(t *testing.T) {
 		t.Fatal("probeLinuxPidfdUsable() = false when all pidfd syscalls are permitted, want true")
 	}
 }
+
+func TestProbeLinuxPidfdUsableRequiresClonePidfdHandle(t *testing.T) {
+	origSend := pidfdSendSignalFn
+	origWait := waitidPidfdFn
+	origHandle := processHasKernelHandleFn
+	origUsable := linuxPidfdUsableFn
+	defer func() {
+		pidfdSendSignalFn = origSend
+		waitidPidfdFn = origWait
+		processHasKernelHandleFn = origHandle
+		linuxPidfdUsableFn = origUsable
+	}()
+
+	// Simulate an environment (e.g. older QEMU user-mode) where pidfd_open,
+	// pidfd_send_signal, and waitid(P_PIDFD) succeed, but Go's clone(CLONE_PIDFD)
+	// did not attach a kernel pidfd handle to the started child.
+	pidfdSendSignalFn = func(int, unix.Signal, *unix.Siginfo, int) error { return nil }
+	waitidPidfdFn = func(int) error { return unix.ECHILD }
+	processHasKernelHandleFn = func(_ *exec.Cmd) bool { return false }
+	linuxPidfdUsableFn = probeLinuxPidfdUsable
+
+	if probeLinuxPidfdUsable() {
+		t.Fatal("probeLinuxPidfdUsable() = true when child lacks CLONE_PIDFD handle, want false")
+	}
+	if OSProcessKillSafeAfterReap() {
+		t.Fatal("OSProcessKillSafeAfterReap() = true when child lacks CLONE_PIDFD handle, want false")
+	}
+}

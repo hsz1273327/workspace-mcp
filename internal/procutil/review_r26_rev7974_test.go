@@ -15,7 +15,7 @@ import (
 	"time"
 )
 
-func TestConfigureManagedProcessGroupPreservesWaitDelayForCommandContext(t *testing.T) {
+func TestConfigureManagedProcessGroupDisablesWatchCtxForCommandContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sleep", "5")
@@ -24,13 +24,16 @@ func TestConfigureManagedProcessGroupPreservesWaitDelayForCommandContext(t *test
 	if cmd.Cancel != nil {
 		t.Fatal("expected cmd.Cancel to be nil after ConfigureManagedProcessGroup")
 	}
-	if cmd.WaitDelay != 200*time.Millisecond {
-		t.Fatalf("cmd.WaitDelay = %v, want 200ms preserved for bounded pipe draining", cmd.WaitDelay)
+	if cmd.WaitDelay != 0 {
+		t.Fatalf("cmd.WaitDelay = %v, want 0 so os/exec watchCtx cannot issue unguarded Process.Kill", cmd.WaitDelay)
 	}
 
-	// Plain exec.Command keeps the bounded default WaitDelay.
+	// Plain exec.Command has cmd.ctx == nil and keeps the bounded default WaitDelay.
 	plain := exec.Command("sleep", "5")
 	ConfigureManagedProcessGroup(plain)
+	if plain.Cancel != nil {
+		t.Fatal("expected plain cmd.Cancel to be nil")
+	}
 	if plain.WaitDelay != defaultCmdWaitDelay {
 		t.Fatalf("plain cmd.WaitDelay = %v, want %v", plain.WaitDelay, defaultCmdWaitDelay)
 	}

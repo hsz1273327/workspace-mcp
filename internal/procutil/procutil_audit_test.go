@@ -479,16 +479,11 @@ func TestWaitWithContextBoundedFallbackReleasesPinAndKeepsWaitInFlight(t *testin
 		_ = cmd.Wait()
 		t.Fatalf("expected guard.Pin(cmd) to succeed")
 	}
-	waiterDone := func() bool {
-		guard.mu.Lock()
-		defer guard.mu.Unlock()
-		return guard.state == reapStateReaped
-	}
 	defer func() {
 		_ = cmd.Process.Kill()
-		deadline := time.Now().Add(2 * time.Second)
-		for !waiterDone() && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
+		select {
+		case <-guard.WaitDone():
+		case <-time.After(2 * time.Second):
 		}
 	}()
 
@@ -499,11 +494,13 @@ func TestWaitWithContextBoundedFallbackReleasesPinAndKeepsWaitInFlight(t *testin
 		t.Fatalf("expected bounded-fallback timeout error, got (err=%v, timedOut=%v)", waitErr, timedOut)
 	}
 
-	guard.mu.Lock()
-	st := guard.state
-	guard.mu.Unlock()
-	if st != reapStateWaitFallback {
-		t.Fatalf("expected state=%v after bounded-fallback return while background cmd.Wait() is still blocked, got %v", reapStateWaitFallback, st)
+	if !guard.WaitInFlight() || guard.IsReaped() {
+		t.Fatalf("expected WaitInFlight()=true and IsReaped()=false after bounded-fallback return, got (inFlight=%v, reaped=%v)", guard.WaitInFlight(), guard.IsReaped())
+	}
+	select {
+	case <-guard.WaitDone():
+		t.Fatal("expected WaitDone() to remain open while background cmd.Wait() is still blocked")
+	default:
 	}
 	if guard.Pinned() {
 		t.Fatalf("expected guard pin released after bounded-fallback return")
@@ -520,14 +517,15 @@ func TestWaitWithContextBoundedFallbackReleasesPinAndKeepsWaitInFlight(t *testin
 		t.Fatalf("expected <= baseline (%d) pidfds after bounded-fallback return + ClosePin, got %d (leaked pidfd)", baseline, got)
 	}
 
-	// Terminate child and wait for the background waiter goroutine to exit before restoring hooks.
+	// Terminate child and wait for the background waiter goroutine via public WaitDone().
 	_ = cmd.Process.Kill()
-	deadline := time.Now().Add(2 * time.Second)
-	for !waiterDone() && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-guard.WaitDone():
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected guard.WaitDone() to close after child exit")
 	}
-	if !waiterDone() {
-		t.Fatalf("expected background waiter goroutine to clear waitInFlight and mark reaped after child exit")
+	if guard.WaitInFlight() || !guard.IsReaped() {
+		t.Fatalf("expected WaitInFlight()=false and IsReaped()=true after WaitDone(), got (inFlight=%v, reaped=%v)", guard.WaitInFlight(), guard.IsReaped())
 	}
 	if guard.Pin(cmd) {
 		t.Fatalf("expected Pin(cmd) to fail closed after reap")

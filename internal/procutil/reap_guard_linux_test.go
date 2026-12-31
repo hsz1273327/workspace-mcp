@@ -82,16 +82,11 @@ func TestWaitWithContextBoundedFallbackTransitionsToWaitFallbackAndRejectsConcur
 		_ = cmd.Wait()
 		t.Fatalf("expected guard.Pin(cmd) to succeed")
 	}
-	waiterDone := func() bool {
-		guard.mu.Lock()
-		defer guard.mu.Unlock()
-		return guard.state == reapStateReaped
-	}
 	defer func() {
 		_ = cmd.Process.Kill()
-		deadline := time.Now().Add(2 * time.Second)
-		for !waiterDone() && time.Now().Before(deadline) {
-			time.Sleep(10 * time.Millisecond)
+		select {
+		case <-guard.WaitDone():
+		case <-time.After(2 * time.Second):
 		}
 	}()
 
@@ -102,11 +97,13 @@ func TestWaitWithContextBoundedFallbackTransitionsToWaitFallbackAndRejectsConcur
 		t.Fatalf("expected bounded-fallback timeout error, got (err=%v, timedOut=%v)", waitErr, timedOut)
 	}
 
-	guard.mu.Lock()
-	st := guard.state
-	guard.mu.Unlock()
-	if st != reapStateWaitFallback {
-		t.Fatalf("expected state reapStateWaitFallback (%d), got %d", reapStateWaitFallback, st)
+	if !guard.WaitInFlight() || guard.IsReaped() {
+		t.Fatalf("expected WaitInFlight()=true and IsReaped()=false after bounded-fallback return, got (inFlight=%v, reaped=%v)", guard.WaitInFlight(), guard.IsReaped())
+	}
+	select {
+	case <-guard.WaitDone():
+		t.Fatal("expected WaitDone() to remain open while background cmd.Wait() is still blocked")
+	default:
 	}
 	if guard.Pinned() {
 		t.Fatalf("expected guard pin released after bounded-fallback return")
@@ -128,14 +125,15 @@ func TestWaitWithContextBoundedFallbackTransitionsToWaitFallbackAndRejectsConcur
 	}
 	guard.ClosePin()
 
-	// Terminate child and wait for the background waiter goroutine to exit before restoring hooks.
+	// Terminate child and wait for the background waiter goroutine via public WaitDone().
 	_ = cmd.Process.Kill()
-	deadline := time.Now().Add(2 * time.Second)
-	for !waiterDone() && time.Now().Before(deadline) {
-		time.Sleep(10 * time.Millisecond)
+	select {
+	case <-guard.WaitDone():
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected guard.WaitDone() to close after child exit")
 	}
-	if !waiterDone() {
-		t.Fatalf("expected background waiter goroutine to transition to reapStateReaped after child exit")
+	if guard.WaitInFlight() || !guard.IsReaped() {
+		t.Fatalf("expected WaitInFlight()=false and IsReaped()=true after WaitDone(), got (inFlight=%v, reaped=%v)", guard.WaitInFlight(), guard.IsReaped())
 	}
 	if guard.Pin(cmd) {
 		t.Fatalf("expected Pin(cmd) to fail closed after reapStateReaped")
@@ -316,5 +314,94 @@ func TestProcessGroupPinConcurrentSignalAndClose(t *testing.T) {
 	wg.Wait()
 	if pin.Pinned() {
 		t.Fatalf("expected pin closed after concurrent Close")
+	}
+}
+
+
+func TestAcquireForWaitConcurrentMarkReapedClosesDiscardedPin(t *testing.T) {
+	if !probeLinuxPidfdUsable() {
+		t.Skip("pidfd not supported in this environment")
+	}
+	origSafe := processKillSafeAfterReapInWaitFn
+	defer func() { processKillSafeAfterReapInWaitFn = origSafe }()
+
+	probeEntered := make(chan struct{})
+	probeRelease := make(chan struct{})
+	processKillSafeAfterReapInWaitFn = func(c *exec.Cmd) bool {
+		close(probeEntered)
+		<-probeRelease
+		return origSafe(c)
+	}
+
+	cmd := exec.Command("sleep", "5")
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	baseline := countProcSelfPidfdsForPID(t, cmd.Process.Pid)
+
+	guard := &ReapGuard{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	resultCh := make(chan struct {
+		err      error
+		timedOut bool
+	}, 1)
+	go func() {
+		err, timedOut := WaitWithContext(ctx, cmd, guard, nil)
+		resultCh <- struct {
+			err      error
+			timedOut bool
+		}{err: err, timedOut: timedOut}
+	}()
+
+	// Wait until acquireForWait has transitioned Init -> Waiting and is inside the unlocked probe.
+	select {
+	case <-probeEntered:
+	case <-time.After(2 * time.Second):
+		cancel()
+		close(probeRelease)
+		t.Fatal("timed out waiting for acquireForWait probe")
+	}
+
+	// Concurrently call MarkReaped() while the probe is paused: Waiting -> ReapingWait.
+	guard.MarkReaped()
+	if !guard.IsReaped() || !guard.WaitInFlight() {
+		close(probeRelease)
+		cancel()
+		t.Fatalf("expected IsReaped()=true and WaitInFlight()=true during ReapingWait, got (reaped=%v, inFlight=%v)", guard.IsReaped(), guard.WaitInFlight())
+	}
+	close(probeRelease)
+
+	// Give acquireForWait a moment to finish probing and discard/close the freshly opened pin.
+	time.Sleep(30 * time.Millisecond)
+	if got := countProcSelfPidfdsForPID(t, cmd.Process.Pid); got > baseline {
+		cancel()
+		<-resultCh
+		t.Fatalf("expected discarded pin to be closed (<= baseline %d pidfds), got %d", baseline, got)
+	}
+
+	cancel()
+	select {
+	case res := <-resultCh:
+		if res.err == nil {
+			t.Fatal("expected non-nil error after canceling sleep")
+		}
+	case <-time.After(3 * time.Second):
+		_ = cmd.Process.Kill()
+		t.Fatal("WaitWithContext hung after concurrent MarkReaped during acquireForWait probe")
+	}
+
+	select {
+	case <-guard.WaitDone():
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected guard.WaitDone() to be closed after WaitWithContext returned")
+	}
+	if guard.WaitInFlight() || !guard.IsReaped() {
+		t.Fatalf("expected terminal state after WaitWithContext, got (inFlight=%v, reaped=%v)", guard.WaitInFlight(), guard.IsReaped())
+	}
+	if got := countProcSelfPidfdsForPID(t, cmd.Process.Pid); got != 0 {
+		t.Fatalf("expected 0 pidfds after reap, got %d", got)
 	}
 }
