@@ -59,26 +59,40 @@ type movedItem struct {
 // StagedBatch holds pre-staged temporary files inside a private per-batch
 // staging directory (<destRoot>/.workspace-mcp-stage/<batch-id>/) prepared
 // outside WithPublishGate without creating any target subdirectories.
+//
+// Why: Lifecycle progression is tracked by a single explicit BatchState enum
+// validated through transitionTo; StagedBatch is a single-owner handle whose
+// publish critical section is serialized by the caller's WithPublishGate.
 type StagedBatch struct {
-	canonicalRoot  string
-	destRoot       *os.Root
-	rootInfo       os.FileInfo
-	stageParent    *os.Root
-	batchID        string
-	stageRoot      *os.Root
-	stageRootInfo  os.FileInfo
-	items          []stagedItem
-	cleanupStarted bool
-	closed         bool
+	canonicalRoot string
+	destRoot      *os.Root
+	rootInfo      os.FileInfo
+	stageParent   *os.Root
+	batchID       string
+	stageRoot     *os.Root
+	stageRootInfo os.FileInfo
+	items         []stagedItem
+	state         BatchState
 }
 
 // Cleanup removes any unpublished staged temp files and the private per-batch
 // staging directory, then closes all open root handles. Retry-safe on residual errors.
+// On terminal states (StateCommitted, StateClosed), Cleanup is a safe idempotent no-op.
 func (b *StagedBatch) Cleanup() error {
-	if b == nil || b.closed {
+	if b == nil || b.state.isTerminal() {
 		return nil
 	}
-	b.cleanupStarted = true
+	if err := b.transitionTo(StateCleaningUp); err != nil {
+		return err
+	}
+	err := b.releaseStagingResources()
+	if err != nil {
+		return err
+	}
+	return b.transitionTo(StateClosed)
+}
+
+func (b *StagedBatch) releaseStagingResources() error {
 	var residual []string
 	var firstErr error
 	remaining := make([]stagedItem, 0)
@@ -116,32 +130,35 @@ func (b *StagedBatch) Cleanup() error {
 		_ = b.destRoot.Close()
 		b.destRoot = nil
 	}
-	b.closed = true
 	return nil
 }
 
-// discardCleanup cleans up a batch that will never be returned to the caller,
-// force-closing handles even if filesystem removal reports a residual error.
+func (b *StagedBatch) forceCloseHandles() {
+	if b.stageRoot != nil {
+		_ = b.stageRoot.Close()
+		b.stageRoot = nil
+	}
+	if b.stageParent != nil {
+		_ = b.stageParent.Close()
+		b.stageParent = nil
+	}
+	if b.destRoot != nil {
+		_ = b.destRoot.Close()
+		b.destRoot = nil
+	}
+	b.items = nil
+}
+
+// discardCleanup cleans up a non-committed batch that will never be returned to
+// the caller, force-closing handles even if filesystem removal reports a residual error.
 func (b *StagedBatch) discardCleanup() error {
-	if b == nil {
+	if b == nil || b.state.isTerminal() {
 		return nil
 	}
 	err := b.Cleanup()
-	if err != nil && !b.closed {
-		if b.stageRoot != nil {
-			_ = b.stageRoot.Close()
-			b.stageRoot = nil
-		}
-		if b.stageParent != nil {
-			_ = b.stageParent.Close()
-			b.stageParent = nil
-		}
-		if b.destRoot != nil {
-			_ = b.destRoot.Close()
-			b.destRoot = nil
-		}
-		b.items = nil
-		b.closed = true
+	if err != nil && !b.state.isTerminal() {
+		b.forceCloseHandles()
+		_ = b.transitionTo(StateClosed)
 	}
 	return err
 }
@@ -179,6 +196,7 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 		stageRoot:     stageRoot,
 		stageRootInfo: stageRootInfo,
 		items:         make([]stagedItem, 0, len(parsed)),
+		state:         StateStaging,
 	}
 
 	var totalBytes int64
@@ -210,27 +228,47 @@ func Stage(destRoot string, items []ArtifactSpec, limits Limits) (*StagedBatch, 
 		batch.items[len(batch.items)-1].sizeBytes = n
 		batch.items[len(batch.items)-1].stagedInfo = stagedInfo
 	}
+	if err := batch.transitionTo(StateStaged); err != nil {
+		return nil, attachCleanupErr(errcode.Wrap(errcode.ExecFailed, "failed finalizing staged batch", err), batch.discardCleanup())
+	}
 	return batch, nil
 }
 
 // PublishStaged executes the short critical-section phase inside WithPublishGate:
 // pre-publish conflict check, target directory creation, atomic no-overwrite
 // link/unlink, full-ancestor directory fsync, and synchronous in-lock rollback
-// on mid-batch failure. Once PublishStaged returns nil, the batch is committed.
+// on mid-batch failure. Once PublishStaged returns nil, the batch is in the
+// immutable StateCommitted terminal state.
 func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, error) {
-	if batch == nil || batch.closed || batch.cleanupStarted || len(batch.items) == 0 {
+	if batch == nil || len(batch.items) == 0 {
 		return nil, errcode.New(errcode.InvalidArtifact, "no staged artifacts to publish")
 	}
+	if batch.state != StateStaged {
+		return nil, errcode.Newf(errcode.InvalidArtifact, "cannot publish batch in state %s", batch.state)
+	}
+	if err := batch.transitionTo(StatePublishing); err != nil {
+		return nil, errcode.Wrap(errcode.InvalidArtifact, "invalid batch publish transition", err)
+	}
+
+	failAndCleanup := func(baseErr error) ([]PublishedArtifact, error) {
+		_ = batch.transitionTo(StateRollingBack)
+		return nil, attachCleanupErr(baseErr, batch.Cleanup())
+	}
+	rollbackAndCleanup := func(moved []movedItem, createdDirs []safefs.CreatedDir) error {
+		_ = batch.transitionTo(StateRollingBack)
+		return errors.Join(rollbackInLock(batch.destRoot, moved, createdDirs), batch.Cleanup())
+	}
+
 	if err := verifyStagedHandles(batch); err != nil {
-		return nil, attachCleanupErr(err, batch.Cleanup())
+		return failAndCleanup(err)
 	}
 	if err := checkPublishConflicts(batch.destRoot, batch.items); err != nil {
-		return nil, attachCleanupErr(err, batch.Cleanup())
+		return failAndCleanup(err)
 	}
 
 	createdDirs, err := createTargetDirs(batch.destRoot, batch.items)
 	if err != nil {
-		rbErr := errors.Join(rollbackInLock(batch.destRoot, nil, createdDirs), batch.Cleanup())
+		rbErr := rollbackAndCleanup(nil, createdDirs)
 		if errors.Is(err, safefs.ErrDestinationCollision) {
 			return nil, attachCleanupErr(errcode.Wrap(errcode.PublishConflict, "destination directory collides with existing file or symlink", err), rbErr)
 		}
@@ -243,7 +281,7 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, error) {
 		stagedRel := filepath.Join(stageDirName, batch.batchID, item.stagedName)
 		targetRel := filepath.FromSlash(item.spec.RelPath)
 		if linkErr := safefs.RenameNoOverwriteInRoot(batch.destRoot, stagedRel, targetRel); linkErr != nil {
-			rbErr := errors.Join(rollbackInLock(batch.destRoot, moved, createdDirs), batch.Cleanup())
+			rbErr := rollbackAndCleanup(moved, createdDirs)
 			return nil, mapPublishLinkError(item.spec.RelPath, linkErr, rbErr)
 		}
 		//Why: Track the linked item in moved before post-link verification so a
@@ -252,7 +290,7 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, error) {
 		// to be pruned cleanly.
 		moved = append(moved, movedItem{relPath: item.spec.RelPath, fileInfo: item.stagedInfo})
 		if fErr := verifyPublishedFileFn(batch.destRoot, targetRel, item.stagedInfo); fErr != nil {
-			rbErr := errors.Join(rollbackInLock(batch.destRoot, moved, createdDirs), batch.Cleanup())
+			rbErr := rollbackAndCleanup(moved, createdDirs)
 			msg := fmt.Sprintf("published artifact %q failed identity verification", item.spec.RelPath)
 			if rbErr != nil {
 				msg = fmt.Sprintf("%s (rollback failed: %v)", msg, rbErr)
@@ -263,16 +301,20 @@ func PublishStaged(batch *StagedBatch) ([]PublishedArtifact, error) {
 	}
 
 	if sErr := syncDirChain(batch.destRoot, collectItemParents(batch.items), false); sErr != nil {
-		rbErr := errors.Join(rollbackInLock(batch.destRoot, moved, createdDirs), batch.Cleanup())
+		rbErr := rollbackAndCleanup(moved, createdDirs)
 		if rbErr != nil {
 			return nil, errcode.Wrap(errcode.ExecFailed, fmt.Sprintf("failed syncing published directories (rollback failed: %v)", rbErr), sErr)
 		}
 		return nil, errcode.Wrap(errcode.ExecFailed, "failed syncing published directories", sErr)
 	}
 
-	//Why: Commit point reached — all targets are durably linked and synced.
-	// Release the empty private staging directory best-effort without rolling back.
-	_ = batch.discardCleanup()
+	//Why: Commit point reached — transition to immutable StateCommitted before
+	// best-effort staging dir release so cleanup errors can never trigger rollback
+	// or downgrade the committed state.
+	_ = batch.transitionTo(StateCommitted)
+	if err := batch.releaseStagingResources(); err != nil {
+		batch.forceCloseHandles()
+	}
 	return out, nil
 }
 
