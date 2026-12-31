@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"reflect"
 	"runtime"
 	"strings"
 	"syscall"
@@ -38,6 +39,44 @@ func TestConfigureManagedProcessGroupDisablesWatchCtxForCommandContext(t *testin
 	}
 	if preCleared.WaitDelay != 0 {
 		t.Fatalf("preCleared cmd.WaitDelay = %v, want 0 so os/exec watchCtx cannot start", preCleared.WaitDelay)
+	}
+
+	// Behavioral check: start pre-cleared-Cancel CommandContext cmd, cancel ctx,
+	// and verify os/exec watchCtx does NOT spawn or kill the process after the
+	// original WaitDelay elapses.
+	behCtx, behCancel := context.WithCancel(context.Background())
+	behCmd := exec.CommandContext(behCtx, "sleep", "5")
+	behCmd.Cancel = nil
+	behCmd.WaitDelay = 40 * time.Millisecond
+	ConfigureManagedProcessGroup(behCmd)
+	if err := behCmd.Start(); err != nil {
+		behCancel()
+		t.Fatalf("behCmd.Start: %v", err)
+	}
+	defer func() {
+		KillProcessGroupOrProcess(behCmd, syscall.SIGKILL)
+		_ = behCmd.Wait()
+	}()
+	behCancel()
+	time.Sleep(120 * time.Millisecond)
+	if err := syscall.Kill(behCmd.Process.Pid, 0); err != nil {
+		t.Fatalf("expected process to remain alive without watchCtx kill after ctx cancel, got syscall.Kill(0)=%v", err)
+	}
+
+	// Verify fail-closed reflection helper for missing/unexpected ctx field layouts.
+	if !cmdCtxFieldHasContext(reflect.Value{}) {
+		t.Fatal("cmdCtxFieldHasContext(invalid) = false, want true (fail closed)")
+	}
+	if !cmdCtxFieldHasContext(reflect.ValueOf(struct{}{})) {
+		t.Fatal("cmdCtxFieldHasContext(concrete struct) = false, want true (fail closed)")
+	}
+	var nilPtr *int
+	if cmdCtxFieldHasContext(reflect.ValueOf(nilPtr)) {
+		t.Fatal("cmdCtxFieldHasContext(nil ptr) = true, want false")
+	}
+	v := 1
+	if !cmdCtxFieldHasContext(reflect.ValueOf(&v)) {
+		t.Fatal("cmdCtxFieldHasContext(non-nil ptr) = false, want true")
 	}
 
 	// Plain exec.Command has cmd.ctx == nil and keeps the bounded default WaitDelay.

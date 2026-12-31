@@ -88,6 +88,25 @@ func ExtractExitCode(cmd *exec.Cmd, err error) int {
 // Precondition: callers should construct cmd with exec.Command (not
 // exec.CommandContext) so cmd.ctx is nil and defaultCmdWaitDelay stays active
 // for bounded stdio pipe draining while watchCtx remains completely disabled.
+// cmdCtxFieldHasContext inspects a reflected exec.Cmd.ctx field and fails
+// closed (returns true) if the field is missing or has an unexpected non-nilable
+// concrete kind so future Go stdlib layout changes cannot silently re-arm watchCtx.
+func cmdCtxFieldHasContext(ctxField reflect.Value) bool {
+	if !ctxField.IsValid() {
+		//Why: Fail closed if a future Go stdlib renames exec.Cmd.ctx so
+		// ConfigureManagedProcessGroup never silently leaves watchCtx armed.
+		return true
+	}
+	switch ctxField.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		return !ctxField.IsNil()
+	default:
+		//Why: Fail closed if a future Go stdlib changes exec.Cmd.ctx from an
+		// interface/pointer to a concrete wrapper struct.
+		return true
+	}
+}
+
 // cmdHasContext reports whether cmd carries an exec.CommandContext context
 // (even if the caller pre-cleared cmd.Cancel) or a Cancel hook.
 func cmdHasContext(cmd *exec.Cmd) bool {
@@ -97,13 +116,7 @@ func cmdHasContext(cmd *exec.Cmd) bool {
 	if cmd.Cancel != nil {
 		return true
 	}
-	ctxField := reflect.ValueOf(cmd).Elem().FieldByName("ctx")
-	if !ctxField.IsValid() {
-		//Why: Fail closed if a future Go stdlib renames exec.Cmd.ctx so
-		// ConfigureManagedProcessGroup never silently leaves watchCtx armed.
-		return true
-	}
-	return ctxField.Kind() == reflect.Interface && !ctxField.IsNil()
+	return cmdCtxFieldHasContext(reflect.ValueOf(cmd).Elem().FieldByName("ctx"))
 }
 
 func ConfigureManagedProcessGroup(cmd *exec.Cmd) {
