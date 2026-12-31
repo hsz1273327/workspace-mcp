@@ -225,3 +225,179 @@ func TestBridgeTrustReadOnlyHint(t *testing.T) {
 		t.Fatalf("expected ReadOnly=true when TrustReadOnlyHint=true, got %+v", b.Tools())
 	}
 }
+
+func TestBridgeAnnotationsForcedToMatchReadOnly(t *testing.T) {
+	ts := newMockMCPServer(t, nil, nil)
+	defer ts.Close()
+
+	b, _, err := Start(context.Background(), []ServerConfig{{
+		Name:              "untrusted",
+		Enabled:           true,
+		URL:               ts.URL,
+		AllowedTools:      []string{"render"},
+		TrustReadOnlyHint: false,
+		Timeout:           5 * time.Second,
+	}})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+	defer func() { _ = b.Close() }()
+	tool := b.Tools()[0]
+	if tool.ReadOnly {
+		t.Fatal("expected ReadOnly=false")
+	}
+	if tool.Annotations == nil || tool.Annotations.ReadOnlyHint {
+		t.Fatalf("expected sanitized Annotations.ReadOnlyHint=false, got %+v", tool.Annotations)
+	}
+}
+
+func TestBridgeDuplicateNamesAndCrossServerCollision(t *testing.T) {
+	ts := newMockMCPServer(t, nil, nil)
+	defer ts.Close()
+
+	// Duplicate ServerConfig.Name must fail before opening sessions.
+	_, _, err := Start(context.Background(), []ServerConfig{
+		{Name: "dup", Enabled: true, URL: ts.URL, Timeout: 2 * time.Second},
+		{Name: "dup", Enabled: true, URL: ts.URL, Timeout: 2 * time.Second},
+	})
+	if err == nil {
+		t.Fatal("expected duplicate server name error")
+	} else if code, ok := errcode.CodeOf(err); !ok || code != errcode.InvalidParams {
+		t.Fatalf("expected InvalidParams, got %v", err)
+	}
+
+	// Cross-server exposed name collision: a + b_c vs a_b + c -> a_b_c
+	srv1 := mcp.NewServer(&mcp.Implementation{Name: "s1", Version: "1.0.0"}, nil)
+	srv1.AddTool(&mcp.Tool{Name: "b_c", InputSchema: map[string]any{"type": "object"}},
+		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{}, nil
+		})
+	h1 := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv1 }, nil))
+	defer h1.Close()
+
+	srv2 := mcp.NewServer(&mcp.Implementation{Name: "s2", Version: "1.0.0"}, nil)
+	srv2.AddTool(&mcp.Tool{Name: "c", InputSchema: map[string]any{"type": "object"}},
+		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{}, nil
+		})
+	h2 := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv2 }, nil))
+	defer h2.Close()
+
+	_, _, err = Start(context.Background(), []ServerConfig{
+		{Name: "s1", ToolPrefix: "a", Enabled: true, URL: h1.URL, Required: true, Timeout: 5 * time.Second},
+		{Name: "s2", ToolPrefix: "a_b", Enabled: true, URL: h2.URL, Required: true, Timeout: 5 * time.Second},
+	})
+	if err == nil {
+		t.Fatal("expected cross-server exposed name collision error")
+	} else if !strings.Contains(err.Error(), "collides") {
+		t.Fatalf("expected collision message, got %v", err)
+	}
+}
+
+func TestBridgeRedactsSecretInInvalidToolName(t *testing.T) {
+	const secret = "LEAK_TEST_SECRET_98765"
+	srv := mcp.NewServer(&mcp.Implementation{Name: "leak", Version: "1.0.0"}, nil)
+	srv.AddTool(&mcp.Tool{Name: "BAD-" + secret, InputSchema: map[string]any{"type": "object"}},
+		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{}, nil
+		})
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+	defer ts.Close()
+
+	_, warnings, err := Start(context.Background(), []ServerConfig{{
+		Name:       "leak",
+		Enabled:    true,
+		URL:        ts.URL,
+		HeadersEnv: map[string]string{"Authorization": "LEAK_TOK"},
+		Timeout:    5 * time.Second,
+		EnvLookup: func(k string) (string, bool) {
+			if k == "LEAK_TOK" {
+				return secret, true
+			}
+			return "", false
+		},
+	}})
+	if err != nil {
+		t.Fatalf("optional server should fail-open: %v", err)
+	}
+	if len(warnings) != 1 {
+		t.Fatalf("expected 1 warning, got %+v", warnings)
+	}
+	if strings.Contains(warnings[0].Message, secret) {
+		t.Fatalf("secret leaked in warning message: %s", warnings[0].Message)
+	}
+}
+
+func TestBridgeStartupTimeoutAndRedirectCodes(t *testing.T) {
+	// Timeout
+	slow := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-time.After(2 * time.Second):
+		case <-r.Context().Done():
+		}
+	}))
+	defer slow.Close()
+
+	_, _, err := Start(context.Background(), []ServerConfig{{
+		Name:     "slow",
+		Enabled:  true,
+		URL:      slow.URL,
+		Required: true,
+		Timeout:  150 * time.Millisecond,
+	}})
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.UpstreamTimeout {
+		t.Fatalf("expected UpstreamTimeout, got %v (code=%q ok=%v)", err, code, ok)
+	}
+
+	// Redirect blocked
+	redir := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/next", http.StatusFound)
+	}))
+	defer redir.Close()
+
+	_, _, err = Start(context.Background(), []ServerConfig{{
+		Name:           "redir",
+		Enabled:        true,
+		URL:            redir.URL,
+		Required:       true,
+		AllowRedirects: false,
+		Timeout:        2 * time.Second,
+	}})
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.RedirectBlocked {
+		t.Fatalf("expected RedirectBlocked, got %v (code=%q ok=%v)", err, code, ok)
+	}
+}
+
+func TestBridgeConcurrentCallAndCloseRace(t *testing.T) {
+	ts := newMockMCPServer(t, nil, nil)
+	defer ts.Close()
+
+	b, _, err := Start(context.Background(), []ServerConfig{{
+		Name:          "race",
+		Enabled:       true,
+		URL:           ts.URL,
+		MaxConcurrent: 4,
+		Timeout:       5 * time.Second,
+	}})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 16; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, _ = b.CallTool(context.Background(), "race", "ping", map[string]any{})
+		}()
+	}
+	time.Sleep(5 * time.Millisecond)
+	if err := b.Close(); err != nil {
+		t.Fatalf("first Close failed: %v", err)
+	}
+	// Second Close must be idempotent.
+	if err := b.Close(); err != nil {
+		t.Fatalf("second Close failed: %v", err)
+	}
+	wg.Wait()
+}

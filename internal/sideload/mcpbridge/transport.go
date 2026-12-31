@@ -4,18 +4,23 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
+	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
+	"github.com/hsz1273327/workspace-mcp/internal/netguard"
 	"github.com/hsz1273327/workspace-mcp/internal/redact"
 	"github.com/hsz1273327/workspace-mcp/internal/sideload/httpx"
 )
 
 const defaultMaxResponseBytes = 2 * 1024 * 1024
 
-// bridgeRoundTripper wraps httpx's SSRF-hardened RoundTripper to inject
-// pre-validated static/secret headers and bound response body reads.
+// bridgeRoundTripper wraps httpx's SSRF-hardened RoundTripper to enforce
+// origin/base-path pinning, inject pre-validated static/secret headers, and
+// bound response body reads.
 type bridgeRoundTripper struct {
 	base             http.RoundTripper
+	baseURL          *url.URL
 	headers          http.Header
 	maxResponseBytes int64
 }
@@ -24,6 +29,10 @@ func newBridgeHTTPClient(cfg ServerConfig) (*http.Client, *redact.Redactor, erro
 	maxResp := cfg.MaxResponseBytes
 	if maxResp <= 0 {
 		maxResp = defaultMaxResponseBytes
+	}
+	baseURL, err := netguard.ValidateSideloadBaseURL(cfg.URL, cfg.AllowPrivateDNS)
+	if err != nil {
+		return nil, nil, errcode.Wrap(errcode.InvalidParams, "invalid sideload MCP URL", err)
 	}
 	hc, err := httpx.NewClient(httpx.ClientConfig{
 		BaseURL:          cfg.URL,
@@ -50,6 +59,7 @@ func newBridgeHTTPClient(cfg ServerConfig) (*http.Client, *redact.Redactor, erro
 	stdClient := hc.HTTPClient()
 	stdClient.Transport = &bridgeRoundTripper{
 		base:             stdClient.Transport,
+		baseURL:          baseURL,
 		headers:          hdrs,
 		maxResponseBytes: maxResp,
 	}
@@ -57,6 +67,16 @@ func newBridgeHTTPClient(cfg ServerConfig) (*http.Client, *redact.Redactor, erro
 }
 
 func (rt *bridgeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
+	//Why: Constrain every outbound request (not only redirects) to the validated
+	// origin and base path so the shared httpx transport cannot be steered elsewhere.
+	if rt.baseURL != nil && req.URL != nil {
+		if !strings.EqualFold(req.URL.Scheme, rt.baseURL.Scheme) || !strings.EqualFold(req.URL.Host, rt.baseURL.Host) {
+			return nil, errcode.New(errcode.RedirectBlocked, "outbound MCP request origin mismatch")
+		}
+		if !netguard.WithinBasePath(rt.baseURL.Path, req.URL.Path) {
+			return nil, errcode.New(errcode.RedirectBlocked, "outbound MCP request escapes configured base path")
+		}
+	}
 	cloned := req.Clone(req.Context())
 	for k, vals := range rt.headers {
 		cloned.Header.Del(k)

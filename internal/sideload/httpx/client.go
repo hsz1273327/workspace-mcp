@@ -234,6 +234,12 @@ func (c *Client) PrepareHeaders(headers, headersEnv map[string]string) (http.Hea
 	return c.prepareHeaders(Request{Headers: headers, HeadersEnv: headersEnv})
 }
 
+// IsRedirectBlockedError reports whether err was returned because httpx's
+// CheckRedirect policy rejected an outbound redirect.
+func IsRedirectBlockedError(err error) bool {
+	return errors.Is(err, errRedirectBlocked)
+}
+
 func (c *Client) prepareHeaders(req Request) (http.Header, *redact.Redactor, error) {
 	staticNorm, err := netguard.NormalizeHeaderMap(req.Headers, netguard.ValidateStaticHeaderName)
 	if err != nil {

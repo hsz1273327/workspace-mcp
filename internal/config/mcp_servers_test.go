@@ -145,6 +145,27 @@ func TestValidateMCPServersRejectsInvalidCases(t *testing.T) {
 			wantErr: "duplicate tool name",
 		},
 		{
+			name: "read_only_tools not in allowed_tools rejected",
+			mutate: func(c *Config) {
+				a := DefaultMCPServer()
+				a.Name, a.URL = "ro", "http://127.0.0.1:9001/mcp"
+				a.AllowedTools = []string{"ping"}
+				a.ReadOnlyTools = []string{"other"}
+				c.Sideload.MCPServers = []MCPServerConfig{a}
+			},
+			wantErr: "allowed_tools",
+		},
+		{
+			name: "reserved headers_env name rejected",
+			mutate: func(c *Config) {
+				a := DefaultMCPServer()
+				a.Name, a.URL = "res", "http://127.0.0.1:9001/mcp"
+				a.HeadersEnv = map[string]string{"Host": "MY_HOST"}
+				c.Sideload.MCPServers = []MCPServerConfig{a}
+			},
+			wantErr: "headers_env",
+		},
+		{
 			name: "max_concurrent out of range",
 			mutate: func(c *Config) {
 				a := DefaultMCPServer()

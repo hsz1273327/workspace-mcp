@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"sort"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
@@ -100,8 +100,11 @@ type serverConn struct {
 type Bridge struct {
 	moduleCtx    context.Context
 	cancelModule context.CancelFunc
-	accepting    atomic.Bool
-	inFlight     sync.WaitGroup
+
+	mu       sync.Mutex
+	stopping bool
+	closed   bool
+	inFlight sync.WaitGroup
 
 	servers  map[string]*serverConn
 	tools    []DiscoveredTool
@@ -111,35 +114,52 @@ type Bridge struct {
 // Start connects to each enabled downstream server, executes one-shot paginated
 // ListTools discovery, and enforces fail-open vs. required=true fail-fast behavior.
 func Start(ctx context.Context, configs []ServerConfig) (*Bridge, []StartupWarning, error) {
+	seenNames := make(map[string]struct{}, len(configs))
+	for _, cfg := range configs {
+		if !cfg.Enabled {
+			continue
+		}
+		if _, dup := seenNames[cfg.Name]; dup {
+			return nil, nil, errcode.Newf(errcode.InvalidParams, "duplicate MCP server name %q", cfg.Name)
+		}
+		seenNames[cfg.Name] = struct{}{}
+	}
+
 	moduleCtx, cancelModule := context.WithCancel(context.Background())
 	b := &Bridge{
 		moduleCtx:    moduleCtx,
 		cancelModule: cancelModule,
 		servers:      make(map[string]*serverConn, len(configs)),
 	}
-	b.accepting.Store(true)
+	seenExposed := make(map[string]string)
 
 	for _, cfg := range configs {
 		if !cfg.Enabled {
 			continue
 		}
-		sc, discovered, err := connectAndDiscover(ctx, cfg)
+		sc, discovered, err := connectAndDiscover(ctx, cfg, seenExposed)
 		if err != nil {
-			msg := err.Error()
 			code := string(errcode.UpstreamUnreachable)
 			if c, ok := errcode.CodeOf(err); ok && c != "" {
 				code = string(c)
 			}
+			detail := err.Error()
+			if ce, ok := err.(*errcode.Error); ok && ce != nil && ce.Message != "" {
+				detail = ce.Message
+			}
 			if cfg.Required {
 				_ = b.Close()
-				return nil, nil, fmt.Errorf("required MCP server %q failed startup: %w", cfg.Name, err)
+				return nil, nil, errcode.Wrap(errcode.Code(code), fmt.Sprintf("required MCP server %q failed startup: %s", cfg.Name, detail), err)
 			}
 			b.warnings = append(b.warnings, StartupWarning{
 				ServerName: cfg.Name,
 				Code:       code,
-				Message:    msg,
+				Message:    err.Error(),
 			})
 			continue
+		}
+		for _, dt := range discovered {
+			seenExposed[dt.ExposedName] = cfg.Name + "/" + dt.RemoteName
 		}
 		b.servers[cfg.Name] = sc
 		b.tools = append(b.tools, discovered...)
@@ -153,7 +173,7 @@ func Start(ctx context.Context, configs []ServerConfig) (*Bridge, []StartupWarni
 	return b, warnings, nil
 }
 
-func connectAndDiscover(ctx context.Context, cfg ServerConfig) (*serverConn, []DiscoveredTool, error) {
+func connectAndDiscover(ctx context.Context, cfg ServerConfig, seenExposed map[string]string) (*serverConn, []DiscoveredTool, error) {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = defaultTimeout
@@ -192,16 +212,16 @@ func connectAndDiscover(ctx context.Context, cfg ServerConfig) (*serverConn, []D
 
 	session, err := client.Connect(startupCtx, transport, nil)
 	if err != nil {
-		return nil, nil, errcode.Wrap(errcode.UpstreamUnreachable, redactor.ScrubString(err.Error()), err)
+		return nil, nil, classifyTransportError(err, ctx, startupCtx, nil, redactor)
 	}
 
 	remoteTools, err := listAllTools(startupCtx, session)
 	if err != nil {
 		_ = session.Close()
-		return nil, nil, errcode.Wrap(errcode.UpstreamUnreachable, redactor.ScrubString(err.Error()), err)
+		return nil, nil, classifyTransportError(err, ctx, startupCtx, nil, redactor)
 	}
 
-	discovered, allowedMap, err := filterAndClassifyTools(cfg, prefix, remoteTools)
+	discovered, allowedMap, err := filterAndClassifyTools(cfg, prefix, remoteTools, seenExposed, redactor)
 	if err != nil {
 		_ = session.Close()
 		return nil, nil, err
@@ -234,7 +254,7 @@ func listAllTools(ctx context.Context, session *mcp.ClientSession) ([]*mcp.Tool,
 	return nil, fmt.Errorf("exceeded maximum %d tools/list pages", maxListToolPages)
 }
 
-func filterAndClassifyTools(cfg ServerConfig, prefix string, remote []*mcp.Tool) ([]DiscoveredTool, map[string]DiscoveredTool, error) {
+func filterAndClassifyTools(cfg ServerConfig, prefix string, remote []*mcp.Tool, seenExposed map[string]string, redactor *redact.Redactor) ([]DiscoveredTool, map[string]DiscoveredTool, error) {
 	allowSet := make(map[string]struct{}, len(cfg.AllowedTools))
 	for _, name := range cfg.AllowedTools {
 		allowSet[name] = struct{}{}
@@ -246,6 +266,7 @@ func filterAndClassifyTools(cfg ServerConfig, prefix string, remote []*mcp.Tool)
 
 	discovered := make([]DiscoveredTool, 0, len(remote))
 	allowedMap := make(map[string]DiscoveredTool, len(remote))
+	localExposed := make(map[string]string, len(remote))
 	for _, t := range remote {
 		if t == nil {
 			continue
@@ -257,9 +278,19 @@ func filterAndClassifyTools(cfg ServerConfig, prefix string, remote []*mcp.Tool)
 		}
 		exposed := prefix + "_" + t.Name
 		if err := toolmeta.ValidateToolName(exposed); err != nil {
-			return nil, nil, errcode.Wrap(errcode.InvalidParams,
-				fmt.Sprintf("invalid exposed tool name %q for server %q remote tool %q", exposed, cfg.Name, t.Name), err)
+			msg := fmt.Sprintf("invalid exposed tool name %q for server %q remote tool %q: %s", exposed, cfg.Name, t.Name, err.Error())
+			return nil, nil, errcode.New(errcode.InvalidParams, redactor.ScrubString(msg))
 		}
+		if prev, dup := localExposed[exposed]; dup {
+			msg := fmt.Sprintf("exposed tool name %q collides with %s on server %q", exposed, prev, cfg.Name)
+			return nil, nil, errcode.New(errcode.InvalidParams, redactor.ScrubString(msg))
+		}
+		if prev, dup := seenExposed[exposed]; dup {
+			msg := fmt.Sprintf("exposed tool name %q collides with %s", exposed, prev)
+			return nil, nil, errcode.New(errcode.InvalidParams, redactor.ScrubString(msg))
+		}
+		localExposed[exposed] = cfg.Name + "/" + t.Name
+
 		readOnly := false
 		if _, ok := readOnlySet[t.Name]; ok {
 			readOnly = true
@@ -274,12 +305,22 @@ func filterAndClassifyTools(cfg ServerConfig, prefix string, remote []*mcp.Tool)
 			InputSchema:  t.InputSchema,
 			OutputSchema: t.OutputSchema,
 			ReadOnly:     readOnly,
-			Annotations:  t.Annotations,
+			Annotations:  sanitizeAnnotations(t.Annotations, readOnly),
 		}
 		discovered = append(discovered, dt)
 		allowedMap[t.Name] = dt
 	}
 	return discovered, allowedMap, nil
+}
+
+// sanitizeAnnotations clones downstream annotations and forces ReadOnlyHint to
+// match the server's trusted classification instead of passing untrusted hints verbatim.
+func sanitizeAnnotations(src *mcp.ToolAnnotations, readOnly bool) *mcp.ToolAnnotations {
+	out := &mcp.ToolAnnotations{ReadOnlyHint: readOnly}
+	if src != nil {
+		out.Title = src.Title
+	}
+	return out
 }
 
 // Tools returns a defensive sorted copy of all startup-discovered tools.
@@ -302,12 +343,29 @@ func (b *Bridge) Warnings() []StartupWarning {
 	return out
 }
 
+func (b *Bridge) enterInFlight() bool {
+	if b == nil {
+		return false
+	}
+	//Why: Synchronize stopping check with inFlight.Add under mu so Close cannot
+	// call inFlight.Wait while a concurrent CallTool is about to increment the counter.
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.stopping {
+		return false
+	}
+	b.inFlight.Add(1)
+	return true
+}
+
 // CallTool invokes a startup-discovered remote tool on serverName under per-server
 // concurrency, timeout, and shutdown guardrails.
 func (b *Bridge) CallTool(ctx context.Context, serverName, remoteName string, args map[string]any) (*mcp.CallToolResult, error) {
-	if b == nil || !b.accepting.Load() {
+	if !b.enterInFlight() {
 		return nil, errcode.New(errcode.ServerShuttingDown, "server is shutting down")
 	}
+	defer b.inFlight.Done()
+
 	sc, ok := b.servers[serverName]
 	if !ok {
 		return nil, errcode.Newf(errcode.InvalidParams, "unknown or unavailable MCP server %q", serverName)
@@ -315,9 +373,6 @@ func (b *Bridge) CallTool(ctx context.Context, serverName, remoteName string, ar
 	if _, ok := sc.allowed[remoteName]; !ok {
 		return nil, errcode.Newf(errcode.InvalidParams, "tool %q is not discovered or allowed on MCP server %q", remoteName, serverName)
 	}
-
-	b.inFlight.Add(1)
-	defer b.inFlight.Done()
 
 	mergedCtx, cancelMerge, cancelSource := httpx.MergeCancelContext(ctx, b.moduleCtx)
 	defer cancelMerge()
@@ -329,7 +384,7 @@ func (b *Bridge) CallTool(ctx context.Context, serverName, remoteName string, ar
 	case sc.sem <- struct{}{}:
 		defer func() { <-sc.sem }()
 	case <-callCtx.Done():
-		return nil, classifyCallError(callCtx.Err(), ctx, callCtx, cancelSource, sc.redactor)
+		return nil, classifyTransportError(callCtx.Err(), ctx, callCtx, cancelSource, sc.redactor)
 	}
 
 	res, err := sc.session.CallTool(callCtx, &mcp.CallToolParams{
@@ -337,32 +392,48 @@ func (b *Bridge) CallTool(ctx context.Context, serverName, remoteName string, ar
 		Arguments: args,
 	})
 	if err != nil {
-		return nil, classifyCallError(err, ctx, callCtx, cancelSource, sc.redactor)
+		return nil, classifyTransportError(err, ctx, callCtx, cancelSource, sc.redactor)
 	}
 	return res, nil
 }
 
-func classifyCallError(err error, reqCtx, callCtx context.Context, cancelSource func() httpx.CancelSource, redactor *redact.Redactor) error {
-	if cancelSource() == httpx.CancelShutdown {
+func classifyTransportError(err error, reqCtx, callCtx context.Context, cancelSource func() httpx.CancelSource, redactor *redact.Redactor) error {
+	if httpx.IsRedirectBlockedError(err) {
+		return errcode.New(errcode.RedirectBlocked, redactor.ScrubString(err.Error()))
+	}
+	if cancelSource != nil && cancelSource() == httpx.CancelShutdown {
 		return errcode.New(errcode.ServerShuttingDown, "server is shutting down")
 	}
-	if cancelSource() == httpx.CancelClient && reqCtx != nil && reqCtx.Err() != nil {
+	if cancelSource != nil && cancelSource() == httpx.CancelClient && reqCtx != nil && reqCtx.Err() != nil {
 		return reqCtx.Err()
 	}
-	if errors.Is(err, context.DeadlineExceeded) || (callCtx != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded)) {
+	if isTimeoutErr(err, callCtx) {
 		return errcode.New(errcode.UpstreamTimeout, "upstream MCP call timed out")
 	}
-	if code, ok := errcode.CodeOf(err); ok && code != "" {
-		return errcode.New(code, redactor.ScrubString(err.Error()))
+	var ce *errcode.Error
+	if errors.As(err, &ce) && ce != nil && ce.Code != "" {
+		//Why: Scrub ce.Message directly instead of ce.Error() so the error code prefix is not duplicated.
+		return errcode.New(ce.Code, redactor.ScrubString(ce.Message))
 	}
 	return errcode.New(errcode.UpstreamUnreachable, redactor.ScrubString(err.Error()))
 }
 
+func isTimeoutErr(err error, callCtx context.Context) bool {
+	if errors.Is(err, context.DeadlineExceeded) || (callCtx != nil && errors.Is(callCtx.Err(), context.DeadlineExceeded)) {
+		return true
+	}
+	var netErr net.Error
+	return errors.As(err, &netErr) && netErr.Timeout()
+}
+
 // StopAccepting stops new CallTool calls from starting.
 func (b *Bridge) StopAccepting() {
-	if b != nil {
-		b.accepting.Store(false)
+	if b == nil {
+		return
 	}
+	b.mu.Lock()
+	b.stopping = true
+	b.mu.Unlock()
 }
 
 // CancelActive cancels all in-flight CallTool contexts.
@@ -372,13 +443,21 @@ func (b *Bridge) CancelActive() {
 	}
 }
 
-// Close stops accepting calls, cancels active calls, waits for in-flight calls
-// to finish, and closes all downstream ClientSessions.
+// Close idempotently stops accepting calls, cancels active calls, waits for
+// in-flight calls to finish, and closes all downstream ClientSessions.
 func (b *Bridge) Close() error {
 	if b == nil {
 		return nil
 	}
-	b.StopAccepting()
+	b.mu.Lock()
+	if b.closed {
+		b.mu.Unlock()
+		return nil
+	}
+	b.stopping = true
+	b.closed = true
+	b.mu.Unlock()
+
 	b.CancelActive()
 	b.inFlight.Wait()
 
@@ -386,7 +465,7 @@ func (b *Bridge) Close() error {
 	for _, sc := range b.servers {
 		if sc.session != nil {
 			if err := sc.session.Close(); err != nil {
-				errs = append(errs, err)
+				errs = append(errs, errors.New(sc.redactor.ScrubString(err.Error())))
 			}
 		}
 	}

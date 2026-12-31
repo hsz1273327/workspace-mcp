@@ -470,6 +470,17 @@ func validateMCPServers(servers []MCPServerConfig, srv ServerConfig) error {
 		if err := validateMCPToolList(s.ReadOnlyTools, prefix+".read_only_tools"); err != nil {
 			return err
 		}
+		if len(s.AllowedTools) > 0 && len(s.ReadOnlyTools) > 0 {
+			allowSet := make(map[string]struct{}, len(s.AllowedTools))
+			for _, name := range s.AllowedTools {
+				allowSet[name] = struct{}{}
+			}
+			for _, ro := range s.ReadOnlyTools {
+				if _, ok := allowSet[ro]; !ok {
+					return fmt.Errorf("%s.read_only_tools entry %q must be present in allowed_tools when allowed_tools is non-empty", prefix, ro)
+				}
+			}
+		}
 	}
 	return nil
 }
