@@ -600,6 +600,9 @@ func TestBridgeCloseContextDeadlineAndConcurrent(t *testing.T) {
 	}
 
 	t.Run("deadline_expired_on_stalled_delete", func(t *testing.T) {
+		delStarted := make(chan struct{})
+		var delStartOnce sync.Once
+		markDelStarted := func() { delStartOnce.Do(func() { close(delStarted) }) }
 		delRelease := make(chan struct{})
 		var delOnce sync.Once
 		doDelRelease := func() { delOnce.Do(func() { close(delRelease) }) }
@@ -613,6 +616,7 @@ func TestBridgeCloseContextDeadlineAndConcurrent(t *testing.T) {
 		mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return stallSrv }, nil)
 		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if r.Method == http.MethodDelete {
+				markDelStarted()
 				select {
 				case <-delRelease:
 				case <-r.Context().Done():
@@ -633,13 +637,35 @@ func TestBridgeCloseContextDeadlineAndConcurrent(t *testing.T) {
 			t.Fatalf("Start failed: %v", err)
 		}
 
-		shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		// Ensure DELETE is actually stalled before waiting on CloseContext's deadline.
+		closeCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
 		defer cancel()
-		if err := sb.CloseContext(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
-			t.Fatalf("expected context.DeadlineExceeded from CloseContext, got %v", err)
+		closeErr := make(chan error, 1)
+		go func() {
+			closeErr <- sb.CloseContext(closeCtx)
+		}()
+
+		select {
+		case <-delStarted:
+		case err := <-closeErr:
+			t.Fatalf("CloseContext returned %v before DELETE handler entered stall", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("DELETE handler did not start")
+		}
+
+		var gotErr error
+		select {
+		case gotErr = <-closeErr:
+		case <-time.After(2 * time.Second):
+			t.Fatal("CloseContext did not honor deadline while DELETE was stalled")
+		}
+		if !errors.Is(gotErr, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded from CloseContext, got %v", gotErr)
 		}
 		doDelRelease()
-		if err := sb.CloseContext(context.Background()); err != nil {
+		followCtx, followCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer followCancel()
+		if err := sb.CloseContext(followCtx); err != nil {
 			t.Fatalf("expected nil from follow-up CloseContext after teardown, got %v", err)
 		}
 	})
