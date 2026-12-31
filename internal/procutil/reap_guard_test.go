@@ -30,18 +30,46 @@ func TestReapStateMonotonicTransitionTable(t *testing.T) {
 		reapStateReaped,
 	}
 
+	wantAllowed := map[reapState]map[reapState]bool{
+		reapStateInit: {
+			reapStateInit: true, reapStatePinned: true, reapStatePreReaped: true,
+			reapStateWaiting: true, reapStateReaped: true,
+		},
+		reapStatePinned: {
+			reapStatePinned: true, reapStatePreReaped: true,
+			reapStateWaiting: true, reapStateReaped: true,
+		},
+		reapStatePreReaped: {
+			reapStatePreReaped: true, reapStateReapingWait: true, reapStateReaped: true,
+		},
+		reapStateWaiting: {
+			reapStateWaiting: true, reapStateWaitFallback: true,
+			reapStateReapingWait: true, reapStateReaped: true,
+		},
+		reapStateWaitFallback: {
+			reapStateWaitFallback: true, reapStateReapingWait: true, reapStateReaped: true,
+		},
+		reapStateReapingWait: {
+			reapStateReapingWait: true, reapStateReaped: true,
+		},
+		reapStateReaped: {
+			reapStateReaped: true,
+		},
+	}
+
 	for _, cur := range allStates {
 		for _, next := range allStates {
 			g := &ReapGuard{state: cur}
 			ok := g.transitionLocked(next)
-			if next < cur {
-				if ok || g.state != cur {
-					t.Fatalf("backward transition %d -> %d must fail: ok=%v state=%d", cur, next, ok, g.state)
-				}
-			} else {
-				if !ok || g.state != next {
-					t.Fatalf("forward/same transition %d -> %d must succeed: ok=%v state=%d", cur, next, ok, g.state)
-				}
+			allowed := wantAllowed[cur][next]
+			if ok != allowed {
+				t.Fatalf("transition %d -> %d: ok=%v, want %v (state=%d)", cur, next, ok, allowed, g.state)
+			}
+			if allowed && g.state != next {
+				t.Fatalf("allowed transition %d -> %d left state=%d", cur, next, g.state)
+			}
+			if !allowed && g.state != cur {
+				t.Fatalf("disallowed transition %d -> %d mutated state to %d", cur, next, g.state)
 			}
 		}
 	}

@@ -59,15 +59,14 @@ func Wrap(code Code, message string, cause error) *Error {
 }
 
 // Error implements the error interface.
+// Why: Never format e.Cause when Message is empty so raw internal cause text
+// (paths, URLs, credentials, upstream output) cannot bypass sanitization.
 func (e *Error) Error() string {
 	if e == nil {
 		return ""
 	}
 	if e.Message != "" {
 		return fmt.Sprintf("%s: %s", e.Code, e.Message)
-	}
-	if e.Cause != nil {
-		return fmt.Sprintf("%s: %v", e.Code, e.Cause)
 	}
 	return string(e.Code)
 }

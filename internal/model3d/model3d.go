@@ -119,32 +119,124 @@ func validateOBJ(data []byte) error {
 			//Why: Reject external material library references to preserve zero-external-fetch invariant.
 			return fmt.Errorf("OBJ line %d references external mtllib", lineNum)
 		}
-		switch {
-		case len(tok) == 1 && tok[0] == 'v':
-			if countSpaceTokensUpTo(trimmed, 4) >= 4 {
-				verts++
-				if verts > MaxViewerVertices {
-					return fmt.Errorf("OBJ exceeds viewer vertex limit %d", MaxViewerVertices)
-				}
+		if err := accountOBJLine(tok, trimmed, lineNum, &verts, &normals, &triangles); err != nil {
+			return err
+		}
+	}
+	//Why: Match viewer3d_parsers.js parseOBJ which throws "OBJ contains no renderable faces"
+	// when no valid triangulated faces exist, so viewer_url is never issued for unrenderable OBJs.
+	if triangles == 0 {
+		return errors.New("OBJ contains no renderable faces")
+	}
+	return nil
+}
+
+func accountOBJLine(tok, trimmed []byte, lineNum int, verts, normals, triangles *int) error {
+	switch {
+	case len(tok) == 1 && tok[0] == 'v':
+		if countSpaceTokensUpTo(trimmed, 4) >= 4 {
+			*verts++
+			if *verts > MaxViewerVertices {
+				return fmt.Errorf("OBJ exceeds viewer vertex limit %d", MaxViewerVertices)
 			}
-		case len(tok) == 2 && tok[0] == 'v' && tok[1] == 'n':
-			if countSpaceTokensUpTo(trimmed, 4) >= 4 {
-				normals++
-				if normals > MaxViewerVertices {
-					return fmt.Errorf("OBJ exceeds viewer normal limit %d", MaxViewerVertices)
-				}
+		}
+	case len(tok) == 2 && tok[0] == 'v' && tok[1] == 'n':
+		if countSpaceTokensUpTo(trimmed, 4) >= 4 {
+			*normals++
+			if *normals > MaxViewerVertices {
+				return fmt.Errorf("OBJ exceeds viewer normal limit %d", MaxViewerVertices)
 			}
-		case len(tok) == 1 && tok[0] == 'f':
-			nTokens := countSpaceTokensUpTo(trimmed, MaxViewerTriangles+4)
-			if nTokens >= 4 {
-				triangles += nTokens - 3
-				if triangles > MaxViewerTriangles {
-					return fmt.Errorf("OBJ exceeds viewer triangle limit %d", MaxViewerTriangles)
-				}
+		}
+	case len(tok) == 1 && tok[0] == 'f':
+		nTokens := countSpaceTokensUpTo(trimmed, MaxViewerTriangles+4)
+		if nTokens >= 4 {
+			if !objFaceHasValidRefs(trimmed, *verts) {
+				return fmt.Errorf("OBJ line %d references invalid vertex index", lineNum)
+			}
+			*triangles += nTokens - 3
+			if *triangles > MaxViewerTriangles {
+				return fmt.Errorf("OBJ exceeds viewer triangle limit %d", MaxViewerTriangles)
 			}
 		}
 	}
 	return nil
+}
+
+func objFaceHasValidRefs(line []byte, vertCount int) bool {
+	if vertCount <= 0 {
+		return false
+	}
+	//Why: Tokenize with the same ECMAScript whitespace predicate (isECMASpace)
+	// used by countSpaceTokensUpTo and the JS viewer's line.split(/\s+/) so
+	// \f/\v/NBSP/U+FEFF separators never diverge between server and viewer.
+	rem := line
+	fieldIdx := 0
+	for len(rem) > 0 {
+		r, sz := utf8.DecodeRune(rem)
+		if isECMASpace(r) {
+			rem = rem[sz:]
+			continue
+		}
+		tokEnd := 0
+		for tokEnd < len(rem) {
+			tr, tsz := utf8.DecodeRune(rem[tokEnd:])
+			if isECMASpace(tr) {
+				break
+			}
+			tokEnd += tsz
+		}
+		tok := rem[:tokEnd]
+		rem = rem[tokEnd:]
+		if fieldIdx > 0 {
+			if slash := bytes.IndexByte(tok, '/'); slash >= 0 {
+				tok = tok[:slash]
+			}
+			idx, ok := parseOBJInt(tok)
+			if !ok || idx == 0 {
+				return false
+			}
+			if idx > 0 {
+				if idx > vertCount {
+					return false
+				}
+			} else if vertCount+idx < 0 {
+				return false
+			}
+		}
+		fieldIdx++
+	}
+	return fieldIdx >= 4
+}
+
+func parseOBJInt(b []byte) (int, bool) {
+	if len(b) == 0 {
+		return 0, false
+	}
+	neg := false
+	switch b[0] {
+	case '-':
+		neg = true
+		b = b[1:]
+	case '+':
+		b = b[1:]
+	}
+	if len(b) == 0 {
+		return 0, false
+	}
+	val := 0
+	for _, c := range b {
+		if c < '0' || c > '9' {
+			return 0, false
+		}
+		if val > (MaxViewerVertices+10)/10 {
+			return 0, false
+		}
+		val = val*10 + int(c-'0')
+	}
+	if neg {
+		return -val, true
+	}
+	return val, true
 }
 
 func validateSTL(data []byte) error {

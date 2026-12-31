@@ -6,7 +6,9 @@ set -eu
 # may not exist in /etc/passwd, causing `@devcontainers/cli` (`id -u -n`), ssh,
 # and git to fail. Use libnss_wrapper with a temporary passwd/group pair in /tmp
 # so UID resolution always succeeds without requiring root privileges.
-if ! id -u -n >/dev/null 2>&1; then
+# Why: Check both UID and GID name resolution so mixed overrides such as
+# `user: "1000:12345"` (known UID, unknown GID) still initialize libnss_wrapper.
+if ! id -u -n >/dev/null 2>&1 || ! id -g -n >/dev/null 2>&1; then
   uid="$(id -u)"
   gid="$(id -g)"
   home_dir="${HOME:-/home/workspace}"
@@ -19,11 +21,19 @@ if ! id -u -n >/dev/null 2>&1; then
   passwd_file="${nss_dir}/passwd"
   group_file="${nss_dir}/group"
 
-  grep -v -E "^(workspace:|[^:]*:[^:]*:${uid}:)" /etc/passwd > "$passwd_file" || true
-  printf 'workspace:x:%s:%s:Workspace User:%s:/bin/bash\n' "$uid" "$gid" "$home_dir" >> "$passwd_file"
+  # Why: Enforce 0700/0600 permissions explicitly so non-default container umasks
+  # (e.g. 002 or 000) never create group/world-writable NSS files that safefs
+  # OpenRegularNoFollowOwnedByCurrentUID rejects.
+  (
+    umask 077
+    grep -v -E "^(workspace:|[^:]*:[^:]*:${uid}:)" /etc/passwd > "$passwd_file" || true
+    printf 'workspace:x:%s:%s:Workspace User:%s:/bin/bash\n' "$uid" "$gid" "$home_dir" >> "$passwd_file"
 
-  grep -v -E "^(workspace:|[^:]*:[^:]*:${gid}:)" /etc/group > "$group_file" || true
-  printf 'workspace:x:%s:\n' "$gid" >> "$group_file"
+    grep -v -E "^(workspace:|[^:]*:[^:]*:${gid}:)" /etc/group > "$group_file" || true
+    printf 'workspace:x:%s:\n' "$gid" >> "$group_file"
+  )
+  chmod 700 "$nss_dir"
+  chmod 600 "$passwd_file" "$group_file"
 
   nss_lib=""
   for candidate in \

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"reflect"
 	"runtime"
 	"strconv"
 	"sync"
@@ -80,31 +81,74 @@ func ExtractExitCode(cmd *exec.Cmd, err error) int {
 }
 
 // ConfigureManagedProcessGroup configures cmd's process group and WaitDelay like
-// ConfigureProcessGroup, then clears cmd.Cancel so os/exec does not invoke an
-// immediate cancel callback on ctx cancellation ahead of WaitWithContext or manual
-// ReapGuard-protected KillProcessGroupOrProcess.
+// ConfigureProcessGroup, then clears cmd.Cancel (and zeros WaitDelay when cmd
+// was constructed with exec.CommandContext) so os/exec's internal watchCtx
+// goroutine cannot issue an unguarded cmd.Process.Kill() outside ReapGuard.
 //
-// Callers should construct cmd with exec.Command (not exec.CommandContext) so
-// os/exec never starts its internal watchCtx goroutine with WaitDelay. WaitDelay
-// remains set as a bounded I/O drain safeguard so descendants that escape the
-// process group (setsid/setpgid) and hold stdout/stderr open cannot hang cmd.Wait()
-// indefinitely.
+// Precondition: callers should construct cmd with exec.Command (not
+// exec.CommandContext) so cmd.ctx is nil and defaultCmdWaitDelay stays active
+// for bounded stdio pipe draining while watchCtx remains completely disabled.
+// cmdCtxFieldHasContext inspects a reflected exec.Cmd.ctx field and fails
+// closed (returns true) if the field is missing or has an unexpected non-nilable
+// concrete kind so future Go stdlib layout changes cannot silently re-arm watchCtx.
+func cmdCtxFieldHasContext(ctxField reflect.Value) bool {
+	if !ctxField.IsValid() {
+		//Why: Fail closed if a future Go stdlib renames exec.Cmd.ctx so
+		// ConfigureManagedProcessGroup never silently leaves watchCtx armed.
+		return true
+	}
+	switch ctxField.Kind() {
+	case reflect.Interface, reflect.Pointer:
+		return !ctxField.IsNil()
+	default:
+		//Why: Fail closed if a future Go stdlib changes exec.Cmd.ctx from an
+		// interface/pointer to a concrete wrapper struct.
+		return true
+	}
+}
+
+// cmdHasContext reports whether cmd carries an exec.CommandContext context
+// (even if the caller pre-cleared cmd.Cancel) or a Cancel hook.
+func cmdHasContext(cmd *exec.Cmd) bool {
+	if cmd == nil {
+		return false
+	}
+	if cmd.Cancel != nil {
+		return true
+	}
+	return cmdCtxFieldHasContext(reflect.ValueOf(cmd).Elem().FieldByName("ctx"))
+}
+
 func ConfigureManagedProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
 	}
+	hasCtx := cmdHasContext(cmd)
 	ConfigureProcessGroup(cmd)
-	//Why: Clearing cmd.Cancel before cmd.Start prevents os/exec's immediate ctx-cancel
-	// callback from racing ahead of WaitWithContext/watchBGTask's full process-group
-	// teardown (-pid) under ReapGuard, while keeping WaitDelay for bounded I/O draining
-	// against escaped descendants holding stdio pipes open.
+	//Why: In Go's os/exec, cmd.Start() spawns watchCtx whenever cmd.ctx != nil
+	// AND (cmd.Cancel != nil || cmd.WaitDelay != 0), even if the caller cleared
+	// cmd.Cancel beforehand. Leaving WaitDelay non-zero on a CommandContext cmd
+	// arms watchCtx to invoke raw cmd.Process.Kill() after WaitDelay, bypassing
+	// ReapGuard and reintroducing the post-reap PID-reuse race on non-pidfd
+	// platforms. Zeroing WaitDelay whenever cmd carries a context disables
+	// watchCtx completely; plain exec.Command keeps WaitDelay for bounded pipe draining.
 	cmd.Cancel = nil
+	if hasCtx {
+		cmd.WaitDelay = 0
+	}
 }
 
 // WaitWithContext waits for a started cmd while honoring ctx cancellation by killing
 // the entire process group (-pid) under reaped (creating a local ReapGuard when nil).
 // Callers should configure cmd with ConfigureManagedProcessGroup before Start so
 // os/exec's watchCtx does not race ahead of full process-group teardown.
+//
+// Ownership on bounded-fallback early return: when group signaling fails on a
+// platform without a safe leader fallback and WaitWithContext returns early
+// after the bounded wait timer, the background goroutine running cmd.Wait()
+// remains active and still owns cmd until it exits. Callers must not inspect
+// cmd.ProcessState or reuse cmd while reaped.WaitInFlight() is true; wait on
+// <-reaped.WaitDone() if post-return inspection is needed.
 func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCancel func()) (error, bool) {
 	if cmd == nil {
 		return errors.New("procutil: nil command"), false
@@ -259,6 +303,8 @@ func KillProcessGroupOrProcessGuarded(cmd *exec.Cmd, sig syscall.Signal, allowPr
 
 // RunWithContext configures cmd with ConfigureManagedProcessGroup, starts it, and
 // waits via WaitWithContext so cancellation/timeout tears down the full process group.
+// Callers must not inspect cmd.ProcessState or reuse cmd if RunWithContext returns
+// a bounded-fallback kill error (use WaitWithContext with a ReapGuard to observe WaitDone).
 func RunWithContext(ctx context.Context, cmd *exec.Cmd) error {
 	if cmd == nil {
 		return errors.New("procutil: nil command")
@@ -276,7 +322,8 @@ func RunWithContext(ctx context.Context, cmd *exec.Cmd) error {
 
 // OutputWithContext runs cmd like (*exec.Cmd).Output while ensuring cancellation or
 // timeout tears down the entire process group via ConfigureManagedProcessGroup and
-// WaitWithContext.
+// WaitWithContext. Callers must not inspect cmd.ProcessState or reuse cmd if
+// OutputWithContext returns a bounded-fallback kill error.
 func OutputWithContext(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	if cmd == nil {
 		return nil, errors.New("procutil: nil command")

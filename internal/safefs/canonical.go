@@ -14,33 +14,38 @@ import (
 // Why: Lock keys and publish target comparisons must operate on one canonical
 // representation so symlinked or non-clean paths cannot alias distinct locks.
 func CanonicalDirRoot(path string) (string, error) {
+	resolved, _, err := canonicalDirRootInfo(path)
+	return resolved, err
+}
+
+func canonicalDirRootInfo(path string) (string, os.FileInfo, error) {
 	if path == "" {
-		return "", fmt.Errorf("safefs: directory root must not be empty")
+		return "", nil, fmt.Errorf("safefs: directory root must not be empty")
 	}
 	for _, r := range path {
 		if r < 0x20 || r == 0x7f {
-			return "", fmt.Errorf("safefs: directory root contains control character")
+			return "", nil, fmt.Errorf("safefs: directory root contains control character")
 		}
 	}
 	if !filepath.IsAbs(path) {
-		return "", fmt.Errorf("safefs: directory root %q must be absolute", path)
+		return "", nil, fmt.Errorf("safefs: directory root %q must be absolute", path)
 	}
 	if filepath.Clean(path) != path {
-		return "", fmt.Errorf("safefs: directory root %q must be clean", path)
+		return "", nil, fmt.Errorf("safefs: directory root %q must be clean", path)
 	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		return "", fmt.Errorf("safefs: resolve directory root %q: %w", path, err)
+		return "", nil, fmt.Errorf("safefs: resolve directory root %q: %w", path, err)
 	}
 	resolved = filepath.Clean(resolved)
 	info, err := os.Stat(resolved)
 	if err != nil {
-		return "", fmt.Errorf("safefs: stat directory root %q: %w", resolved, err)
+		return "", nil, fmt.Errorf("safefs: stat directory root %q: %w", resolved, err)
 	}
 	if !info.IsDir() {
-		return "", fmt.Errorf("safefs: path %q is not a directory", resolved)
+		return "", nil, fmt.Errorf("safefs: path %q is not a directory", resolved)
 	}
-	return resolved, nil
+	return resolved, info, nil
 }
 
 // NormalizePathSegment strips trailing Windows-ignored dots and spaces from a
@@ -110,8 +115,8 @@ func ParseSafeRelSegmentsForOS(rel string, denyGit bool, goos string) ([]string,
 			return nil, fmt.Errorf("%w: safefs: ambiguous trailing dot or space in segment %q", ErrPathInvalidInput, seg)
 		}
 		if goos == "windows" {
-			if strings.ContainsRune(seg, ':') {
-				return nil, fmt.Errorf("%w: safefs: colon is not permitted in Windows path segment %q", ErrPathInvalidInput, seg)
+			if strings.ContainsAny(seg, `<>:"|?*`) {
+				return nil, fmt.Errorf("%w: safefs: forbidden Windows character in path segment %q", ErrPathInvalidInput, seg)
 			}
 			if isWindowsReservedDeviceName(seg) {
 				return nil, fmt.Errorf("%w: safefs: reserved Windows device name in path segment %q", ErrPathInvalidInput, seg)
@@ -135,7 +140,7 @@ func isWindowsReservedDeviceName(seg string) bool {
 	}
 	base = strings.ToUpper(strings.TrimRight(base, ". "))
 	switch base {
-	case "CON", "PRN", "AUX", "NUL",
+	case "CON", "CONIN$", "CONOUT$", "PRN", "AUX", "NUL",
 		"COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
 		"LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9":
 		return true

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"reflect"
 	"runtime"
 	"strings"
 	"syscall"
@@ -15,7 +16,7 @@ import (
 	"time"
 )
 
-func TestConfigureManagedProcessGroupPreservesWaitDelayForCommandContext(t *testing.T) {
+func TestConfigureManagedProcessGroupDisablesWatchCtxForCommandContext(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "sleep", "5")
@@ -24,13 +25,68 @@ func TestConfigureManagedProcessGroupPreservesWaitDelayForCommandContext(t *test
 	if cmd.Cancel != nil {
 		t.Fatal("expected cmd.Cancel to be nil after ConfigureManagedProcessGroup")
 	}
-	if cmd.WaitDelay != 200*time.Millisecond {
-		t.Fatalf("cmd.WaitDelay = %v, want 200ms preserved for bounded pipe draining", cmd.WaitDelay)
+	if cmd.WaitDelay != 0 {
+		t.Fatalf("cmd.WaitDelay = %v, want 0 so os/exec watchCtx cannot issue unguarded Process.Kill", cmd.WaitDelay)
 	}
 
-	// Plain exec.Command keeps the bounded default WaitDelay.
+	// CommandContext with pre-cleared cmd.Cancel must also zero WaitDelay so watchCtx cannot start.
+	preCleared := exec.CommandContext(ctx, "sleep", "5")
+	preCleared.Cancel = nil
+	preCleared.WaitDelay = 200 * time.Millisecond
+	ConfigureManagedProcessGroup(preCleared)
+	if preCleared.Cancel != nil {
+		t.Fatal("expected preCleared cmd.Cancel to remain nil")
+	}
+	if preCleared.WaitDelay != 0 {
+		t.Fatalf("preCleared cmd.WaitDelay = %v, want 0 so os/exec watchCtx cannot start", preCleared.WaitDelay)
+	}
+
+	// Behavioral check: start pre-cleared-Cancel CommandContext cmd, cancel ctx,
+	// and verify os/exec watchCtx does NOT kill the child after the original
+	// WaitDelay (40ms) elapses — the child must actually survive 150ms and write
+	// its marker output (unlike syscall.Kill(pid, 0), which falsely succeeds on
+	// unreaped zombies killed by watchCtx).
+	var stdout bytes.Buffer
+	behCtx, behCancel := context.WithCancel(context.Background())
+	defer behCancel()
+	behCmd := exec.CommandContext(behCtx, "sh", "-c", "sleep 0.15; printf alive")
+	behCmd.Stdout = &stdout
+	behCmd.Cancel = nil
+	behCmd.WaitDelay = 40 * time.Millisecond
+	ConfigureManagedProcessGroup(behCmd)
+	if err := behCmd.Start(); err != nil {
+		t.Fatalf("behCmd.Start: %v", err)
+	}
+	behCancel()
+	if err := behCmd.Wait(); err != nil {
+		t.Fatalf("expected pre-cleared-Cancel CommandContext child to survive past 40ms WaitDelay without watchCtx kill, got Wait()=%v", err)
+	}
+	if got := stdout.String(); got != "alive" {
+		t.Fatalf("stdout = %q, want %q (proving child stayed alive past original WaitDelay)", got, "alive")
+	}
+
+	// Verify fail-closed reflection helper for missing/unexpected ctx field layouts.
+	if !cmdCtxFieldHasContext(reflect.Value{}) {
+		t.Fatal("cmdCtxFieldHasContext(invalid) = false, want true (fail closed)")
+	}
+	if !cmdCtxFieldHasContext(reflect.ValueOf(struct{}{})) {
+		t.Fatal("cmdCtxFieldHasContext(concrete struct) = false, want true (fail closed)")
+	}
+	var nilPtr *int
+	if cmdCtxFieldHasContext(reflect.ValueOf(nilPtr)) {
+		t.Fatal("cmdCtxFieldHasContext(nil ptr) = true, want false")
+	}
+	v := 1
+	if !cmdCtxFieldHasContext(reflect.ValueOf(&v)) {
+		t.Fatal("cmdCtxFieldHasContext(non-nil ptr) = false, want true")
+	}
+
+	// Plain exec.Command has cmd.ctx == nil and keeps the bounded default WaitDelay.
 	plain := exec.Command("sleep", "5")
 	ConfigureManagedProcessGroup(plain)
+	if plain.Cancel != nil {
+		t.Fatal("expected plain cmd.Cancel to be nil")
+	}
 	if plain.WaitDelay != defaultCmdWaitDelay {
 		t.Fatalf("plain cmd.WaitDelay = %v, want %v", plain.WaitDelay, defaultCmdWaitDelay)
 	}

@@ -7,7 +7,7 @@
     "source=devcontainer-go-buildcache,target=/cache/go-build,type=volume",
     "source=devcontainer-go-lintcache,target=/cache/golangci-lint,type=volume"
   ],
-  "postCreateCommand": "for d in /go/pkg/mod /cache/go-build /cache/golangci-lint; do [ -w \"$d\" ] || sudo chown -R \"$(id -u):$(id -g)\" \"$d\"; done",
+  "postCreateCommand": "set -eu; for d in /go/pkg/mod /cache/go-build /cache/golangci-lint; do [ -w \"$d\" ] || sudo chown -R \"$(id -u):$(id -g)\" \"$d\"; [ -w \"$d\" ]; done",
   "customizations": {
     "vscode": {
       "extensions": [

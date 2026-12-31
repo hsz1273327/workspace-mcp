@@ -25,6 +25,7 @@ var (
 		return unix.Waitid(unix.P_PIDFD, fd, &unix.Siginfo{}, unix.WEXITED|unix.WNOHANG, nil)
 	}
 	procSelfHasPidfdForPIDFn = procSelfHasPidfdForPID
+	linuxClonePidfdUsableFn  = probeLinuxClonePidfdUsable
 )
 
 var (
@@ -32,13 +33,12 @@ var (
 	linuxPidfdSupported bool
 )
 
-// probeLinuxPidfdUsable verifies that pidfd_open, pidfd_send_signal, and
-// waitid(P_PIDFD) are permitted by the running Linux kernel and seccomp policy.
-// Callers requiring full CLONE_PIDFD verification for a specific started child
-// must use ProcessKillSafeAfterReap(cmd), which checks Go's actual /proc/self/fd pidfd.
-// Why: Probing pidfd_open alone is insufficient — if seccomp blocks
-// pidfd_send_signal or waitid(P_PIDFD), Go's os.Process falls back to raw
-// numeric PID signaling, reintroducing the post-reap PID-reuse kill race.
+// probeLinuxPidfdUsable verifies that pidfd_open, pidfd_send_signal,
+// waitid(P_PIDFD), and Go's clone(CLONE_PIDFD) child handle creation are all
+// permitted by the running Linux kernel and seccomp/emulator environment.
+// Why: Probing the three syscalls on os.Getpid() alone is insufficient — Go's
+// os.checkPidfd disables pidfd mode when CLONE_PIDFD is unavailable (e.g. older
+// QEMU user-mode), causing os.Process.Kill() to fall back to raw numeric PIDs.
 func probeLinuxPidfdUsable() bool {
 	fd, err := pidfdOpenFn(os.Getpid(), 0)
 	if err != nil {
@@ -51,7 +51,24 @@ func probeLinuxPidfdUsable() bool {
 	if err := waitidPidfdFn(fd); err != nil && !errors.Is(err, unix.ECHILD) {
 		return false
 	}
-	return true
+	return linuxClonePidfdUsableFn()
+}
+
+// probeLinuxClonePidfdUsable starts a trivial child via os/exec and verifies
+// that Go's os.StartProcess (clone(CLONE_PIDFD)) actually attached a kernel
+// pidfd handle in /proc/self/fd before cmd.Wait() releases it.
+func probeLinuxClonePidfdUsable() bool {
+	truePath, err := exec.LookPath("true")
+	if err != nil {
+		return false
+	}
+	cmd := exec.Command(truePath)
+	if err := cmd.Start(); err != nil {
+		return false
+	}
+	hasHandle := processHasKernelHandleFn(cmd)
+	_ = cmd.Wait()
+	return hasHandle
 }
 
 // linuxPidfdUsable probes Linux pidfd syscall readiness once and caches the result.

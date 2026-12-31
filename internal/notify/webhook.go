@@ -28,20 +28,21 @@ const (
 // WebhookPayload is the JSON request body posted to the configured webhook endpoint
 // when a background task finishes.
 type WebhookPayload struct {
-	Event      string `json:"event"`
-	TaskID     string `json:"task_id"`
-	Kind       string `json:"kind,omitempty"`
-	Project    string `json:"project,omitempty"`
-	WorkDir    string `json:"work_dir"`
-	Command    string `json:"command"`
-	Status     string `json:"status"`
-	ExitCode   int    `json:"exit_code"`
-	HeadSHA    string `json:"head_sha,omitempty"`
-	StartedAt  string `json:"started_at"`
-	FinishedAt string `json:"finished_at"`
-	DurationMs int64  `json:"duration_ms"`
-	LogPath    string `json:"log_path,omitempty"`
-	OutputTail string `json:"output_tail,omitempty"`
+	Event            string `json:"event"`
+	TaskID           string `json:"task_id"`
+	Kind             string `json:"kind,omitempty"`
+	Project          string `json:"project,omitempty"`
+	WorkDir          string `json:"work_dir"`
+	Command          string `json:"command"`
+	Status           string `json:"status"`
+	ExitCode         int    `json:"exit_code"`
+	HeadSHA          string `json:"head_sha,omitempty"`
+	StartedAt        string `json:"started_at"`
+	FinishedAt       string `json:"finished_at"`
+	DurationMs       int64  `json:"duration_ms"`
+	LogPath          string `json:"log_path,omitempty"`
+	OutputTail       string `json:"output_tail,omitempty"`
+	WorkflowGuidance string `json:"workflow_guidance,omitempty"`
 }
 
 // WebhookNotifier delivers structured JSON task completion notifications via HTTP POST.
@@ -150,20 +151,21 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 	}
 
 	payload := WebhookPayload{
-		Event:      "task.completed",
-		TaskID:     event.TaskID,
-		Kind:       event.Kind,
-		Project:    event.Project,
-		WorkDir:    event.WorkDir,
-		Command:    cmdPreview,
-		Status:     event.Status,
-		ExitCode:   event.ExitCode,
-		HeadSHA:    event.HeadSHA,
-		StartedAt:  event.StartedAt.UTC().Format(time.RFC3339),
-		FinishedAt: event.FinishedAt.UTC().Format(time.RFC3339),
-		DurationMs: durationMs,
-		LogPath:    event.LogPath,
-		OutputTail: tail,
+		Event:            "task.completed",
+		TaskID:           event.TaskID,
+		Kind:             event.Kind,
+		Project:          event.Project,
+		WorkDir:          event.WorkDir,
+		Command:          cmdPreview,
+		Status:           event.Status,
+		ExitCode:         event.ExitCode,
+		HeadSHA:          event.HeadSHA,
+		StartedAt:        event.StartedAt.UTC().Format(time.RFC3339),
+		FinishedAt:       event.FinishedAt.UTC().Format(time.RFC3339),
+		DurationMs:       durationMs,
+		LogPath:          event.LogPath,
+		OutputTail:       tail,
+		WorkflowGuidance: event.WorkflowGuidance,
 	}
 
 	body, err := json.Marshal(payload)

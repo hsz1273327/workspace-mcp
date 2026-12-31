@@ -114,7 +114,8 @@ func TestValidateSelfContained(t *testing.T) {
 		data    []byte
 		wantErr bool
 	}{
-		{"glb_valid_bin_buf0", "a.glb", buildTestGLBWithBin([]byte(`{"asset":{"version":"2.0"},"buffers":[{"byteLength":12}]}`), 12), false},
+		{"glb_valid_bin_buf0", "a.glb", buildTestGLBWithBin([]byte(`{"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`), 36), false},
+		{"glb_zero_triangles_rejected", "a.glb", buildTestGLBWithBin([]byte(`{"asset":{"version":"2.0"},"buffers":[{"byteLength":12}]}`), 12), true},
 		{"glb_missing_bin_chunk", "a.glb", buildTestGLB([]byte(`{"asset":{"version":"2.0"},"buffers":[{"byteLength":12}]}`)), true},
 		{"glb_declared_exceeds_bin", "a.glb", buildTestGLBWithBin([]byte(`{"asset":{"version":"2.0"},"buffers":[{"byteLength":16}]}`), 12), true},
 		{"glb_buf1_missing_uri", "a.glb", buildTestGLBWithBin([]byte(`{"asset":{"version":"2.0"},"buffers":[{"byteLength":12},{"byteLength":4}]}`), 12), true},
@@ -124,8 +125,9 @@ func TestValidateSelfContained(t *testing.T) {
 			binary.LittleEndian.PutUint32(b[4:8], 1)
 			return b
 		}(), true},
-		{"gltf_valid_data_uri", "a.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"uri":" DATA:application/octet-stream;BASE64,AAAA ","byteLength":3}]}`), false},
-		{"gltf_valid_percent_data_uri", "a.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream,ABC%20","byteLength":4}]}`), false},
+		{"gltf_valid_data_uri", "a.gltf", []byte(fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":" DATA:application/octet-stream;BASE64,%s ","byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`, strings.TrimPrefix(uri36, "data:application/octet-stream;base64,"))), false},
+		{"gltf_valid_percent_data_uri", "a.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%20","byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`), false},
+		{"gltf_null_buffer_view_rejected", "a.gltf", []byte(fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":null,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`, uri36)), true},
 		{"gltf_declared_exceeds_base64_uri", "a.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream;base64,AA==","byteLength":24}]}`), true},
 		{"gltf_declared_exceeds_percent_uri", "a.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream,AB","byteLength":3}]}`), true},
 		{"gltf_buffer_omitted_bytelength", "a.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream;base64,AAAA"}]}`), true},
@@ -141,9 +143,11 @@ func TestValidateSelfContained(t *testing.T) {
 		{"gltf_meshopt", "a.gltf", []byte(`{"asset":{"version":"2.0"},"extensionsUsed":["EXT_meshopt_compression"]}`), true},
 		{"gltf_ext_feff_trimmed_rejected", "a.gltf", []byte("{\"asset\":{\"version\":\"2.0\"},\"extensionsRequired\":[\"\ufeffKHR_draco_mesh_compression\"]}"), true},
 		{"gltf_v1", "a.gltf", []byte(`{"asset":{"version":"1.0"}}`), true},
-		{"gltf_version_feff_trimmed_ok", "a.gltf", []byte("{\"asset\":{\"version\":\"\ufeff2.0\"}}"), false},
+		{"gltf_version_feff_trimmed_ok", "a.gltf", []byte(fmt.Sprintf("{\"asset\":{\"version\":\"\ufeff2.0\"},\"buffers\":[{\"uri\":%q,\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"type\":\"VEC3\",\"count\":3}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}", uri36)), false},
 		{"gltf_version_nel_not_trimmed_rejected", "a.gltf", []byte("{\"asset\":{\"version\":\"\u00852.0\"}}"), true},
 		{"obj_valid", "a.obj", []byte("# comment\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"), false},
+		{"obj_no_faces_rejected", "a.obj", []byte("# comment\nv 0 0 0\n"), true},
+		{"obj_oob_face_index_rejected", "a.obj", []byte("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n"), true},
 		{"obj_mtllib", "a.obj", []byte("  MTLLIB mat.mtl\nv 0 0 0\n"), true},
 		{"obj_unicode_nbsp_mtllib", "a.obj", []byte("\u00a0mtllib evil.mtl\nv 0 0 0\n"), true},
 		{"obj_unicode_emsp_mtllib", "a.obj", []byte("\u2003mtllib evil.mtl\nv 0 0 0\n"), true},
@@ -159,7 +163,7 @@ func TestValidateSelfContained(t *testing.T) {
 		{"gltf_bv_negative_offset", "a.gltf", []byte(fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":-4,"byteLength":36}]}`, uri36)), true},
 		{"gltf_bv_negative_stride", "a.gltf", []byte(fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36,"byteStride":-4}]}`, uri36)), true},
 		{"gltf_nel_prefixed_data_uri_rejected", "a.gltf", []byte("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"\u0085data:application/octet-stream;base64,AA==\",\"byteLength\":1}]}"), true},
-		{"gltf_feff_prefixed_data_uri_ok", "a.gltf", []byte("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"\ufeffdata:application/octet-stream;base64,AA==\",\"byteLength\":1}]}"), false},
+		{"gltf_feff_prefixed_data_uri_ok", "a.gltf", []byte(fmt.Sprintf("{\"asset\":{\"version\":\"2.0\"},\"buffers\":[{\"uri\":\"\ufeff%s\",\"byteLength\":36}],\"bufferViews\":[{\"buffer\":0,\"byteLength\":36}],\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"type\":\"VEC3\",\"count\":3}],\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}]}", uri36)), false},
 		{"gltf_oversized_accessor", "a.gltf", []byte(`{"asset":{"version":"2.0"},"accessors":[{"count":1500001}]}`), true},
 		{"gltf_node_cycle", "a.gltf", []byte(`{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"children":[0]}]}`), true},
 		{"stl_ascii_valid", "a.stl", validASCIISTL, false},
@@ -183,7 +187,7 @@ func TestValidateSelfContained(t *testing.T) {
 
 func TestValidateOBJNewlineHeavyZeroAlloc(t *testing.T) {
 	//Why: Guard against memory amplification regressions on newline/token-heavy OBJs.
-	payload := bytes.Repeat([]byte("v 1 2 3\n\n# c\n"), 20000)
+	payload := append(bytes.Repeat([]byte("v 1 2 3\n\n# c\n"), 20000), []byte("f 1 2 3\n")...)
 	if err := ValidateSelfContained("heavy.obj", payload); err != nil {
 		t.Fatalf("unexpected error on valid heavy OBJ: %v", err)
 	}
@@ -209,24 +213,36 @@ func TestValidateBinarySTLTriangleCapBoundary(t *testing.T) {
 func TestValidateOBJSingleFaceOverCapAndFEFFSeparators(t *testing.T) {
 	// Single face with MaxViewerTriangles+4 tokens yields MaxViewerTriangles+1 fan triangles -> must reject.
 	var bigFace bytes.Buffer
+	bigFace.WriteString("v 0 0 0\n")
 	bigFace.WriteString("f")
 	for i := 0; i < MaxViewerTriangles+3; i++ {
 		bigFace.WriteString(" 1")
 	}
 	bigFace.WriteByte('\n')
-	if err := ValidateSelfContained("bigface.obj", bigFace.Bytes()); err == nil {
-		t.Fatalf("expected single face with %d tokens to exceed triangle cap", MaxViewerTriangles+4)
+	if err := ValidateSelfContained("bigface.obj", bigFace.Bytes()); err == nil || !strings.Contains(err.Error(), "triangle limit") {
+		t.Fatalf("expected triangle limit error for %d tokens, got %v", MaxViewerTriangles+4, err)
 	}
 
 	// U+FEFF-separated tokens in OBJ must be counted toward the triangle cap.
 	var feffFace bytes.Buffer
+	feffFace.WriteString("v 0 0 0\n")
 	feffFace.WriteString("f")
 	for i := 0; i < MaxViewerTriangles+3; i++ {
 		feffFace.WriteString("\ufeff1")
 	}
 	feffFace.WriteByte('\n')
-	if err := ValidateSelfContained("feff_face.obj", feffFace.Bytes()); err == nil {
-		t.Fatalf("expected FEFF-separated over-cap OBJ face to be rejected")
+	if err := ValidateSelfContained("feff_face.obj", feffFace.Bytes()); err == nil || !strings.Contains(err.Error(), "triangle limit") {
+		t.Fatalf("expected triangle limit error for FEFF-separated over-cap OBJ face, got %v", err)
+	}
+
+	// Valid OBJ faces using \f, \v, NBSP, and U+FEFF separators must match JS \s+ tokenization.
+	for _, payload := range []string{
+		"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nf 1 2 3\f4\n",
+		"v 0 0 0\nv 1 0 0\nv 0 1 0\nf\v1\u00a02\ufeff3\n",
+	} {
+		if err := ValidateSelfContained("ecma_ws.obj", []byte(payload)); err != nil {
+			t.Fatalf("expected ECMAScript-whitespace OBJ to pass, got %v", err)
+		}
 	}
 }
 
@@ -361,9 +377,9 @@ func TestValidateGLTFNonIndexedResidueAndOverflowGuards(t *testing.T) {
 	if err := ValidateSelfContained("res7.glb", buildResidueSceneGLB("SCALAR", 7, 28, 1001, 500)); err == nil {
 		t.Fatalf("expected posLen%%9==7 over-cap GLB to be rejected")
 	}
-	// Residue 6 (SCALAR count=6, 24 bytes): 0 tris/prim -> passes even with many prims on no-scene fallback!
-	if err := ValidateSelfContained("res6_noscene.glb", buildResidueMeshGLB("SCALAR", 6, 24, 100)); err != nil {
-		t.Fatalf("expected posLen%%9==6 no-scene GLB to pass, got %v", err)
+	// Residue 6 (SCALAR count=6, 24 bytes): 0 tris/prim -> rejected as zero-triangle geometry!
+	if err := ValidateSelfContained("res6_noscene.glb", buildResidueMeshGLB("SCALAR", 6, 24, 100)); err == nil {
+		t.Fatalf("expected posLen%%9==6 zero-triangle GLB to be rejected")
 	}
 
 	// Overflow guards: huge byteStride, huge bv.byteOffset, huge acc.byteOffset, count=0 OOB offset.

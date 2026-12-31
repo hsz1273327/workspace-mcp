@@ -99,8 +99,9 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 	if err != nil {
 		return nil, fmt.Errorf("invalid email from address %q: %w", cfg.From, err)
 	}
-	if len(parsedFrom.Address) > 320 {
-		return nil, fmt.Errorf("email from address %q exceeds RFC 5321 320-octet limit", parsedFrom.Address)
+	fromEnvelope := canonicalEnvelopeAddr(parsedFrom.Address)
+	if len(fromEnvelope) > 320 {
+		return nil, fmt.Errorf("email from address %q exceeds RFC 5321 320-octet limit", fromEnvelope)
 	}
 	toAddrs := make([]string, 0, len(cfg.To))
 	for _, rcpt := range cfg.To {
@@ -108,10 +109,11 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 		if err != nil {
 			return nil, fmt.Errorf("invalid email recipient address %q: %w", rcpt, err)
 		}
-		if len(parsedRcpt.Address) > 320 {
-			return nil, fmt.Errorf("email recipient address %q exceeds RFC 5321 320-octet limit", parsedRcpt.Address)
+		rcptEnvelope := canonicalEnvelopeAddr(parsedRcpt.Address)
+		if len(rcptEnvelope) > 320 {
+			return nil, fmt.Errorf("email recipient address %q exceeds RFC 5321 320-octet limit", rcptEnvelope)
 		}
-		toAddrs = append(toAddrs, parsedRcpt.Address)
+		toAddrs = append(toAddrs, rcptEnvelope)
 	}
 	for i := 0; i < len(cfg.SMTPHost); i++ {
 		if cfg.SMTPHost[i] <= 0x20 || cfg.SMTPHost[i] == 0x7f {
@@ -159,7 +161,7 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 
 	return &EmailNotifier{
 		cfg:      cfg,
-		fromAddr: parsedFrom.Address,
+		fromAddr: fromEnvelope,
 		toAddrs:  toAddrs,
 		statuses: statuses,
 		sendFn:   sendSMTPMessage,
@@ -339,8 +341,16 @@ func formatAndFoldAddress(raw string) string {
 		return ""
 	}
 	addr, err := mail.ParseAddress(cleaned)
-	if err != nil || addr.Name == "" {
+	if err != nil {
 		return cleaned
+	}
+	//Why: mail.ParseAddress unquotes quoted local-parts and tolerates arbitrary
+	// CFWS after '@'; always canonicalize the addr-spec via mail.Address.String()
+	// so quoted local-parts stay RFC-valid and display-name-less headers cannot
+	// exceed RFC 5321's 998-octet line limit via padded CFWS.
+	canonicalAngle := (&mail.Address{Address: addr.Address}).String()
+	if addr.Name == "" {
+		return strings.TrimSuffix(strings.TrimPrefix(canonicalAngle, "<"), ">")
 	}
 	//Why: Keep short printable-ASCII display names verbatim (e.g. "Workspace Bot" <bot@example.com>),
 	// while encoding and folding long or non-ASCII display names into RFC 2047 words so From/To
@@ -348,7 +358,15 @@ func formatAndFoldAddress(raw string) string {
 	if len(cleaned) <= maxSMTPHeaderLineOctets && isPrintableASCII(cleaned) {
 		return cleaned
 	}
-	return encodeOversizedTokenRFC2047(addr.Name) + "\r\n <" + addr.Address + ">"
+	return encodeOversizedTokenRFC2047(addr.Name) + "\r\n " + canonicalAngle
+}
+
+// canonicalEnvelopeAddr re-formats an unquoted mail.Address.Address via
+// mail.Address.String() and strips outer angle brackets so quoted local-parts
+// (e.g. `"a b"@example.com`) remain validly quoted in SMTP MAIL FROM/RCPT TO.
+func canonicalEnvelopeAddr(address string) string {
+	formatted := (&mail.Address{Address: address}).String()
+	return strings.TrimSuffix(strings.TrimPrefix(formatted, "<"), ">")
 }
 
 func isPrintableASCII(s string) bool {

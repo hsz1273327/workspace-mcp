@@ -253,8 +253,10 @@ func errcodeToolResult(ec *errcode.Error) (*sdkmcp.CallToolResult, error) {
 			code = ec.Code
 		}
 		msg = ec.Message
-		if msg == "" && ec.Cause != nil {
-			msg = ec.Cause.Error()
+		//Why: Never fall back to raw ec.Cause.Error() on the MCP wire boundary;
+		// use the machine-readable code string when Message is omitted.
+		if msg == "" {
+			msg = string(code)
 		}
 	}
 	payload := struct {

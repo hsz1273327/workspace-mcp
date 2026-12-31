@@ -135,7 +135,12 @@ func (c *CompiledSchema) IsHintOnly() bool {
 
 // Validate checks val against the compiled schema (no-op for hint-only schemas).
 func (c *CompiledSchema) Validate(val any) error {
-	if c == nil || c.hintOnly {
+	//Why: Fail closed on a nil receiver so callers omitting a nil check never
+	// silently accept unvalidated inputs.
+	if c == nil {
+		return fmt.Errorf("schema: nil compiled schema")
+	}
+	if c.hintOnly {
 		return nil
 	}
 	if c.resolved == nil {
@@ -146,20 +151,40 @@ func (c *CompiledSchema) Validate(val any) error {
 
 // preflightInspect decodes raw strictly to reject duplicate object keys,
 // forbidden external-ref keywords, and unknown keywords (Fail-Closed).
+type preflightState struct {
+	schemaPaths map[string]struct{}
+	refs        []string
+}
+
+func escapeJSONPointerToken(tok string) string {
+	tok = strings.ReplaceAll(tok, "~", "~0")
+	return strings.ReplaceAll(tok, "/", "~1")
+}
+
 func preflightInspect(raw []byte) error {
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
-	if err := inspectSchemaObject(dec, 0); err != nil {
+	st := &preflightState{schemaPaths: make(map[string]struct{})}
+	if err := inspectSchemaObject(dec, 0, "#", st); err != nil {
 		return err
 	}
 	var trailing any
 	if err := dec.Decode(&trailing); err != io.EOF {
 		return fmt.Errorf("schema: unexpected trailing JSON content")
 	}
+	//Why: Verify every $ref resolves to a preflighted schema node rather than
+	// arbitrary data keywords (e.g. #/$defs/foo/default) whose contents skipped
+	// keyword allowlist inspection.
+	for _, ref := range st.refs {
+		if _, ok := st.schemaPaths[ref]; !ok {
+			return fmt.Errorf("schema: $ref %q does not target a preflighted schema definition", ref)
+		}
+	}
 	return nil
 }
 
-func inspectSchemaObject(dec *json.Decoder, depth int) error {
+func inspectSchemaObject(dec *json.Decoder, depth int, ptr string, st *preflightState) error {
+	st.schemaPaths[ptr] = struct{}{}
 	if depth > MaxSchemaDepth {
 		return fmt.Errorf("schema: nesting depth exceeds maximum %d", MaxSchemaDepth)
 	}
@@ -192,7 +217,7 @@ func inspectSchemaObject(dec *json.Decoder, depth int) error {
 		if _, allowed := allowedKeywords[key]; !allowed {
 			return fmt.Errorf("schema: unsupported keyword %q (Fail-Closed)", key)
 		}
-		if err := inspectKeywordValue(dec, key, depth+1); err != nil {
+		if err := inspectKeywordValue(dec, key, depth+1, ptr+"/"+escapeJSONPointerToken(key), st); err != nil {
 			return err
 		}
 	}
@@ -206,7 +231,7 @@ func inspectSchemaObject(dec *json.Decoder, depth int) error {
 	return nil
 }
 
-func inspectKeywordValue(dec *json.Decoder, key string, depth int) error {
+func inspectKeywordValue(dec *json.Decoder, key string, depth int, ptr string, st *preflightState) error {
 	switch key {
 	case "$ref":
 		tok, err := dec.Token()
@@ -217,6 +242,7 @@ func inspectKeywordValue(dec *json.Decoder, key string, depth int) error {
 		if !ok || !strings.HasPrefix(ref, "#/$defs/") {
 			return fmt.Errorf("schema: $ref %q must be a local #/$defs/ reference", ref)
 		}
+		st.refs = append(st.refs, ref)
 		return nil
 	case "$schema":
 		tok, err := dec.Token()
@@ -232,17 +258,17 @@ func inspectKeywordValue(dec *json.Decoder, key string, depth int) error {
 		}
 		return nil
 	case "properties", "patternProperties", "$defs", "dependentSchemas":
-		return inspectSchemaMap(dec, depth)
+		return inspectSchemaMap(dec, depth, ptr, st)
 	case "allOf", "anyOf", "oneOf", "prefixItems":
-		return inspectSchemaArray(dec, depth)
+		return inspectSchemaArray(dec, depth, ptr, st)
 	case "items", "additionalProperties", "contains", "propertyNames", "not", "if", "then", "else", "unevaluatedProperties", "unevaluatedItems", "contentSchema":
-		return inspectSubschemaOrBool(dec, depth)
+		return inspectSubschemaOrBool(dec, depth, ptr, st)
 	default:
 		return inspectArbitraryValue(dec, depth)
 	}
 }
 
-func inspectSchemaMap(dec *json.Decoder, depth int) error {
+func inspectSchemaMap(dec *json.Decoder, depth int, ptr string, st *preflightState) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -264,7 +290,7 @@ func inspectSchemaMap(dec *json.Decoder, depth int) error {
 			return fmt.Errorf("schema: duplicate property key %q", k)
 		}
 		seen[k] = struct{}{}
-		if err := inspectSubschemaOrBool(dec, depth+1); err != nil {
+		if err := inspectSubschemaOrBool(dec, depth+1, ptr+"/"+escapeJSONPointerToken(k), st); err != nil {
 			return err
 		}
 	}
@@ -272,7 +298,7 @@ func inspectSchemaMap(dec *json.Decoder, depth int) error {
 	return err
 }
 
-func inspectSchemaArray(dec *json.Decoder, depth int) error {
+func inspectSchemaArray(dec *json.Decoder, depth int, ptr string, st *preflightState) error {
 	tok, err := dec.Token()
 	if err != nil {
 		return err
@@ -280,16 +306,18 @@ func inspectSchemaArray(dec *json.Decoder, depth int) error {
 	if d, ok := tok.(json.Delim); !ok || d != '[' {
 		return fmt.Errorf("schema: expected array of subschemas")
 	}
+	idx := 0
 	for dec.More() {
-		if err := inspectSubschemaOrBool(dec, depth+1); err != nil {
+		if err := inspectSubschemaOrBool(dec, depth+1, fmt.Sprintf("%s/%d", ptr, idx), st); err != nil {
 			return err
 		}
+		idx++
 	}
 	_, err = dec.Token()
 	return err
 }
 
-func inspectSubschemaOrBool(dec *json.Decoder, depth int) error {
+func inspectSubschemaOrBool(dec *json.Decoder, depth int, ptr string, st *preflightState) error {
 	if depth > MaxSchemaDepth {
 		return fmt.Errorf("schema: nesting depth exceeds maximum %d", MaxSchemaDepth)
 	}
@@ -298,9 +326,11 @@ func inspectSubschemaOrBool(dec *json.Decoder, depth int) error {
 		return err
 	}
 	if _, isBool := tok.(bool); isBool {
+		st.schemaPaths[ptr] = struct{}{}
 		return nil
 	}
 	if d, ok := tok.(json.Delim); ok && d == '{' {
+		st.schemaPaths[ptr] = struct{}{}
 		seen := make(map[string]struct{})
 		for dec.More() {
 			kTok, err := dec.Token()
@@ -321,7 +351,7 @@ func inspectSubschemaOrBool(dec *json.Decoder, depth int) error {
 			if _, allowed := allowedKeywords[k]; !allowed {
 				return fmt.Errorf("schema: unsupported keyword %q (Fail-Closed)", k)
 			}
-			if err := inspectKeywordValue(dec, k, depth+1); err != nil {
+			if err := inspectKeywordValue(dec, k, depth+1, ptr+"/"+escapeJSONPointerToken(k), st); err != nil {
 				return err
 			}
 		}
