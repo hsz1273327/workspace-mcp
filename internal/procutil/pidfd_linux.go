@@ -33,8 +33,9 @@ var (
 )
 
 // probeLinuxPidfdUsable verifies that pidfd_open, pidfd_send_signal, and
-// waitid(P_PIDFD) are all permitted by the running Linux kernel and seccomp
-// policy (mirroring Go's os/pidfd_linux.go readiness probe).
+// waitid(P_PIDFD) are permitted by the running Linux kernel and seccomp policy.
+// Callers requiring full CLONE_PIDFD verification for a specific started child
+// must use ProcessKillSafeAfterReap(cmd), which checks Go's actual /proc/self/fd pidfd.
 // Why: Probing pidfd_open alone is insufficient — if seccomp blocks
 // pidfd_send_signal or waitid(P_PIDFD), Go's os.Process falls back to raw
 // numeric PID signaling, reintroducing the post-reap PID-reuse kill race.
@@ -103,11 +104,15 @@ func procSelfHasPidfdForPID(pid int) bool {
 // lifecycle tracking. Note that a pidfd does NOT prevent the kernel from recycling
 // the numeric PID/PGID after cmd.Wait() reaps the child, so callers must never
 // rely on ProcessGroupPin to justify post-reap numeric PID/PGID signaling (see
-// ReapGuard.DoIfNotReaped). Close must be called only after cmd.Wait() returns.
+// ReapGuard.DoIfNotReaped). Close should be called after cmd.Wait() returns, or
+// after all pidfd signaling attempts have completed on a bounded-fallback exit.
 type ProcessGroupPin struct {
+	mu     sync.RWMutex
 	once   sync.Once
 	closed atomic.Bool
 	fd     int
+	proc   *os.Process
+	pid    int
 }
 
 // PinProcessGroup opens a pidfd for cmd.Process on Linux (returning nil if cmd
@@ -122,7 +127,15 @@ func PinProcessGroup(cmd *exec.Cmd) *ProcessGroupPin {
 	if err != nil {
 		return nil
 	}
-	return &ProcessGroupPin{fd: fd}
+	return &ProcessGroupPin{fd: fd, proc: cmd.Process, pid: cmd.Process.Pid}
+}
+
+// MatchesCmd reports whether p is pinned to cmd's exact started os.Process
+// instance and leader PID.
+// Why: Matching only numeric PID would falsely match a recycled PID after reap.
+func (p *ProcessGroupPin) MatchesCmd(cmd *exec.Cmd) bool {
+	return p.Pinned() && cmd != nil && cmd.Process != nil && cmd.ProcessState == nil &&
+		cmd.Process.Pid > 0 && p.proc == cmd.Process && p.pid == cmd.Process.Pid
 }
 
 // Pinned reports whether this handle holds an open pidfd for the started leader
@@ -135,7 +148,14 @@ func (p *ProcessGroupPin) Pinned() bool {
 // Why: Unlike kill(pid, sig), pidfd_send_signal targets the kernel struct pid
 // and cannot signal an unrelated recycled process after reap.
 func (p *ProcessGroupPin) Signal(sig syscall.Signal) error {
-	if p == nil || p.closed.Load() || sig <= 0 {
+	if p == nil || sig <= 0 {
+		return os.ErrProcessDone
+	}
+	//Why: Hold RLock across closed check and pidfd_send_signal so concurrent
+	// Close cannot close and allow kernel fd-number reuse mid-syscall.
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	if p.closed.Load() {
 		return os.ErrProcessDone
 	}
 	return pidfdSendSignalFn(p.fd, sig, nil, 0)
@@ -147,6 +167,8 @@ func (p *ProcessGroupPin) Close() {
 		return
 	}
 	p.once.Do(func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
 		p.closed.Store(true)
 		_ = unix.Close(p.fd)
 	})

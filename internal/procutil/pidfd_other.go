@@ -25,6 +25,9 @@ type ProcessGroupPin struct{}
 // PinProcessGroup returns nil on non-Linux platforms.
 func PinProcessGroup(_ *exec.Cmd) *ProcessGroupPin { return nil }
 
+// MatchesCmd always returns false on non-Linux platforms.
+func (p *ProcessGroupPin) MatchesCmd(_ *exec.Cmd) bool { return false }
+
 // Pinned always returns false on non-Linux platforms.
 func (p *ProcessGroupPin) Pinned() bool { return false }
 
