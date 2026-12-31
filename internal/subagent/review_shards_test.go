@@ -793,12 +793,16 @@ func TestPrepareShardReview_PopulatesResolvedRefsAndCleanPaths(t *testing.T) {
 		HeadRef:       "feature/x",
 		ResolvedBase:  "1111111111111111111111111111111111111111",
 		ResolvedHead:  "2222222222222222222222222222222222222222",
+		HeadSHA:       "2222222222222222222222222222222222222222",
 		Isolated:      true,
 	}
 	shard := ReviewShard{Index: 1, Total: 2, Module: "internal/foo", Files: []string{"internal/foo/a.go"}}
 	prep := eng.PrepareShardReview(context.Background(), base, shard, ReviewPrepareOptions{})
 	if prep.ResolvedBase != base.ResolvedBase || prep.ResolvedHead != base.ResolvedHead {
 		t.Fatalf("expected ResolvedBase/ResolvedHead propagated, got %q / %q", prep.ResolvedBase, prep.ResolvedHead)
+	}
+	if prep.HeadSHA != base.HeadSHA {
+		t.Fatalf("expected HeadSHA=%q propagated, got %q", base.HeadSHA, prep.HeadSHA)
 	}
 	if len(prep.CleanPaths) != 1 || prep.CleanPaths[0] != "internal/foo/a.go" {
 		t.Fatalf("expected CleanPaths to match shard files, got %v", prep.CleanPaths)
