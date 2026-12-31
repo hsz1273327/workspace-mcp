@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"reflect"
 	"runtime"
 	"strconv"
 	"sync"
@@ -87,21 +88,39 @@ func ExtractExitCode(cmd *exec.Cmd, err error) int {
 // Precondition: callers should construct cmd with exec.Command (not
 // exec.CommandContext) so cmd.ctx is nil and defaultCmdWaitDelay stays active
 // for bounded stdio pipe draining while watchCtx remains completely disabled.
+// cmdHasContext reports whether cmd carries an exec.CommandContext context
+// (even if the caller pre-cleared cmd.Cancel) or a Cancel hook.
+func cmdHasContext(cmd *exec.Cmd) bool {
+	if cmd == nil {
+		return false
+	}
+	if cmd.Cancel != nil {
+		return true
+	}
+	ctxField := reflect.ValueOf(cmd).Elem().FieldByName("ctx")
+	if !ctxField.IsValid() {
+		//Why: Fail closed if a future Go stdlib renames exec.Cmd.ctx so
+		// ConfigureManagedProcessGroup never silently leaves watchCtx armed.
+		return true
+	}
+	return ctxField.Kind() == reflect.Interface && !ctxField.IsNil()
+}
+
 func ConfigureManagedProcessGroup(cmd *exec.Cmd) {
 	if cmd == nil {
 		return
 	}
-	hadCancel := cmd.Cancel != nil
+	hasCtx := cmdHasContext(cmd)
 	ConfigureProcessGroup(cmd)
 	//Why: In Go's os/exec, cmd.Start() spawns watchCtx whenever cmd.ctx != nil
-	// AND (cmd.Cancel != nil || cmd.WaitDelay != 0). Clearing Cancel alone on a
-	// CommandContext cmd leaves watchCtx armed to invoke raw cmd.Process.Kill()
-	// after WaitDelay, bypassing ReapGuard and reintroducing the post-reap
-	// PID-reuse race on non-pidfd platforms. Zeroing WaitDelay when a default
-	// Cancel was present disables watchCtx completely; plain exec.Command keeps
-	// WaitDelay for bounded pipe draining.
+	// AND (cmd.Cancel != nil || cmd.WaitDelay != 0), even if the caller cleared
+	// cmd.Cancel beforehand. Leaving WaitDelay non-zero on a CommandContext cmd
+	// arms watchCtx to invoke raw cmd.Process.Kill() after WaitDelay, bypassing
+	// ReapGuard and reintroducing the post-reap PID-reuse race on non-pidfd
+	// platforms. Zeroing WaitDelay whenever cmd carries a context disables
+	// watchCtx completely; plain exec.Command keeps WaitDelay for bounded pipe draining.
 	cmd.Cancel = nil
-	if hadCancel {
+	if hasCtx {
 		cmd.WaitDelay = 0
 	}
 }

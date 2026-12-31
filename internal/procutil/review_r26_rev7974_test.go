@@ -28,6 +28,18 @@ func TestConfigureManagedProcessGroupDisablesWatchCtxForCommandContext(t *testin
 		t.Fatalf("cmd.WaitDelay = %v, want 0 so os/exec watchCtx cannot issue unguarded Process.Kill", cmd.WaitDelay)
 	}
 
+	// CommandContext with pre-cleared cmd.Cancel must also zero WaitDelay so watchCtx cannot start.
+	preCleared := exec.CommandContext(ctx, "sleep", "5")
+	preCleared.Cancel = nil
+	preCleared.WaitDelay = 200 * time.Millisecond
+	ConfigureManagedProcessGroup(preCleared)
+	if preCleared.Cancel != nil {
+		t.Fatal("expected preCleared cmd.Cancel to remain nil")
+	}
+	if preCleared.WaitDelay != 0 {
+		t.Fatalf("preCleared cmd.WaitDelay = %v, want 0 so os/exec watchCtx cannot start", preCleared.WaitDelay)
+	}
+
 	// Plain exec.Command has cmd.ctx == nil and keeps the bounded default WaitDelay.
 	plain := exec.Command("sleep", "5")
 	ConfigureManagedProcessGroup(plain)
