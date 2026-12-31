@@ -493,4 +493,26 @@ func TestEmailNotifierHeadSHAInSubjectAndBody(t *testing.T) {
 	if strings.Contains(formatBody(evNoSHA), "Head SHA:") {
 		t.Fatalf("expected Head SHA omitted when empty")
 	}
+
+	hostile := []struct {
+		name   string
+		taskID string
+		sha    string
+		want   string
+	}{
+		{name: "non-hex ref", taskID: "rev-1", sha: "refs/heads/feature/x", want: "[workspace-mcp] [completed] github.com/hsz1273327/workspace-mcp (rev-1)"},
+		{name: "crlf injection", taskID: "rev-1", sha: "5837ab6\r\nBcc: evil@example.com", want: "[workspace-mcp] [completed] github.com/hsz1273327/workspace-mcp (rev-1)"},
+		{name: "empty task id", taskID: "", sha: fullSHA, want: "[workspace-mcp] [completed] github.com/hsz1273327/workspace-mcp ()"},
+		{name: "short hex kept", taskID: "rev-2", sha: "abc123", want: "[workspace-mcp] [completed] github.com/hsz1273327/workspace-mcp (rev-2 @ abc123)"},
+	}
+	for _, tc := range hostile {
+		t.Run(tc.name, func(t *testing.T) {
+			caseEv := ev
+			caseEv.TaskID = tc.taskID
+			caseEv.HeadSHA = tc.sha
+			if got := n.formatSubject(caseEv); got != tc.want {
+				t.Fatalf("formatSubject(%q, %q) = %q, want %q", tc.taskID, tc.sha, got, tc.want)
+			}
+		})
+	}
 }

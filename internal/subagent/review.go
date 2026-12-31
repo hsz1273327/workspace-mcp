@@ -327,9 +327,12 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 
 	headSHA := strings.TrimSpace(resolvedHead)
 	if headSHA == "" || strings.EqualFold(headSHA, "HEAD") {
-		//Why: Best-effort resolve HEAD to a concrete commit SHA for notification/task metadata
-		// without altering ResolvedHead used by diffing logic.
-		if sha, revErr := e.resolveGitRef(prepCtx, repoRoot, opts.Git, "HEAD", false); revErr == nil {
+		//Why: Use a fresh short context from parent ctx (not prepCtx, which heavy git prep may
+		// have consumed) and resolve only local HEAD^{commit} without origin/HEAD fallback.
+		headCtx, headCancel := context.WithTimeout(ctx, 5*time.Second)
+		sha, revErr := e.runGit(headCtx, repoRoot, opts.Git, "rev-parse", "--verify", "--quiet", "HEAD^{commit}")
+		headCancel()
+		if revErr == nil {
 			headSHA = strings.TrimSpace(sha)
 		} else {
 			headSHA = ""

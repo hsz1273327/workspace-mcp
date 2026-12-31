@@ -64,6 +64,7 @@ func TestWebhookNotifierPayloadAuthAndHMAC(t *testing.T) {
 		Command:    "dispatch_subagent: #90 webhook (github.com/acme/demo)",
 		Status:     "completed",
 		ExitCode:   0,
+		HeadSHA:    "5837ab61234567890abcdef1234567890abcdef1",
 		StartedAt:  now.Add(-12 * time.Second),
 		FinishedAt: now,
 		LogPath:    "/var/log/workspace-mcp/tasks/sub-123.log",
@@ -91,7 +92,7 @@ func TestWebhookNotifierPayloadAuthAndHMAC(t *testing.T) {
 	if err := json.Unmarshal(gotBody, &payload); err != nil {
 		t.Fatalf("unmarshal payload: %v", err)
 	}
-	if payload.TaskID != "sub-123" || payload.Project != "github.com/acme/demo" || payload.DurationMs != 12000 || !strings.Contains(payload.OutputTail, "Session ID: sess-90") {
+	if payload.TaskID != "sub-123" || payload.Project != "github.com/acme/demo" || payload.HeadSHA != ev.HeadSHA || payload.DurationMs != 12000 || !strings.Contains(payload.OutputTail, "Session ID: sess-90") {
 		t.Fatalf("unexpected payload: %+v", payload)
 	}
 }

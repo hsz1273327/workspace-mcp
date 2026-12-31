@@ -196,14 +196,17 @@ func (n *EmailNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCompl
 
 func shortHeadSHA(sha string) string {
 	trimmed := strings.TrimSpace(sha)
-	if len(trimmed) <= 7 {
-		return trimmed
+	if trimmed == "" {
+		return ""
 	}
 	for i := 0; i < len(trimmed); i++ {
 		c := trimmed[i]
 		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
-			return trimmed
+			return ""
 		}
+	}
+	if len(trimmed) <= 7 {
+		return trimmed
 	}
 	return trimmed[:7]
 }
@@ -217,7 +220,7 @@ func (n *EmailNotifier) formatSubject(event TaskCompletionEvent) string {
 	status := sanitizeHeader(event.Status)
 	taskID := sanitizeHeader(event.TaskID)
 	label := taskID
-	if headSHA := shortHeadSHA(sanitizeHeader(event.HeadSHA)); headSHA != "" {
+	if headSHA := shortHeadSHA(sanitizeHeader(event.HeadSHA)); headSHA != "" && taskID != "" {
 		label = fmt.Sprintf("%s @ %s", taskID, headSHA)
 	}
 	if prefix == "" {

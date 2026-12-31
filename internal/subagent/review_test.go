@@ -573,6 +573,17 @@ func TestPrepareReview_DerivedWorkDirMatchesAuthorizeTaskSubmit(t *testing.T) {
 	if prep.HeadSHA != headSHA {
 		t.Fatalf("expected prep.HeadSHA=%q, got %q", headSHA, prep.HeadSHA)
 	}
+	prepWorking, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Project:  project,
+		RepoRoot: repoDir,
+		Mode:     string(ReviewModeFull),
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview working tree: %v", err)
+	}
+	if prepWorking.ResolvedHead != "HEAD" || prepWorking.HeadSHA != headSHA {
+		t.Fatalf("expected working-tree ResolvedHead=HEAD HeadSHA=%q, got ResolvedHead=%q HeadSHA=%q", headSHA, prepWorking.ResolvedHead, prepWorking.HeadSHA)
+	}
 
 	cfg := config.Default()
 	cfg.Workspace.Root = wsRoot
