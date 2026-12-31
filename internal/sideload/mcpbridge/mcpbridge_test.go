@@ -637,32 +637,37 @@ func TestBridgeCloseContextDeadlineAndConcurrent(t *testing.T) {
 			t.Fatalf("Start failed: %v", err)
 		}
 
-		// Ensure DELETE is actually stalled before waiting on CloseContext's deadline.
-		closeCtx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
-		defer cancel()
-		closeErr := make(chan error, 1)
+		// Start teardown leader with a generous timeout and confirm DELETE is stalled first.
+		leaderCtx, leaderCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer leaderCancel()
+		leaderErr := make(chan error, 1)
 		go func() {
-			closeErr <- sb.CloseContext(closeCtx)
+			leaderErr <- sb.CloseContext(leaderCtx)
 		}()
 
 		select {
 		case <-delStarted:
-		case err := <-closeErr:
-			t.Fatalf("CloseContext returned %v before DELETE handler entered stall", err)
+		case err := <-leaderErr:
+			t.Fatalf("leader CloseContext returned %v before DELETE handler entered stall", err)
 		case <-time.After(2 * time.Second):
 			t.Fatal("DELETE handler did not start")
 		}
 
-		var gotErr error
-		select {
-		case gotErr = <-closeErr:
-		case <-time.After(2 * time.Second):
-			t.Fatal("CloseContext did not honor deadline while DELETE was stalled")
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer shortCancel()
+		if err := sb.CloseContext(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded while DELETE is stalled, got %v", err)
 		}
-		if !errors.Is(gotErr, context.DeadlineExceeded) {
-			t.Fatalf("expected context.DeadlineExceeded from CloseContext, got %v", gotErr)
-		}
+
 		doDelRelease()
+		select {
+		case err := <-leaderErr:
+			if err != nil {
+				t.Fatalf("leader CloseContext returned unexpected error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader CloseContext did not finish after releasing DELETE")
+		}
 		followCtx, followCancel := context.WithTimeout(context.Background(), 2*time.Second)
 		defer followCancel()
 		if err := sb.CloseContext(followCtx); err != nil {
