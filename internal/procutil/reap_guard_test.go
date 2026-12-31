@@ -158,8 +158,8 @@ func TestWaitWithContextRejectsConcurrentWaitWithoutSpawningGoroutine(t *testing
 	// Concurrent WaitWithContext on the same guard must fail closed immediately
 	// without spawning a second waiter goroutine or calling waitBeforeReapInWaitFn.
 	err2, timedOut2 := WaitWithContext(context.Background(), cmd, guard, nil)
-	if !errors.Is(err2, errWaitAlreadyInFlight) || timedOut2 {
-		t.Fatalf("concurrent WaitWithContext = (err=%v, timedOut=%v), want (errWaitAlreadyInFlight, false)", err2, timedOut2)
+	if !errors.Is(err2, ErrWaitAlreadyInFlight) || timedOut2 {
+		t.Fatalf("concurrent WaitWithContext = (err=%v, timedOut=%v), want (ErrWaitAlreadyInFlight, false)", err2, timedOut2)
 	}
 	if got := hookCalls.Load(); got != 1 {
 		t.Fatalf("expected waitBeforeReapInWaitFn called once, got %d", got)
@@ -280,5 +280,51 @@ func TestReapGuardMonotonicPropertyRandomizedSequences(t *testing.T) {
 		if guard.Pinned() {
 			t.Fatalf("iter %d: expected Pinned() == false after concurrent WaitWithContext", i)
 		}
+	}
+}
+
+func TestWaitWithContextRejectsMismatchedGuardOwner(t *testing.T) {
+	origWait := waitBeforeReapInWaitFn
+	defer func() { waitBeforeReapInWaitFn = origWait }()
+
+	var waitHookCalls atomic.Int32
+	waitBeforeReapInWaitFn = func(_ *exec.Cmd) bool {
+		waitHookCalls.Add(1)
+		return false
+	}
+
+	cmd1 := sleepCmd("5")
+	ConfigureManagedProcessGroup(cmd1)
+	if err := cmd1.Start(); err != nil {
+		t.Fatalf("cmd1.Start: %v", err)
+	}
+	defer func() {
+		_ = cmd1.Process.Kill()
+		_ = cmd1.Wait()
+	}()
+
+	cmd2 := sleepCmd("5")
+	ConfigureManagedProcessGroup(cmd2)
+	if err := cmd2.Start(); err != nil {
+		t.Fatalf("cmd2.Start: %v", err)
+	}
+	defer func() {
+		_ = cmd2.Process.Kill()
+		_ = cmd2.Wait()
+	}()
+
+	guard := &ReapGuard{}
+	defer guard.ClosePin()
+	_ = guard.Pin(cmd1)
+
+	err, timedOut := WaitWithContext(context.Background(), cmd2, guard, nil)
+	if !errors.Is(err, ErrGuardOwnerMismatch) || timedOut {
+		t.Fatalf("WaitWithContext(mismatched owner) = (err=%v, timedOut=%v), want (ErrGuardOwnerMismatch, false)", err, timedOut)
+	}
+	if got := waitHookCalls.Load(); got != 0 {
+		t.Fatalf("expected waitBeforeReapInWaitFn not called on owner mismatch, got %d", got)
+	}
+	if guard.IsReaped() {
+		t.Fatalf("expected cmd1 guard not marked reaped by rejected cmd2 wait")
 	}
 }

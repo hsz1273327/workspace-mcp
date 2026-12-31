@@ -9,9 +9,16 @@ import (
 	"sync/atomic"
 )
 
-// errWaitAlreadyInFlight is returned by WaitWithContext when called concurrently
-// on a ReapGuard that already has an active or completed cmd.Wait() for the command.
-var errWaitAlreadyInFlight = errors.New("procutil: WaitWithContext already in flight or completed on this ReapGuard")
+// Sentinel errors returned by WaitWithContext when a ReapGuard's single-command
+// lifecycle contract is violated.
+var (
+	// ErrWaitAlreadyInFlight is returned when WaitWithContext is called on a
+	// ReapGuard that already has an active or completed cmd.Wait() for the command.
+	ErrWaitAlreadyInFlight = errors.New("procutil: WaitWithContext already in flight or completed on this ReapGuard")
+	// ErrGuardOwnerMismatch is returned when WaitWithContext is called with a
+	// ReapGuard already bound to a different *os.Process.
+	ErrGuardOwnerMismatch = errors.New("procutil: ReapGuard is already bound to a different command")
+)
 
 // reapState is the single monotonic lifecycle state of a ReapGuard.
 // Why: Replacing scattered booleans (reaped, waitInFlight, pinOwnedByWaiter)
@@ -268,7 +275,7 @@ func (g *ReapGuard) finishWait(owned *ProcessGroupPin) {
 
 // acquireForWait resolves the active ReapGuard, invocation-owned pin, and
 // safePostReapKill flag for WaitWithContext under callerGuard.pinMu -> mu.
-// Returns errWaitAlreadyInFlight when callerGuard already has an active or
+// Returns ErrWaitAlreadyInFlight when callerGuard already has an active or
 // completed waiter so WaitWithContext fails closed without spawning a duplicate
 // cmd.Wait() goroutine.
 func acquireForWait(cmd *exec.Cmd, callerGuard *ReapGuard) (*ReapGuard, *ProcessGroupPin, bool, error) {
@@ -285,55 +292,62 @@ func acquireForWait(cmd *exec.Cmd, callerGuard *ReapGuard) (*ReapGuard, *Process
 	defer callerGuard.pinMu.Unlock()
 
 	callerGuard.mu.Lock()
+	//Why: Enforce single-command ownership BEFORE checking ProcessState or
+	// spawning a waiter so a mismatched-owner guard strictly fails closed
+	// instead of silently running under a hidden local guard.
+	if callerGuard.owner != nil && callerGuard.owner != cmd.Process {
+		callerGuard.mu.Unlock()
+		return nil, nil, false, ErrGuardOwnerMismatch
+	}
 	//Why: Check isWaitInFlight BEFORE reading cmd.ProcessState so a concurrent
 	// WaitWithContext on the same guard fails closed immediately without racing
 	// cmd.Wait() or spawning a duplicate waiter goroutine.
 	if callerGuard.state.isWaitInFlight() {
 		callerGuard.mu.Unlock()
-		return nil, nil, false, errWaitAlreadyInFlight
+		return nil, nil, false, ErrWaitAlreadyInFlight
 	}
 	//Why: Reject duplicate WaitWithContext on a guard that already finished
 	// waiting for the same command (or has no owner bound) without re-running cmd.Wait().
-	if callerGuard.state == reapStateReaped && (callerGuard.owner == nil || callerGuard.owner == cmd.Process) {
+	if callerGuard.state == reapStateReaped {
 		callerGuard.mu.Unlock()
-		return nil, nil, false, errWaitAlreadyInFlight
+		return nil, nil, false, ErrWaitAlreadyInFlight
 	}
 	if cmd.ProcessState != nil {
-		callerGuard.mu.Unlock()
-		return &ReapGuard{state: reapStateReaped}, nil, false, nil
-	}
-
-	mismatchedOwner := callerGuard.owner != nil && callerGuard.owner != cmd.Process
-	existingPin := callerGuard.pin
-	existingSafe := callerGuard.safePostReapKill.Load()
-	pinMatched := existingPin.MatchesCmd(cmd)
-
-	var activeGuard *ReapGuard
-	if mismatchedOwner {
-		//Why: Never mutate or rebind a guard owned by another command; isolate
-		// this wait onto a fresh local guard.
-		callerGuard.mu.Unlock()
-		activeGuard = &ReapGuard{owner: cmd.Process, state: reapStateWaiting}
-	} else {
+		//Why: The command was already reaped externally; transition callerGuard
+		// to terminal reapStateReaped and detach/close any attached pin so
+		// DoIfNotReaped blocks raw -pid signaling and no pidfd leaks.
+		stalePin := callerGuard.pin
+		callerGuard.pin = nil
 		if callerGuard.owner == nil {
 			callerGuard.owner = cmd.Process
 		}
-		//Why: Advance monotonically BEFORE unlocking mu to probe /proc/self/fd:
-		// - Init/Pinned -> Waiting (concurrent MarkReaped advances to ReapingWait)
-		// - PreReaped -> ReapingWait (keeps IsReaped()=true AND claims single waiter
-		//   so concurrent WaitWithContext fails closed with errWaitAlreadyInFlight)
-		if callerGuard.state == reapStatePreReaped {
-			callerGuard.transitionLocked(reapStateReapingWait)
-		} else {
-			callerGuard.transitionLocked(reapStateWaiting)
-		}
-		if pinMatched {
-			callerGuard.mu.Unlock()
-			return callerGuard, existingPin, existingSafe, nil
-		}
+		callerGuard.transitionLocked(reapStateReaped)
 		callerGuard.mu.Unlock()
-		activeGuard = callerGuard
+		stalePin.Close()
+		return &ReapGuard{state: reapStateReaped}, nil, false, nil
 	}
+
+	existingPin := callerGuard.pin
+	existingSafe := callerGuard.safePostReapKill.Load()
+	pinMatched := existingPin.MatchesCmd(cmd)
+	if callerGuard.owner == nil {
+		callerGuard.owner = cmd.Process
+	}
+	//Why: Advance monotonically BEFORE unlocking mu to probe /proc/self/fd:
+	// - Init/Pinned -> Waiting (concurrent MarkReaped advances to ReapingWait)
+	// - PreReaped -> ReapingWait (keeps IsReaped()=true AND claims single waiter
+	//   so concurrent WaitWithContext fails closed with ErrWaitAlreadyInFlight)
+	if callerGuard.state == reapStatePreReaped {
+		callerGuard.transitionLocked(reapStateReapingWait)
+	} else {
+		callerGuard.transitionLocked(reapStateWaiting)
+	}
+	if pinMatched {
+		callerGuard.mu.Unlock()
+		return callerGuard, existingPin, existingSafe, nil
+	}
+	callerGuard.mu.Unlock()
+	activeGuard := callerGuard
 
 	//Why: Evaluate ProcessKillSafeAfterReap BEFORE PinProcessGroup opens our own
 	// pidfd (while callerGuard.pinMu serializes Pin/ClosePin) so /proc/self/fd

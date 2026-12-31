@@ -120,8 +120,8 @@ func TestWaitWithContextBoundedFallbackTransitionsToWaitFallbackAndRejectsConcur
 	}
 	// Concurrent second WaitWithContext while in reapStateWaitFallback must fail closed without spawning a waiter.
 	err2, timedOut2 := WaitWithContext(context.Background(), cmd, guard, nil)
-	if !errors.Is(err2, errWaitAlreadyInFlight) || timedOut2 {
-		t.Fatalf("second WaitWithContext = (err=%v, timedOut=%v), want (errWaitAlreadyInFlight, false)", err2, timedOut2)
+	if !errors.Is(err2, ErrWaitAlreadyInFlight) || timedOut2 {
+		t.Fatalf("second WaitWithContext = (err=%v, timedOut=%v), want (ErrWaitAlreadyInFlight, false)", err2, timedOut2)
 	}
 	if got := waitHookCalls.Load(); got != 1 {
 		t.Fatalf("expected waitBeforeReapInWaitFn called once, got %d", got)
@@ -240,5 +240,81 @@ func TestReapGuardConcurrentInterleavingZeroPidfdLeak(t *testing.T) {
 		if got := countProcSelfPidfdsForPID(t, pid); got != 0 {
 			t.Fatalf("iter %d: leaked %d pidfds for reaped PID %d", i, got, pid)
 		}
+	}
+}
+
+func TestWaitWithContextAlreadyReapedCmdMarksGuardReapedAndClosesPin(t *testing.T) {
+	if !probeLinuxPidfdUsable() {
+		t.Skip("pidfd not supported in this environment")
+	}
+	cmd := exec.Command("true")
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	pid := cmd.Process.Pid
+	guard := &ReapGuard{}
+	if !guard.Pin(cmd) {
+		_ = cmd.Wait()
+		t.Fatalf("expected guard.Pin(cmd) to succeed")
+	}
+	// Reap externally before WaitWithContext is invoked.
+	if err := cmd.Wait(); err != nil {
+		guard.ClosePin()
+		t.Fatalf("external cmd.Wait: %v", err)
+	}
+
+	waitErr, timedOut := WaitWithContext(context.Background(), cmd, guard, nil)
+	if waitErr == nil || timedOut {
+		t.Fatalf("WaitWithContext(already-reaped cmd) = (err=%v, timedOut=%v), want (non-nil, false)", waitErr, timedOut)
+	}
+	if !guard.IsReaped() {
+		t.Fatalf("expected callerGuard.IsReaped() == true after already-reaped WaitWithContext")
+	}
+	if guard.Pinned() {
+		t.Fatalf("expected callerGuard pin closed after already-reaped WaitWithContext")
+	}
+	if got := countProcSelfPidfdsForPID(t, pid); got != 0 {
+		t.Fatalf("expected 0 pidfds for already-reaped PID %d, got %d", pid, got)
+	}
+}
+
+func TestProcessGroupPinConcurrentSignalAndClose(t *testing.T) {
+	if !probeLinuxPidfdUsable() {
+		t.Skip("pidfd not supported in this environment")
+	}
+	cmd := exec.Command("sleep", "5")
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	pin := PinProcessGroup(cmd)
+	if !pin.Pinned() {
+		t.Fatalf("expected PinProcessGroup to succeed")
+	}
+	var wg sync.WaitGroup
+	wg.Add(3)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_ = pin.Signal(syscall.SIGCONT)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		pin.Close()
+	}()
+	go func() {
+		defer wg.Done()
+		pin.Close()
+	}()
+	wg.Wait()
+	if pin.Pinned() {
+		t.Fatalf("expected pin closed after concurrent Close")
 	}
 }
