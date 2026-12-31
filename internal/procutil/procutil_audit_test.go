@@ -5,7 +5,6 @@ package procutil
 import (
 	"context"
 	"errors"
-	"fmt"
 	"os"
 	"os/exec"
 	"sync"
@@ -41,110 +40,75 @@ func TestWaitBeforeReapRejectsAlreadyReapedWithoutCallingWaitid(t *testing.T) {
 	}
 }
 
-func TestWaitWithContextClosesOwnedPinBeforeReturningAndPreservesNewerPin(t *testing.T) {
+func TestReapGuardStickyReapedAndSingleCommandFailClosed(t *testing.T) {
 	if !probeLinuxPidfdUsable() {
 		t.Skip("pidfd not supported in this environment")
 	}
-	cmd := exec.Command("true")
-	ConfigureManagedProcessGroup(cmd)
-	if err := cmd.Start(); err != nil {
-		t.Fatalf("cmd.Start: %v", err)
-	}
-	reaped := &ReapGuard{}
-	reaped.Pin(cmd)
-	reaped.mu.Lock()
-	installedPin := reaped.pin
-	reaped.mu.Unlock()
-	if installedPin == nil || !installedPin.Pinned() {
-		t.Fatalf("expected active pidfd pin before WaitWithContext")
-	}
-	if err, _ := WaitWithContext(context.Background(), cmd, reaped, nil); err != nil {
-		t.Fatalf("WaitWithContext: %v", err)
-	}
-	reaped.mu.Lock()
-	remainingPin := reaped.pin
-	reaped.mu.Unlock()
-	if remainingPin != nil || installedPin.Pinned() {
-		t.Fatalf("expected owned pin detached and closed before WaitWithContext returned")
-	}
-
-	// Exercise a real late bounded-fallback waiter race on a reused ReapGuard:
-	// hold cmd1's waiter in waitBeforeReapInWaitFn while cmd1 returns via bounded
-	// fallback, then reuse the same guard for cmd2 and release cmd1's waiter.
-	origWait := waitBeforeReapInWaitFn
-	origSafe := processKillSafeAfterReapInWaitFn
-	origPin := pinProcessGroupInWaitFn
-	defer func() {
-		waitBeforeReapInWaitFn = origWait
-		processKillSafeAfterReapInWaitFn = origSafe
-		pinProcessGroupInWaitFn = origPin
-	}()
-
-	releaseOldWaiter := make(chan struct{})
-	oldWaiterEntered := make(chan struct{})
-	waitBeforeReapInWaitFn = func(_ *exec.Cmd) bool {
-		close(oldWaiterEntered)
-		<-releaseOldWaiter
-		return false
-	}
-	processKillSafeAfterReapInWaitFn = func(_ *exec.Cmd) bool { return false }
-	pinProcessGroupInWaitFn = func(_ *exec.Cmd) *ProcessGroupPin { return nil }
-
-	// Deliberately omit ConfigureManagedProcessGroup so KillProcessGroup fails
-	// with ESRCH and triggers bounded fallback while the waiter goroutine is held.
-	cmd1 := exec.Command("sleep", "30")
-	cmd1.WaitDelay = 80 * time.Millisecond
+	cmd1 := exec.Command("true")
+	ConfigureManagedProcessGroup(cmd1)
 	if err := cmd1.Start(); err != nil {
 		t.Fatalf("cmd1.Start: %v", err)
 	}
-	t.Cleanup(func() { _ = cmd1.Process.Kill() })
-
-	ctx1, cancel1 := context.WithTimeout(context.Background(), 50*time.Millisecond)
-	defer cancel1()
-	err1, timedOut1 := WaitWithContext(ctx1, cmd1, reaped, nil)
-	if !timedOut1 || err1 == nil {
-		t.Fatalf("expected bounded fallback error for cmd1, got (err=%v, timedOut=%v)", err1, timedOut1)
+	reaped := &ReapGuard{}
+	if !reaped.Pin(cmd1) {
+		t.Fatalf("expected active pidfd pin for cmd1")
 	}
-	<-oldWaiterEntered
+	reaped.mu.Lock()
+	pin1 := reaped.pin
+	reaped.mu.Unlock()
+	if err, _ := WaitWithContext(context.Background(), cmd1, reaped, nil); err != nil {
+		t.Fatalf("WaitWithContext(cmd1): %v", err)
+	}
+	if !reaped.IsReaped() || pin1.Pinned() || reaped.Pinned() {
+		t.Fatalf("expected reaped=true and pin1 closed after WaitWithContext")
+	}
 
-	// Reuse the same ReapGuard for cmd2 before cmd1's late waiter exits.
+	// 1. Calling Pin on an already-reaped command or on an already-reaped guard
+	// must fail closed and leave IsReaped() == true so stale Cancel closures never fire.
+	if reaped.Pin(cmd1) {
+		t.Fatalf("Pin must refuse an already-reaped command")
+	}
+	if !reaped.IsReaped() {
+		t.Fatalf("Pin on already-reaped command cleared reaped flag")
+	}
+	staleCancelRan := false
+	if reaped.DoIfNotReaped(func() { staleCancelRan = true }) || staleCancelRan {
+		t.Fatalf("stale DoIfNotReaped closure ran after Pin on reaped command")
+	}
+
+	// 2. Attempting to reuse the reaped guard for a new live command cmd2 must
+	// keep the old guard reaped (so stale cmd1 Cancel closures stay blocked),
+	// while WaitWithContext isolates cmd2 onto a fresh local guard cleanly.
 	cmd2 := exec.Command("sleep", "5")
+	ConfigureManagedProcessGroup(cmd2)
 	if err := cmd2.Start(); err != nil {
 		t.Fatalf("cmd2.Start: %v", err)
 	}
 	defer func() {
-		reaped.ClosePin()
 		_ = cmd2.Process.Kill()
 		_ = cmd2.Wait()
 	}()
-	if !reaped.Pin(cmd2) {
-		t.Fatalf("expected reaped.Pin(cmd2) to succeed")
+	if reaped.Pin(cmd2) {
+		t.Fatalf("Pin must refuse reusing an already-reaped/bound ReapGuard for cmd2")
 	}
-	// Kill cmd1 and let its late waiter finish and run markReapedIfGen + closePinIfSame.
-	_ = cmd1.Process.Kill()
-	close(releaseOldWaiter)
-	procPath := fmt.Sprintf("/proc/%d", cmd1.Process.Pid)
-	deadline := time.Now().Add(2 * time.Second)
-	for time.Now().Before(deadline) {
-		if _, err := os.Stat(procPath); errors.Is(err, os.ErrNotExist) {
-			break
-		}
-		time.Sleep(10 * time.Millisecond)
+	if !reaped.IsReaped() {
+		t.Fatalf("Pin(cmd2) must not clear sticky reaped state on cmd1's guard")
 	}
-	time.Sleep(20 * time.Millisecond)
+	if reaped.DoIfNotReaped(func() { staleCancelRan = true }) || staleCancelRan {
+		t.Fatalf("stale cmd1 Cancel closure ran after Pin(cmd2) attempted reuse")
+	}
 
-	if reaped.IsReaped() {
-		t.Fatalf("late bounded-fallback waiter poisoned reaped flag for newer cmd2")
-	}
-	reaped.mu.Lock()
-	currentPin := reaped.pin
-	reaped.mu.Unlock()
-	if currentPin == nil || !currentPin.MatchesCmd(cmd2) {
-		t.Fatalf("late bounded-fallback waiter unexpectedly detached newer cmd2 pin")
+	// 3. Passing an already-reaped command to WaitWithContext with an expired context
+	// must never clear reaped or run raw -pid signaling.
+	expiredCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _ = WaitWithContext(expiredCtx, cmd1, reaped, nil)
+	if !reaped.IsReaped() {
+		t.Fatalf("WaitWithContext on already-reaped command cleared reaped flag")
 	}
 }
 
-func TestWaitWithContextDetachesMismatchedPinWhenReplacementPinFails(t *testing.T) {
+func TestWaitWithContextIsolatesMismatchedLiveGuardWithoutTouchingOldPin(t *testing.T) {
 	if !probeLinuxPidfdUsable() {
 		t.Skip("pidfd not supported in this environment")
 	}
@@ -160,6 +124,7 @@ func TestWaitWithContextDetachesMismatchedPinWhenReplacementPinFails(t *testing.
 	if !guard.Pin(cmdOld) {
 		t.Fatalf("expected guard.Pin(cmdOld) to succeed")
 	}
+	defer guard.ClosePin()
 	guard.mu.Lock()
 	oldPin := guard.pin
 	guard.mu.Unlock()
@@ -176,8 +141,12 @@ func TestWaitWithContextDetachesMismatchedPinWhenReplacementPinFails(t *testing.
 	if err, _ := WaitWithContext(context.Background(), cmdNew, guard, nil); err != nil {
 		t.Fatalf("WaitWithContext(cmdNew): %v", err)
 	}
-	if oldPin.Pinned() || guard.Pinned() {
-		t.Fatalf("expected mismatched old pin to be detached and closed when replacement pin returned nil")
+	// Mismatched guard must be isolated: cmdOld's pin remains intact and guard is not prematurely reaped.
+	if !oldPin.Pinned() || !oldPin.MatchesCmd(cmdOld) {
+		t.Fatalf("expected cmdOld's pin to remain intact when WaitWithContext isolated cmdNew")
+	}
+	if guard.IsReaped() {
+		t.Fatalf("WaitWithContext(cmdNew) must not mark cmdOld's live guard as reaped")
 	}
 }
 
@@ -201,7 +170,6 @@ func TestProcessGroupPinMatchesCmdRejectsDifferentProcessWithSamePID(t *testing.
 	if !pin.MatchesCmd(cmd) {
 		t.Fatalf("expected pin to match its own started cmd")
 	}
-	// Simulate PID reuse with a distinct *os.Process instance carrying the same numeric PID.
 	recycled := &exec.Cmd{Process: &os.Process{Pid: cmd.Process.Pid}}
 	if pin.MatchesCmd(recycled) {
 		t.Fatalf("MatchesCmd must reject a distinct *os.Process even when numeric PID matches")
@@ -224,7 +192,6 @@ func TestProcessGroupPinConcurrentSignalAndCloseRace(t *testing.T) {
 	if pin == nil {
 		t.Skip("pidfd_open unavailable")
 	}
-	// Positive harmless signal must succeed before Close() (exercises mutex + pidfd_send_signal).
 	if err := pin.Signal(syscall.SIGCONT); err != nil {
 		t.Fatalf("expected SIGCONT to succeed before Close, got %v", err)
 	}

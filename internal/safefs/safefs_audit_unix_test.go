@@ -121,15 +121,29 @@ func TestOpenRegularNoFollowOwnedByCurrentUIDRejectsSymlinkAndUnsafeModes(t *tes
 		t.Fatalf("expected group-writable parent directory to be rejected")
 	}
 
-	// Group/world-writable file inside a safe 0755 parent directory must be rejected.
+	// 0644 file inside a safe 0755 parent directory (default umask 022) must be accepted,
+	// while group/world-writable files (0664/0660/0666) must be rejected.
 	safeDir := filepath.Join(anchor, "nss-safe-dir")
 	if err := os.Mkdir(safeDir, 0o755); err != nil {
 		t.Fatal(err)
+	}
+	readableFile := filepath.Join(safeDir, "readable-0644")
+	if err := os.WriteFile(readableFile, []byte("u:x:1000:1000::/tmp:/bin/sh\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(readableFile, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if f4, _, err := OpenRegularNoFollowOwnedByCurrentUID(anchor, readableFile); err != nil {
+		t.Fatalf("expected 0644 file inside 0755 dir to be accepted, got %v", err)
+	} else {
+		_ = f4.Close()
 	}
 	for _, tc := range []struct {
 		name string
 		mode os.FileMode
 	}{
+		{name: "umask002-group-writable", mode: 0o664},
 		{name: "group-writable", mode: 0o660},
 		{name: "world-writable", mode: 0o666},
 	} {
