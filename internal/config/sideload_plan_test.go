@@ -168,12 +168,6 @@ func TestRuntimePlan_IsolationFingerprintAndSecrets(t *testing.T) {
 	cfg := Default()
 	cfg.Workspace.Root = "/tmp/ws"
 	cfg.Auth.LocalDevBypass = true
-	cfg.Sideload.Blender.Endpoint = "https://blender.example.com"
-	cfg.Sideload.Blender.AuthHeader = "Authorization"
-	cfg.Sideload.Blender.AuthTokenEnv = "BLENDER_TOKEN"
-	cfg.Sideload.ComfyUI.URL = "https://comfy.example.com"
-	cfg.Sideload.ComfyUI.WorkflowsDir = "/opt/comfy/workflows"
-	cfg.Sideload.ComfyUI.HeadersEnv = map[string]string{"X-Api-Key": "COMFY_KEY"}
 	cfg.Sideload.CustomAPITools = []CustomAPIToolConfig{{
 		ToolName:         "weather_api",
 		URL:              "https://api.weather.example.com",
@@ -195,28 +189,24 @@ func TestRuntimePlan_IsolationFingerprintAndSecrets(t *testing.T) {
 		t.Fatalf("Resolve failed: %v", err)
 	}
 	// Mutating original cfg must not affect sealed plan.
-	cfg.Sideload.Blender.AuthTokenEnv = "MUTATED"
-	if got := plan.Sideload().Blender.AuthTokenEnv; got != "BLENDER_TOKEN" {
+	cfg.Sideload.CustomAPITools[0].Endpoints[0].HeadersEnv["Authorization"] = "MUTATED"
+	if got := plan.Sideload().CustomAPITools[0].Endpoints[0].HeadersEnv["Authorization"]; got != "WEATHER_TOKEN" {
 		t.Fatalf("plan was mutated via input cfg: got %q", got)
 	}
 	// Mutating returned section copy must not affect plan.
 	sl := plan.Sideload()
-	sl.ComfyUI.HeadersEnv["X-Api-Key"] = "MUTATED"
-	if got := plan.Sideload().ComfyUI.HeadersEnv["X-Api-Key"]; got != "COMFY_KEY" {
+	sl.CustomAPITools[0].Endpoints[0].HeadersEnv["Authorization"] = "MUTATED"
+	if got := plan.Sideload().CustomAPITools[0].Endpoints[0].HeadersEnv["Authorization"]; got != "WEATHER_TOKEN" {
 		t.Fatalf("plan was mutated via returned section copy: got %q", got)
 	}
 
 	secrets := strings.Join(plan.SecretEnvNames(), ",")
-	for _, want := range []string{"BLENDER_TOKEN", "COMFY_KEY", "WEATHER_TOKEN"} {
-		if !strings.Contains(secrets, want) {
-			t.Fatalf("expected SecretEnvNames to contain %q, got %q", want, secrets)
-		}
+	if !strings.Contains(secrets, "WEATHER_TOKEN") {
+		t.Fatalf("expected SecretEnvNames to contain WEATHER_TOKEN, got %q", secrets)
 	}
 
-	if !plan.ConfiguredEnabled().Contains("blender_run") ||
-		!plan.ConfiguredEnabled().Contains("comfyui_run") ||
-		!plan.ConfiguredEnabled().Contains("weather_api") {
-		t.Fatalf("expected sideload tools in ConfiguredEnabled, got %v", plan.ConfiguredEnabled().Names())
+	if !plan.ConfiguredEnabled().Contains("weather_api") {
+		t.Fatalf("expected weather_api in ConfiguredEnabled, got %v", plan.ConfiguredEnabled().Names())
 	}
 
 	defCfg := Default()

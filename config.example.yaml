@@ -635,54 +635,6 @@ sideload:
       # 环境变量覆盖: WORKSPACE_MCP_SUBAGENT_REVIEW_HTTP_BEARER_TOKEN_ENV
       bearer_token_env: ""
 
-  # --- 可选：外挂 Blender 渲染/导出 Runner（endpoint 与 binary 均留空时 blender_run 保持关闭） ---
-  blender:
-    # 远程 HTTP Sidecar 基地址（与 binary 互斥；须为 https:// 或回环/允许内网的 http://）
-    # 环境变量覆盖: WORKSPACE_MCP_BLENDER_ENDPOINT
-    endpoint: ""
-    # 本地 Blender 可执行文件路径或命令名（与 endpoint 互斥）
-    # 环境变量覆盖: WORKSPACE_MCP_BLENDER_BINARY
-    binary: ""
-    # 远程 HTTP Sidecar 鉴权请求头名称与密钥环境变量名
-    # 环境变量覆盖: WORKSPACE_MCP_BLENDER_AUTH_HEADER / WORKSPACE_MCP_BLENDER_AUTH_TOKEN_ENV
-    auth_header: ""
-    auth_token_env: ""
-    # 环境变量覆盖: WORKSPACE_MCP_BLENDER_TIMEOUT / WORKSPACE_MCP_BLENDER_QUEUE_WAIT_TIMEOUT / WORKSPACE_MCP_BLENDER_MAX_QUEUE_DEPTH /
-    #   WORKSPACE_MCP_BLENDER_MAX_INPUT_BYTES / WORKSPACE_MCP_BLENDER_MAX_OUTPUT_BYTES / WORKSPACE_MCP_BLENDER_MAX_ARTIFACTS /
-    #   WORKSPACE_MCP_BLENDER_MAX_TOTAL_OUTPUT_BYTES / WORKSPACE_MCP_BLENDER_ALLOW_REDIRECTS / WORKSPACE_MCP_BLENDER_ALLOW_PRIVATE_DNS / WORKSPACE_MCP_BLENDER_ALLOWED_ENV
-    timeout: "10m"
-    queue_wait_timeout: "30m"
-    max_queue_depth: 4
-    max_input_bytes: 524288000
-    max_output_bytes: 104857600
-    max_artifacts: 16
-    max_total_output_bytes: 209715200
-    allow_redirects: false
-    allow_private_dns: false
-    allowed_env: []
-
-  # --- 可选：外挂 ComfyUI 工作流 Runner（url 留空时 comfyui_run 保持关闭） ---
-  comfyui:
-    # ComfyUI HTTP 基地址（配置后须同时提供与 workspace.root 不重叠的 workflows_dir）
-    # 环境变量覆盖: WORKSPACE_MCP_COMFYUI_URL
-    url: ""
-    # 宿主机静态只读工作流 JSON 目录（绝对路径，禁止与 workspace.root 或 assets 目录重叠）
-    # 环境变量覆盖: WORKSPACE_MCP_COMFYUI_WORKFLOWS_DIR
-    workflows_dir: ""
-    # 可选：密钥鉴权头（key 为头名，value 为环境变量名）
-    headers_env: {}
-    # 环境变量覆盖: WORKSPACE_MCP_COMFYUI_TIMEOUT / WORKSPACE_MCP_COMFYUI_POLL_INTERVAL / WORKSPACE_MCP_COMFYUI_MAX_CONCURRENT /
-    #   WORKSPACE_MCP_COMFYUI_MAX_ARTIFACT_BYTES / WORKSPACE_MCP_COMFYUI_MAX_ARTIFACTS / WORKSPACE_MCP_COMFYUI_MAX_TOTAL_ARTIFACT_BYTES /
-    #   WORKSPACE_MCP_COMFYUI_ALLOW_REDIRECTS / WORKSPACE_MCP_COMFYUI_ALLOW_PRIVATE_DNS
-    timeout: "10m"
-    poll_interval: "2s"
-    max_concurrent: 2
-    max_artifact_bytes: 52428800
-    max_artifacts: 16
-    max_total_artifact_bytes: 209715200
-    allow_redirects: false
-    allow_private_dns: false
-
   # --- 可选：声明式自定义 HTTP API 侧载工具列表 ---
   # 安全说明：
   # - 公网目标强制使用 https://；http:// 仅允许回环、host.docker.internal、RFC1918/非元数据 ULA 或显式 allow_private_dns: true

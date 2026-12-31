@@ -73,8 +73,6 @@ const (
 	GatePreview
 	GateSubagentReview
 	GateSubagentDispatch
-	GateBlender
-	GateComfyUI
 	GateCustomAPI
 )
 
@@ -88,8 +86,6 @@ type FeatureFlags struct {
 	Preview          bool
 	SubagentReview   bool
 	SubagentDispatch bool
-	Blender          bool
-	ComfyUI          bool
 }
 
 // ToolSpec describes a single tool's immutable metadata in the catalog.
@@ -145,17 +141,8 @@ func BuiltInSpecs() []ToolSpec {
 	}
 }
 
-// FixedSideloadSpecs returns a fresh copy of the compile-time fixed sideload tools.
-// These names are permanently reserved in the Catalog regardless of whether configured.
-func FixedSideloadSpecs() []ToolSpec {
-	return []ToolSpec{
-		{Name: "blender_run", Domain: DomainSideload, Access: AccessWrite, RequiresBGTask: true, Gate: GateBlender},
-		{Name: "comfyui_run", Domain: DomainSideload, Access: AccessWrite, RequiresBGTask: true, Gate: GateComfyUI},
-	}
-}
-
-// BuiltinEnabled reports whether a static built-in or fixed sideload tool is enabled
-// under the given deployment-level FeatureFlags.
+// BuiltinEnabled reports whether a static built-in tool is enabled under the
+// given deployment-level FeatureFlags.
 // GateUnknown and GateCustomAPI always return false (custom API tools are enabled via per-tool config).
 func BuiltinEnabled(spec ToolSpec, flags FeatureFlags) bool {
 	switch spec.Gate {
@@ -173,10 +160,6 @@ func BuiltinEnabled(spec ToolSpec, flags FeatureFlags) bool {
 		return flags.SubagentReview
 	case GateSubagentDispatch:
 		return flags.SubagentDispatch
-	case GateBlender:
-		return flags.Blender
-	case GateComfyUI:
-		return flags.ComfyUI
 	default:
 		return false
 	}

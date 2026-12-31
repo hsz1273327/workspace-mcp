@@ -160,23 +160,6 @@ func Default() *Config {
 					RateLimitPerMin: 10,
 				},
 			},
-			Blender: BlenderConfig{
-				Timeout:             Duration{Duration: 10 * time.Minute},
-				QueueWaitTimeout:    Duration{Duration: 30 * time.Minute},
-				MaxQueueDepth:       4,
-				MaxInputBytes:       500 * 1024 * 1024,
-				MaxOutputBytes:      100 * 1024 * 1024,
-				MaxArtifacts:        16,
-				MaxTotalOutputBytes: 200 * 1024 * 1024,
-			},
-			ComfyUI: ComfyUIConfig{
-				Timeout:               Duration{Duration: 10 * time.Minute},
-				PollInterval:          Duration{Duration: 2 * time.Second},
-				MaxConcurrent:         2,
-				MaxArtifactBytes:      50 * 1024 * 1024,
-				MaxArtifacts:          16,
-				MaxTotalArtifactBytes: 200 * 1024 * 1024,
-			},
 		},
 	}
 }

@@ -240,34 +240,11 @@ func TestR8_CloudflareTeamDomainRejectsNonCanonicalOrigin(t *testing.T) {
 }
 
 func TestR8_SideloadValidationHardening(t *testing.T) {
-	// 1. FTP_PROXY must be rejected in sideload.blender.allowed_env.
-	if err := validateBlenderAllowedEnv("ftp_proxy"); err == nil {
-		t.Fatal("expected validateBlenderAllowedEnv to reject ftp_proxy")
-	}
-
-	// 2. Leading/trailing whitespace or CR/LF in blender auth_header/endpoint and comfyui url must fail closed.
 	cfg := Default()
 	cfg.Workspace.Root = t.TempDir()
 	cfg.Auth.LocalDevBypass = true
-	cfg.Sideload.Blender.AuthTokenEnv = "BLENDER_TOKEN"
-	cfg.Sideload.Blender.AuthHeader = "Authorization\n"
-	if err := validateBlenderConfig(cfg.Sideload.Blender, cfg.Execution, cfg.Workspace.Root, cfg.Sideload.Assets); err == nil {
-		t.Fatal("expected trailing newline in blender.auth_header to be rejected")
-	}
-	cfg.Sideload.Blender.AuthHeader = ""
-	cfg.Sideload.Blender.AuthTokenEnv = ""
-	cfg.Sideload.Blender.Endpoint = "https://blender.example.com\r\n"
-	if err := validateBlenderConfig(cfg.Sideload.Blender, cfg.Execution, cfg.Workspace.Root, cfg.Sideload.Assets); err == nil {
-		t.Fatal("expected trailing CRLF in blender.endpoint to be rejected")
-	}
 
-	cfg.Sideload.ComfyUI.URL = " https://comfy.example.com "
-	cfg.Sideload.ComfyUI.WorkflowsDir = t.TempDir()
-	if err := validateComfyUIConfig(cfg.Sideload.ComfyUI, cfg.Execution, cfg.Workspace.Root, cfg.Sideload.Assets); err == nil {
-		t.Fatal("expected padded comfyui.url to be rejected")
-	}
-
-	// 3. Disabled custom_api_tools must still enforce timeout + 1s <= server.write_timeout.
+	// Disabled custom_api_tools must still enforce timeout + 1s <= server.write_timeout.
 	disabled := false
 	tool := DefaultCustomAPITool()
 	tool.ToolName = "custom_disabled_timeout"

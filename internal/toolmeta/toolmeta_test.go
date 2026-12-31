@@ -6,8 +6,8 @@ import (
 	"testing"
 )
 
-func TestBuildCatalogBuiltInAndFixedSideload(t *testing.T) {
-	specs := append(BuiltInSpecs(), FixedSideloadSpecs()...)
+func TestBuildCatalogBuiltIn(t *testing.T) {
+	specs := BuiltInSpecs()
 	cat, err := BuildCatalog(specs)
 	if err != nil {
 		t.Fatalf("BuildCatalog failed: %v", err)
@@ -31,8 +31,6 @@ func TestBuildCatalogBuiltInAndFixedSideload(t *testing.T) {
 		{"shared_assets", DomainBuiltin, AccessMixed, false, false},
 		{"runtime_ops", DomainBuiltin, AccessMixed, false, false},
 		{"devcontainer_control", DomainBuiltin, AccessWrite, false, false},
-		{"blender_run", DomainSideload, AccessWrite, true, false},
-		{"comfyui_run", DomainSideload, AccessWrite, true, false},
 	} {
 		sp, ok := cat.Lookup(tc.name)
 		if !ok {
@@ -109,15 +107,15 @@ func TestEnabledSetOperations(t *testing.T) {
 }
 
 func TestBuiltinEnabledFeatureFlags(t *testing.T) {
-	flags := FeatureFlags{SharedAssets: true, Preview: false, SubagentReview: true, Blender: true}
-	for _, sp := range append(BuiltInSpecs(), FixedSideloadSpecs()...) {
+	flags := FeatureFlags{SharedAssets: true, Preview: false, SubagentReview: true}
+	for _, sp := range BuiltInSpecs() {
 		got := BuiltinEnabled(sp, flags)
 		switch sp.Name {
-		case "shared_assets", "review_code", "blender_run", "list_workspaces":
+		case "shared_assets", "review_code", "list_workspaces":
 			if !got {
 				t.Fatalf("expected %q enabled", sp.Name)
 			}
-		case "create_preview_link", "dispatch_subagent", "comfyui_run":
+		case "create_preview_link", "dispatch_subagent":
 			if got {
 				t.Fatalf("expected %q disabled", sp.Name)
 			}

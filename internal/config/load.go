@@ -523,8 +523,7 @@ func isUserKeyedMapPath(path []string) bool {
 		"execution.control_cli.git_commit_policy.projects",
 		"credentials.gitea",
 		"credentials.git.hosts",
-		"sideload.subagent.roles",
-		"sideload.comfyui.headers_env":
+		"sideload.subagent.roles":
 		return true
 	}
 	if len(path) == 6 &&
