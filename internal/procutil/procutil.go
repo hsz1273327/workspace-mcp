@@ -84,6 +84,11 @@ func ExtractExitCode(cmd *exec.Cmd, err error) int {
 // A ReapGuard is single-command and fail-closed: once bound to a started *os.Process
 // or marked reaped, it never clears reaped or rebinds to a different command.
 type ReapGuard struct {
+	//Why: pinMu serializes Pin's unlock-probe-relock sequence (detach old pin,
+	// probe /proc/self/fd, open new pidfd, attach) so concurrent same-command
+	// Pin calls can never leak a pidfd or alias each other in /proc/self/fd.
+	// Lock order is strictly pinMu -> mu; DoIfNotReaped/MarkReaped only lock mu.
+	pinMu            sync.Mutex
 	mu               sync.Mutex
 	reaped           bool
 	owner            *os.Process
@@ -102,6 +107,8 @@ func (g *ReapGuard) Pin(cmd *exec.Cmd) bool {
 	if g == nil || !isLiveStartedCmd(cmd) {
 		return false
 	}
+	g.pinMu.Lock()
+	defer g.pinMu.Unlock()
 	//Why: Validate live cmd and enforce single-command sticky-reaped semantics
 	// BEFORE mutating guard state so calling Pin on a nil, unstarted, already-reaped,
 	// or second command can never clear reaped or re-open stale Cancel closures.
@@ -271,14 +278,30 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		mismatchedOrReaped := reaped.reaped || (reaped.owner != nil && reaped.owner != cmd.Process)
 		existingPin := reaped.pin
 		existingSafe := reaped.safePostReapKill.Load()
-		if !mismatchedOrReaped && reaped.owner == nil {
+		transferredPin := false
+		if mismatchedOrReaped {
+			//Why: If the caller already pinned THIS exact cmd and then called
+			// MarkReaped() before WaitWithContext, transfer ownership of that open
+			// pidfd pin to the isolated local guard instead of leaving it open in
+			// /proc/self/fd while re-probing ProcessKillSafeAfterReap.
+			if existingPin.MatchesCmd(cmd) {
+				reaped.pin = nil
+				transferredPin = true
+			}
+		} else if reaped.owner == nil {
 			reaped.owner = cmd.Process
 		}
 		reaped.mu.Unlock()
 		if mismatchedOrReaped {
-			reaped = &ReapGuard{owner: cmd.Process}
-			existingPin = nil
-			existingSafe = false
+			localGuard := &ReapGuard{owner: cmd.Process}
+			if transferredPin {
+				localGuard.pin = existingPin
+				localGuard.safePostReapKill.Store(existingSafe)
+			} else {
+				existingPin = nil
+				existingSafe = false
+			}
+			reaped = localGuard
 		}
 		//Why: Attach a Linux pidfd handle inside ReapGuard for lifecycle tracking only;
 		// raw -pgid signaling is gated strictly on !reaped (DoIfNotReaped) because pidfd

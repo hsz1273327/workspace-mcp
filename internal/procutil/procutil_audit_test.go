@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -96,6 +97,17 @@ func TestReapGuardStickyReapedAndSingleCommandFailClosed(t *testing.T) {
 	}
 	if reaped.DoIfNotReaped(func() { staleCancelRan = true }) || staleCancelRan {
 		t.Fatalf("stale cmd1 Cancel closure ran after Pin(cmd2) attempted reuse")
+	}
+
+	// Actually exercise WaitWithContext isolating live cmd2 from the reaped cmd1 guard.
+	ctx2, cancel2 := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel2()
+	err2, timedOut2 := WaitWithContext(ctx2, cmd2, reaped, nil)
+	if !timedOut2 || err2 == nil {
+		t.Fatalf("expected isolated WaitWithContext(cmd2) to terminate on timeout, got (err=%v, timedOut=%v)", err2, timedOut2)
+	}
+	if !reaped.IsReaped() {
+		t.Fatalf("isolated WaitWithContext(cmd2) unexpectedly cleared cmd1 guard's reaped flag")
 	}
 
 	// 3. Passing an already-reaped command to WaitWithContext with an expired context
@@ -219,4 +231,99 @@ func TestOutputWithContextBoundedFallbackUnderRace(t *testing.T) {
 	defer cancel()
 	cmd := exec.Command("sh", "-c", "echo hello; sleep 2")
 	_, _ = OutputWithContext(ctx, cmd)
+}
+
+func TestWaitWithContextTransfersSameCmdPinFromReapedGuardWithoutAliasing(t *testing.T) {
+	if !probeLinuxPidfdUsable() {
+		t.Skip("pidfd not supported in this environment")
+	}
+	cmd := exec.Command("true")
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	guard := &ReapGuard{}
+	if !guard.Pin(cmd) {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("expected guard.Pin(cmd) to succeed")
+	}
+	guard.mu.Lock()
+	origPin := guard.pin
+	guard.mu.Unlock()
+	guard.MarkReaped()
+
+	origProbe := processKillSafeAfterReapInWaitFn
+	probed := false
+	processKillSafeAfterReapInWaitFn = func(_ *exec.Cmd) bool {
+		probed = true
+		return true
+	}
+	defer func() { processKillSafeAfterReapInWaitFn = origProbe }()
+
+	if err, timedOut := WaitWithContext(context.Background(), cmd, guard, nil); err != nil || timedOut {
+		t.Fatalf("WaitWithContext = (err=%v, timedOut=%v), want (nil, false)", err, timedOut)
+	}
+	if probed {
+		t.Fatalf("WaitWithContext re-probed ProcessKillSafeAfterReap instead of transferring same-cmd pin")
+	}
+	if !guard.IsReaped() {
+		t.Fatalf("expected caller guard to remain sticky reaped")
+	}
+	if guard.Pinned() || origPin.Pinned() {
+		t.Fatalf("expected transferred pin detached from caller guard and closed after wait")
+	}
+}
+
+func TestReapGuardConcurrentSameCmdPinNoLeakOrFalseSafePostReapKill(t *testing.T) {
+	if !probeLinuxPidfdUsable() {
+		t.Skip("pidfd not supported in this environment")
+	}
+	cmd := exec.Command("sleep", "5")
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+	}()
+
+	// Hook processHasKernelHandleFn to verify no sibling pidfd is ever open while probing.
+	origHandle := processHasKernelHandleFn
+	var aliasDetected atomic.Bool
+	guard := &ReapGuard{}
+	processHasKernelHandleFn = func(c *exec.Cmd) bool {
+		guard.mu.Lock()
+		if guard.pin != nil && guard.pin.Pinned() {
+			aliasDetected.Store(true)
+		}
+		guard.mu.Unlock()
+		// Simulate Go lacking CLONE_PIDFD so SafePostReapKill must remain false.
+		return false
+	}
+	defer func() { processHasKernelHandleFn = origHandle }()
+
+	const workers = 8
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 10; j++ {
+				_ = guard.Pin(cmd)
+			}
+		}()
+	}
+	wg.Wait()
+	defer guard.ClosePin()
+
+	if aliasDetected.Load() {
+		t.Fatalf("concurrent Pin probed ProcessKillSafeAfterReap while a sibling pin was still attached")
+	}
+	if guard.SafePostReapKill() {
+		t.Fatalf("expected SafePostReapKill() == false when processHasKernelHandleFn returns false")
+	}
+	if !guard.Pinned() {
+		t.Fatalf("expected guard to hold a valid pin after concurrent Pin calls")
+	}
 }
