@@ -181,6 +181,9 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			"notifications": notifChannels,
 			"async_hint":    asyncHint,
 		}
+		if bgInfo.HeadSHA != "" {
+			resp["head_sha"] = bgInfo.HeadSHA
+		}
 		if tasksURL != "" {
 			resp["tasks_url"] = tasksURL
 		}
@@ -273,6 +276,7 @@ func startBackgroundReview(deps Dependencies, prepReview *subagent.PreparedRevie
 		RepoRoot:             prepReview.RepoRoot,
 		WorkDir:              prepReview.ReviewWorkDir,
 		CommandLabel:         label,
+		HeadSHA:              prepReview.HeadSHA,
 		WorkflowGuidanceFn:   func() string { return reviewModeGuidance(deps, prepReview) },
 		ReadOnly:             prepReview.Isolated,
 		AllowDuringRepoWrite: !prepReview.Isolated,
@@ -349,6 +353,7 @@ func startSerialShardedReview(
 		RepoRoot:             base.RepoRoot,
 		WorkDir:              base.ReviewWorkDir,
 		CommandLabel:         label,
+		HeadSHA:              base.HeadSHA,
 		WorkflowGuidanceFn:   func() string { return reviewModeGuidance(deps, base) },
 		ReadOnly:             base.Isolated,
 		AllowDuringRepoWrite: !base.Isolated,

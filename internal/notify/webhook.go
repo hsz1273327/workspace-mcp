@@ -36,6 +36,7 @@ type WebhookPayload struct {
 	Command    string `json:"command"`
 	Status     string `json:"status"`
 	ExitCode   int    `json:"exit_code"`
+	HeadSHA    string `json:"head_sha,omitempty"`
 	StartedAt  string `json:"started_at"`
 	FinishedAt string `json:"finished_at"`
 	DurationMs int64  `json:"duration_ms"`
@@ -157,6 +158,7 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 		Command:    cmdPreview,
 		Status:     event.Status,
 		ExitCode:   event.ExitCode,
+		HeadSHA:    event.HeadSHA,
 		StartedAt:  event.StartedAt.UTC().Format(time.RFC3339),
 		FinishedAt: event.FinishedAt.UTC().Format(time.RFC3339),
 		DurationMs: durationMs,

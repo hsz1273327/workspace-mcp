@@ -456,3 +456,63 @@ func TestEmailNotifierWorkflowGuidanceSeparation(t *testing.T) {
 		t.Fatalf("expected Workflow Guidance block to be omitted when empty:\n%s", withoutGuidance)
 	}
 }
+
+func TestEmailNotifierHeadSHAInSubjectAndBody(t *testing.T) {
+	n := &EmailNotifier{cfg: config.EmailNotificationConfig{SubjectPrefix: "[workspace-mcp]"}}
+	start := time.Date(2026, 12, 31, 1, 0, 0, 0, time.UTC)
+	const fullSHA = "5837ab61234567890abcdef1234567890abcdef1"
+
+	ev := TaskCompletionEvent{
+		TaskID:     "rev-4344",
+		Project:    "github.com/hsz1273327/workspace-mcp",
+		WorkDir:    "/workspaces/repo",
+		Command:    "review_code[diff]",
+		Status:     "completed",
+		ExitCode:   0,
+		HeadSHA:    fullSHA,
+		StartedAt:  start,
+		FinishedAt: start.Add(2 * time.Second),
+	}
+
+	gotSubj := n.formatSubject(ev)
+	wantSubj := "[workspace-mcp] [completed] github.com/hsz1273327/workspace-mcp (rev-4344 @ 5837ab6)"
+	if gotSubj != wantSubj {
+		t.Fatalf("formatSubject = %q, want %q", gotSubj, wantSubj)
+	}
+	gotBody := formatBody(ev)
+	wantLine := "Head SHA:  " + fullSHA + "\n"
+	if !strings.Contains(gotBody, wantLine) {
+		t.Fatalf("expected %q in body:\n%s", wantLine, gotBody)
+	}
+
+	evNoSHA := ev
+	evNoSHA.HeadSHA = ""
+	if got := n.formatSubject(evNoSHA); got != "[workspace-mcp] [completed] github.com/hsz1273327/workspace-mcp (rev-4344)" {
+		t.Fatalf("formatSubject without HeadSHA = %q", got)
+	}
+	if strings.Contains(formatBody(evNoSHA), "Head SHA:") {
+		t.Fatalf("expected Head SHA omitted when empty")
+	}
+
+	hostile := []struct {
+		name   string
+		taskID string
+		sha    string
+		want   string
+	}{
+		{name: "non-hex ref", taskID: "rev-1", sha: "refs/heads/feature/x", want: "[workspace-mcp] [completed] github.com/hsz1273327/workspace-mcp (rev-1)"},
+		{name: "crlf injection", taskID: "rev-1", sha: "5837ab6\r\nBcc: evil@example.com", want: "[workspace-mcp] [completed] github.com/hsz1273327/workspace-mcp (rev-1)"},
+		{name: "empty task id", taskID: "", sha: fullSHA, want: "[workspace-mcp] [completed] github.com/hsz1273327/workspace-mcp ()"},
+		{name: "short hex kept", taskID: "rev-2", sha: "abc123", want: "[workspace-mcp] [completed] github.com/hsz1273327/workspace-mcp (rev-2 @ abc123)"},
+	}
+	for _, tc := range hostile {
+		t.Run(tc.name, func(t *testing.T) {
+			caseEv := ev
+			caseEv.TaskID = tc.taskID
+			caseEv.HeadSHA = tc.sha
+			if got := n.formatSubject(caseEv); got != tc.want {
+				t.Fatalf("formatSubject(%q, %q) = %q, want %q", tc.taskID, tc.sha, got, tc.want)
+			}
+		})
+	}
+}

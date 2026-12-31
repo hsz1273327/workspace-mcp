@@ -497,6 +497,7 @@ func (e *Engine) PrepareShardReview(ctx context.Context, base *PreparedReview, s
 		HeadRef:       base.HeadRef,
 		ResolvedBase:  base.ResolvedBase,
 		ResolvedHead:  base.ResolvedHead,
+		HeadSHA:       base.HeadSHA,
 		CleanPaths:    append([]string(nil), shard.Files...),
 		Isolated:      base.Isolated,
 		BranchPhase:   base.BranchPhase,

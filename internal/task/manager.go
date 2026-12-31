@@ -127,6 +127,7 @@ type BGTaskInfo struct {
 	Command          string       `json:"command"`
 	Status           BGStatus     `json:"status"`
 	ExitCode         int          `json:"exit_code"`
+	HeadSHA          string       `json:"head_sha,omitempty"`
 	StartedAt        time.Time    `json:"started_at"`
 	FinishedAt       *time.Time   `json:"finished_at,omitempty"`
 	LogPath          string       `json:"log_path,omitempty"`

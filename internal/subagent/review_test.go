@@ -570,6 +570,20 @@ func TestPrepareReview_DerivedWorkDirMatchesAuthorizeTaskSubmit(t *testing.T) {
 		t.Fatalf("PrepareReview: %v", err)
 	}
 	defer prep.Cleanup()
+	if prep.HeadSHA != headSHA {
+		t.Fatalf("expected prep.HeadSHA=%q, got %q", headSHA, prep.HeadSHA)
+	}
+	prepWorking, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Project:  project,
+		RepoRoot: repoDir,
+		Mode:     string(ReviewModeFull),
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview working tree: %v", err)
+	}
+	if prepWorking.ResolvedHead != "HEAD" || prepWorking.HeadSHA != headSHA {
+		t.Fatalf("expected working-tree ResolvedHead=HEAD HeadSHA=%q, got ResolvedHead=%q HeadSHA=%q", headSHA, prepWorking.ResolvedHead, prepWorking.HeadSHA)
+	}
 
 	cfg := config.Default()
 	cfg.Workspace.Root = wsRoot
@@ -601,5 +615,49 @@ func TestPrepareReview_DerivedWorkDirMatchesAuthorizeTaskSubmit(t *testing.T) {
 		DerivedWorkDir: prep.ReviewWorkDir,
 	}, security.ToolReviewCode); err == nil {
 		t.Fatal("expected PrepareReview worktree to be rejected for a different project")
+	}
+}
+
+func TestPrepareReviewHeadSHALocalOnlyNoOriginFallback(t *testing.T) {
+	wsRoot := t.TempDir()
+	remoteDir := filepath.Join(wsRoot, "remote")
+	localDir := filepath.Join(wsRoot, "local")
+	if err := os.MkdirAll(remoteDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(localDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, remoteDir, "init", "-b", "master")
+	runGitTest(t, remoteDir, "config", "user.email", "test@example.com")
+	runGitTest(t, remoteDir, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(remoteDir, "a.go"), []byte("package a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGitTest(t, remoteDir, "add", ".")
+	runGitTest(t, remoteDir, "commit", "-m", "remote init")
+
+	runGitTest(t, localDir, "init", "-b", "master")
+	runGitTest(t, localDir, "remote", "add", "origin", remoteDir)
+	runGitTest(t, localDir, "fetch", "origin", "master")
+	runGitTest(t, localDir, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/master")
+	// Swap origin URL to HTTPS so refs/remotes/origin/HEAD stays intact while passing git config validation.
+	runGitTest(t, localDir, "remote", "set-url", "origin", "https://example.com/acme/unborn.git")
+
+	eng, err := NewEngine(config.SubagentConfig{Enabled: true, ReviewEnabled: true, Runtime: "direct"}, wsRoot, nil)
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	prep, err := eng.PrepareReview(context.Background(), ReviewPrepareOptions{
+		Project:  "github.com/acme/unborn",
+		RepoRoot: localDir,
+		Mode:     string(ReviewModeFull),
+	})
+	if err != nil {
+		t.Fatalf("PrepareReview unborn HEAD: %v", err)
+	}
+	defer prep.Cleanup()
+	if prep.HeadSHA != "" {
+		t.Fatalf("expected empty HeadSHA for unborn local HEAD (no origin/HEAD fallback), got %q", prep.HeadSHA)
 	}
 }
