@@ -475,7 +475,7 @@ func TestWaitWithContextIgnoresConcurrentClosePinWhileWaitActive(t *testing.T) {
 	}
 }
 
-func TestWaitWithContextBoundedFallbackReleasesPinAndWaitActive(t *testing.T) {
+func TestWaitWithContextBoundedFallbackReleasesPinAndKeepsWaitInFlight(t *testing.T) {
 	if !probeLinuxPidfdUsable() {
 		t.Skip("pidfd not supported in this environment")
 	}
@@ -507,8 +507,17 @@ func TestWaitWithContextBoundedFallbackReleasesPinAndWaitActive(t *testing.T) {
 		_ = cmd.Wait()
 		t.Fatalf("expected guard.Pin(cmd) to succeed")
 	}
+	waiterDone := func() bool {
+		guard.mu.Lock()
+		defer guard.mu.Unlock()
+		return !guard.waitInFlight && guard.reaped
+	}
 	defer func() {
 		_ = cmd.Process.Kill()
+		deadline := time.Now().Add(2 * time.Second)
+		for !waiterDone() && time.Now().Before(deadline) {
+			time.Sleep(10 * time.Millisecond)
+		}
 	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
@@ -517,11 +526,42 @@ func TestWaitWithContextBoundedFallbackReleasesPinAndWaitActive(t *testing.T) {
 	if !timedOut || waitErr == nil || !strings.Contains(waitErr.Error(), "process group kill failed without safe leader fallback") {
 		t.Fatalf("expected bounded-fallback timeout error, got (err=%v, timedOut=%v)", waitErr, timedOut)
 	}
-	guard.ClosePin()
+
+	guard.mu.Lock()
+	inFlight := guard.waitInFlight
+	pinOwned := guard.pinOwnedByWaiter
+	guard.mu.Unlock()
+	if pinOwned {
+		t.Fatalf("expected pinOwnedByWaiter=false after bounded-fallback return")
+	}
+	if !inFlight {
+		t.Fatalf("expected waitInFlight=true while background cmd.Wait() is still blocked")
+	}
 	if guard.Pinned() {
 		t.Fatalf("expected guard pin released after bounded-fallback return")
 	}
+	// Concurrent Pin while cmd.Wait() is still blocked must fail closed without racing cmd.ProcessState.
+	if guard.Pin(cmd) {
+		t.Fatalf("expected Pin(cmd) to fail closed while background cmd.Wait() is still in flight")
+	}
+	guard.ClosePin()
+	if guard.Pinned() {
+		t.Fatalf("expected guard pin to remain released after ClosePin")
+	}
 	if got := countProcSelfPidfdsForPID(t, cmd.Process.Pid); got > baseline {
 		t.Fatalf("expected <= baseline (%d) pidfds after bounded-fallback return + ClosePin, got %d (leaked pidfd)", baseline, got)
+	}
+
+	// Terminate child and wait for the background waiter goroutine to exit before restoring hooks.
+	_ = cmd.Process.Kill()
+	deadline := time.Now().Add(2 * time.Second)
+	for !waiterDone() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !waiterDone() {
+		t.Fatalf("expected background waiter goroutine to clear waitInFlight and mark reaped after child exit")
+	}
+	if guard.Pin(cmd) {
+		t.Fatalf("expected Pin(cmd) to fail closed after reap")
 	}
 }

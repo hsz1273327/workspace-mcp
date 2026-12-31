@@ -91,21 +91,26 @@ type ReapGuard struct {
 	pinMu            sync.Mutex
 	mu               sync.Mutex
 	reaped           bool
-	waitActive       bool
+	//Why: Decouple waiter-in-flight state (waitInFlight) from waiter pin
+	// ownership (pinOwnedByWaiter): on WaitWithContext bounded-fallback return,
+	// ownedPin is closed and pinOwnedByWaiter is cleared to prevent pidfd leaks,
+	// while waitInFlight remains true until the background cmd.Wait() returns
+	// and calls MarkReaped() so concurrent Pin/acquirePinForWait stay fail-closed
+	// without racing on cmd.ProcessState or pinning a recycled PID.
+	waitInFlight     bool
+	pinOwnedByWaiter bool
 	owner            *os.Process
 	pin              *ProcessGroupPin
 	safePostReapKill atomic.Bool
-}
-
-func isLiveStartedCmd(cmd *exec.Cmd) bool {
-	return cmd != nil && cmd.Process != nil && cmd.Process.Pid > 0 && cmd.ProcessState == nil
 }
 
 // Pin opens a pidfd-backed ProcessGroupPin for cmd (when supported on this OS)
 // and attaches it to the guard for lifecycle tracking until ClosePin releases it.
 // DoIfNotReaped still strictly refuses raw -pid signaling once MarkReaped is called.
 func (g *ReapGuard) Pin(cmd *exec.Cmd) bool {
-	if g == nil || !isLiveStartedCmd(cmd) {
+	//Why: Avoid reading cmd.ProcessState before checking g.waitInFlight under
+	// lock, otherwise a concurrent Pin during cmd.Wait() triggers a data race.
+	if g == nil || cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		return false
 	}
 	g.pinMu.Lock()
@@ -114,17 +119,12 @@ func (g *ReapGuard) Pin(cmd *exec.Cmd) bool {
 	// BEFORE mutating guard state so calling Pin on a nil, unstarted, already-reaped,
 	// or second command can never clear reaped or re-open stale Cancel closures.
 	g.mu.Lock()
-	if g.reaped || (g.owner != nil && g.owner != cmd.Process) {
+	//Why: While WaitWithContext has a waiter in flight (waitInFlight), Pin must
+	// strictly fail closed without reading cmd.ProcessState or opening a sibling
+	// pidfd mid-wait.
+	if g.reaped || g.waitInFlight || (g.owner != nil && g.owner != cmd.Process) || cmd.ProcessState != nil {
 		g.mu.Unlock()
 		return false
-	}
-	//Why: Once WaitWithContext has taken ownership of this guard's pin (waitActive),
-	// Pin must never detach/close the in-flight waiter's ownedPin or open a sibling
-	// pidfd mid-wait; reuse the active matching pin if present.
-	if g.waitActive {
-		matched := g.pin.MatchesCmd(cmd)
-		g.mu.Unlock()
-		return matched
 	}
 	g.owner = cmd.Process
 	//Why: Detach and close any previously attached pin for this same cmd BEFORE
@@ -138,7 +138,7 @@ func (g *ReapGuard) Pin(cmd *exec.Cmd) bool {
 	pin := PinProcessGroup(cmd)
 	safe := hasHandle && (runtime.GOOS != "linux" || pin.Pinned())
 	g.mu.Lock()
-	if !g.reaped && g.owner == cmd.Process {
+	if !g.reaped && !g.waitInFlight && g.owner == cmd.Process {
 		g.pin = pin
 		g.safePostReapKill.Store(safe)
 		g.mu.Unlock()
@@ -166,7 +166,7 @@ func (g *ReapGuard) Pinned() bool {
 
 // ClosePin detaches and closes any active ProcessGroupPin under pinMu -> mu so
 // no concurrent DoIfNotReaped callback or Pin/WaitWithContext acquisition races
-// with closing the pidfd. While WaitWithContext owns the pin (waitActive),
+// with closing the pidfd. While WaitWithContext owns the pin (pinOwnedByWaiter),
 // ClosePin is a no-op and the waiter closes the pin before waitDone returns.
 func (g *ReapGuard) ClosePin() {
 	if g == nil {
@@ -175,10 +175,10 @@ func (g *ReapGuard) ClosePin() {
 	g.pinMu.Lock()
 	defer g.pinMu.Unlock()
 	g.mu.Lock()
-	//Why: While WaitWithContext owns this guard's pin (waitActive), a concurrent
+	//Why: While WaitWithContext owns this guard's pin (pinOwnedByWaiter), a concurrent
 	// ClosePin (for example from `if guard.Pin(cmd) { defer guard.ClosePin() }`)
 	// must not close the waiter's ownedPin mid-wait and break SIGKILL fallback.
-	if g.waitActive {
+	if g.pinOwnedByWaiter {
 		g.mu.Unlock()
 		return
 	}
@@ -276,7 +276,7 @@ func ConfigureManagedProcessGroup(cmd *exec.Cmd) {
 // (strict lock order pinMu -> mu) so concurrent Pin(cmd) and WaitWithContext
 // calls never overlap /proc/self/fd probes or overwrite each other's pidfd.
 func acquirePinForWait(cmd *exec.Cmd, callerGuard *ReapGuard) (*ReapGuard, *ProcessGroupPin, bool) {
-	if !isLiveStartedCmd(cmd) {
+	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 {
 		//Why: Never clear reaped or issue raw -pid signaling for an unstarted or
 		// already-reaped command; isolate onto a pre-reaped local guard.
 		return &ReapGuard{reaped: true}, nil, false
@@ -288,6 +288,12 @@ func acquirePinForWait(cmd *exec.Cmd, callerGuard *ReapGuard) (*ReapGuard, *Proc
 	defer callerGuard.pinMu.Unlock()
 
 	callerGuard.mu.Lock()
+	//Why: Check waitInFlight BEFORE reading cmd.ProcessState so a concurrent
+	// WaitWithContext on the same guard fails closed without racing cmd.Wait().
+	if callerGuard.waitInFlight || cmd.ProcessState != nil {
+		callerGuard.mu.Unlock()
+		return &ReapGuard{reaped: true}, nil, false
+	}
 	mismatchedOrReaped := callerGuard.reaped || (callerGuard.owner != nil && callerGuard.owner != cmd.Process)
 	existingPin := callerGuard.pin
 	existingSafe := callerGuard.safePostReapKill.Load()
@@ -306,11 +312,12 @@ func acquirePinForWait(cmd *exec.Cmd, callerGuard *ReapGuard) (*ReapGuard, *Proc
 		if callerGuard.owner == nil {
 			callerGuard.owner = cmd.Process
 		}
-		//Why: Claim waitActive inside the same mu critical section as the
-		// MatchesCmd check so a concurrent ClosePin cannot close existingPin
+		//Why: Claim waitInFlight and pinOwnedByWaiter inside the same mu critical
+		// section as MatchesCmd so a concurrent ClosePin cannot close existingPin
 		// between validation and waiter ownership claim.
 		if pinMatched {
-			callerGuard.waitActive = true
+			callerGuard.waitInFlight = true
+			callerGuard.pinOwnedByWaiter = true
 		}
 	}
 	callerGuard.mu.Unlock()
@@ -320,7 +327,8 @@ func acquirePinForWait(cmd *exec.Cmd, callerGuard *ReapGuard) (*ReapGuard, *Proc
 		localGuard := &ReapGuard{owner: cmd.Process}
 		if transferredPin {
 			localGuard.pin = existingPin
-			localGuard.waitActive = true
+			localGuard.waitInFlight = true
+			localGuard.pinOwnedByWaiter = true
 			localGuard.safePostReapKill.Store(existingSafe)
 			return localGuard, existingPin, existingSafe
 		}
@@ -339,12 +347,13 @@ func acquirePinForWait(cmd *exec.Cmd, callerGuard *ReapGuard) (*ReapGuard, *Proc
 
 	var ownedPin *ProcessGroupPin
 	activeGuard.mu.Lock()
-	activeGuard.waitActive = true
+	activeGuard.waitInFlight = true
 	if !activeGuard.reaped {
 		activeGuard.safePostReapKill.Store(safePostReapKill)
 		if pinned {
 			old := activeGuard.pin
 			activeGuard.pin = pin
+			activeGuard.pinOwnedByWaiter = true
 			activeGuard.mu.Unlock()
 			old.Close()
 			ownedPin = pin
@@ -394,11 +403,13 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		// terminate a live process instead of hanging indefinitely on <-waitDone.
 		err := cmd.Wait()
 		reaped.MarkReaped()
-		//Why: Detach and close only this waiter's ownedPin and clear waitActive
-		// BEFORE signaling waitDone so no concurrent Pin can disrupt an in-flight wait.
+		//Why: Detach and close only this waiter's ownedPin and clear both
+		// pinOwnedByWaiter and waitInFlight AFTER cmd.Wait() and MarkReaped()
+		// complete (before signaling waitDone) so no concurrent Pin can disrupt an in-flight wait.
 		reaped.closePinIfSame(ownedPin)
 		reaped.mu.Lock()
-		reaped.waitActive = false
+		reaped.pinOwnedByWaiter = false
+		reaped.waitInFlight = false
 		reaped.mu.Unlock()
 		waitDone <- err
 	}()
@@ -461,13 +472,15 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 					case waitErr = <-waitDone:
 						timer.Stop()
 					case <-timer.C:
-						//Why: WaitWithContext is returning early without waiting for waitDone;
-						// release ownedPin and clear waitActive now so a stuck cmd.Wait() cannot
-						// leak the pidfd or leave caller ClosePin() permanently disabled. The
-						// waiter goroutine's later closePinIfSame(ownedPin) is idempotent.
+						//Why: WaitWithContext is returning early without waiting for waitDone.
+						// All ownedPin.Signal attempts have finished, so detach/close ownedPin
+						// and clear pinOwnedByWaiter now to prevent leaking the pidfd if
+						// cmd.Wait() stays blocked. Deliberately keep waitInFlight=true so
+						// concurrent Pin/acquirePinForWait stay fail-closed until the waiter
+						// goroutine's cmd.Wait() actually returns and calls MarkReaped().
 						reaped.closePinIfSame(ownedPin)
 						reaped.mu.Lock()
-						reaped.waitActive = false
+						reaped.pinOwnedByWaiter = false
 						reaped.mu.Unlock()
 						waitErr = fmt.Errorf("procutil: process group kill failed without safe leader fallback: %w", unsafeKillErr)
 					}

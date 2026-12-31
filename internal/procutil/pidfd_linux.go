@@ -104,7 +104,8 @@ func procSelfHasPidfdForPID(pid int) bool {
 // lifecycle tracking. Note that a pidfd does NOT prevent the kernel from recycling
 // the numeric PID/PGID after cmd.Wait() reaps the child, so callers must never
 // rely on ProcessGroupPin to justify post-reap numeric PID/PGID signaling (see
-// ReapGuard.DoIfNotReaped). Close must be called only after cmd.Wait() returns.
+// ReapGuard.DoIfNotReaped). Close should be called after cmd.Wait() returns, or
+// after all pidfd signaling attempts have completed on a bounded-fallback exit.
 type ProcessGroupPin struct {
 	mu     sync.RWMutex
 	once   sync.Once
