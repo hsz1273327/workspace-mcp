@@ -164,13 +164,24 @@ func (g *ReapGuard) Pinned() bool {
 	return g.pin.Pinned()
 }
 
-// ClosePin detaches and closes any active ProcessGroupPin under g.mu so no
-// concurrent DoIfNotReaped callback can signal after the pidfd is closed.
+// ClosePin detaches and closes any active ProcessGroupPin under pinMu -> mu so
+// no concurrent DoIfNotReaped callback or Pin/WaitWithContext acquisition races
+// with closing the pidfd. While WaitWithContext owns the pin (waitActive),
+// ClosePin is a no-op and the waiter closes the pin before waitDone returns.
 func (g *ReapGuard) ClosePin() {
 	if g == nil {
 		return
 	}
+	g.pinMu.Lock()
+	defer g.pinMu.Unlock()
 	g.mu.Lock()
+	//Why: While WaitWithContext owns this guard's pin (waitActive), a concurrent
+	// ClosePin (for example from `if guard.Pin(cmd) { defer guard.ClosePin() }`)
+	// must not close the waiter's ownedPin mid-wait and break SIGKILL fallback.
+	if g.waitActive {
+		g.mu.Unlock()
+		return
+	}
 	pin := g.pin
 	g.pin = nil
 	g.mu.Unlock()
@@ -280,18 +291,27 @@ func acquirePinForWait(cmd *exec.Cmd, callerGuard *ReapGuard) (*ReapGuard, *Proc
 	mismatchedOrReaped := callerGuard.reaped || (callerGuard.owner != nil && callerGuard.owner != cmd.Process)
 	existingPin := callerGuard.pin
 	existingSafe := callerGuard.safePostReapKill.Load()
+	pinMatched := existingPin.MatchesCmd(cmd)
 	transferredPin := false
 	if mismatchedOrReaped {
 		//Why: If the caller already pinned THIS exact cmd and then called
-		// MarkReaped() before WaitWithContext, transfer ownership of that open
-		// pidfd pin to the isolated local guard instead of leaving it open in
-		// /proc/self/fd while re-probing ProcessKillSafeAfterReap.
-		if existingPin.MatchesCmd(cmd) {
+		// MarkReaped() before WaitWithContext, atomically detach and transfer
+		// ownership of that open pidfd pin to the isolated local guard instead
+		// of leaving it open in /proc/self/fd while re-probing.
+		if pinMatched {
 			callerGuard.pin = nil
 			transferredPin = true
 		}
-	} else if callerGuard.owner == nil {
-		callerGuard.owner = cmd.Process
+	} else {
+		if callerGuard.owner == nil {
+			callerGuard.owner = cmd.Process
+		}
+		//Why: Claim waitActive inside the same mu critical section as the
+		// MatchesCmd check so a concurrent ClosePin cannot close existingPin
+		// between validation and waiter ownership claim.
+		if pinMatched {
+			callerGuard.waitActive = true
+		}
 	}
 	callerGuard.mu.Unlock()
 
@@ -300,17 +320,12 @@ func acquirePinForWait(cmd *exec.Cmd, callerGuard *ReapGuard) (*ReapGuard, *Proc
 		localGuard := &ReapGuard{owner: cmd.Process}
 		if transferredPin {
 			localGuard.pin = existingPin
+			localGuard.waitActive = true
 			localGuard.safePostReapKill.Store(existingSafe)
-		} else {
-			existingPin = nil
-			existingSafe = false
+			return localGuard, existingPin, existingSafe
 		}
 		activeGuard = localGuard
-	}
-	if existingPin.MatchesCmd(cmd) {
-		activeGuard.mu.Lock()
-		activeGuard.waitActive = true
-		activeGuard.mu.Unlock()
+	} else if pinMatched {
 		return activeGuard, existingPin, existingSafe
 	}
 

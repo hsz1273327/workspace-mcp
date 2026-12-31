@@ -422,3 +422,55 @@ func TestWaitWithContextConcurrentWithPinNoAliasingOrLeak(t *testing.T) {
 		t.Fatalf("expected 0 pidfds for reaped PID %d after WaitWithContext + ClosePin, got %d (leaked pidfd)", cmd.Process.Pid, got)
 	}
 }
+
+func TestWaitWithContextIgnoresConcurrentClosePinWhileWaitActive(t *testing.T) {
+	if !probeLinuxPidfdUsable() {
+		t.Skip("pidfd not supported in this environment")
+	}
+	// Simulate Linux where Go lacks CLONE_PIDFD (safePostReapKill=false) and
+	// KillProcessGroup fails (no Setpgid), so cancellation relies strictly on
+	// ownedPin.Signal(SIGKILL).
+	origHandle := processHasKernelHandleFn
+	processHasKernelHandleFn = func(_ *exec.Cmd) bool { return false }
+	defer func() { processHasKernelHandleFn = origHandle }()
+
+	origWait := waitBeforeReapInWaitFn
+	waitEntered := make(chan struct{})
+	waitBeforeReapInWaitFn = func(c *exec.Cmd) bool {
+		close(waitEntered)
+		return origWait(c)
+	}
+	defer func() { waitBeforeReapInWaitFn = origWait }()
+
+	cmd := exec.Command("sleep", "5")
+	cmd.WaitDelay = 500 * time.Millisecond
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	guard := &ReapGuard{}
+	if !guard.Pin(cmd) {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("expected guard.Pin(cmd) to succeed")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	go func() {
+		<-waitEntered
+		// Concurrent ClosePin while WaitWithContext is in-flight must NOT close ownedPin.
+		guard.ClosePin()
+		cancel()
+	}()
+
+	waitErr, _ := WaitWithContext(ctx, cmd, guard, nil)
+	if waitErr == nil {
+		t.Fatalf("expected cancellation error")
+	}
+	if strings.Contains(waitErr.Error(), "process group kill failed without safe leader fallback") {
+		t.Fatalf("concurrent ClosePin broke ownedPin SIGKILL fallback: %v", waitErr)
+	}
+	if got := countProcSelfPidfdsForPID(t, cmd.Process.Pid); got != 0 {
+		t.Fatalf("expected 0 pidfds for reaped PID %d after WaitWithContext, got %d", cmd.Process.Pid, got)
+	}
+}
