@@ -392,7 +392,7 @@ auth:
   ```
 - **UID / GID 写入权限与任意非 root UID 兼容**：镜像默认**关闭** `GIT_SAFE_DIRECTORY_WILDCARD=false`（`git_workflow` 会按仓库注入受限 `safe.directory`，仅在确需放宽任意非 root UID 直接调用宿主机 `git` 时可通过 `--build-arg GIT_SAFE_DIRECTORY_WILDCARD=true` 显式开启）；若宿主机 `/srv/workspaces` 或挂载的 `.ssh` / `.config/gh` / `.config/tea` 属主为其他 UID/GID，可在 `docker-compose.example.yml` 中设置对应的 `user: "<uid>:<gid>"`（如 `user: "1000:1000"` 或 `user: "1001:1001"`）——容器启动脚本会自动检测 `id -u -n` 并在无特权（`no-new-privileges:true`）下通过 `libnss-wrapper` 生成临时 `/tmp` 账号映射，避免 `Command failed: id -u -n`。
 - **控制面与 DevContainer 交叉读写 UID 对齐**：控制面容器（默认 `1000:1000`）、宿主机工作区目录与项目 DevContainer 镜像的用户 UID/GID 建议保持对齐（通常统一使用 `1000:1000`，或在项目 `.devcontainer/devcontainer.json` 中开启 `"updateRemoteUserUID": true`）；若各侧非 root UID 不一致，控制面与 DevContainer 交叉修改或创建工作区文件时可能出现权限不足。
-- **同步超时与后台任务边界**：`run_bash` / `run_python` 默认同步超时为 `30s`、硬上限默认 `45s`（对齐主流 MCP 宿主单次 RPC 超时窗口，避免 `DEADLINE_EXCEEDED`）；对于预计超过 15–20s 的操作（如大仓库克隆、拉取、推送、依赖安装、首次 `.devcontainer` 冷启动预热或构建测试），请直接使用 `start_bg` 或 `git_workflow(action=clone|fetch|pull|push, background=true)`。
+- **同步超时与后台任务边界**：`run_bash` / `run_python` 默认同步超时为 `30s`、硬上限默认 `45s`（对齐主流 MCP 宿主单次 RPC 超时窗口，避免 `DEADLINE_EXCEEDED`）；当同步调用实际耗时达到慢调用阈值（默认 `>= 25s`，或 `max_sync_timeout` 的 60% 取较小值）或触发超时时，返回体会自动附带只读 `hint` 字段建议改用 `start_bg` + `bg_task(action="wait")`（常规快命令不附带该字段）。对于预计超过 15–20s 的操作（如大仓库克隆、拉取、推送、依赖安装、首次 `.devcontainer` 冷启动预热或构建测试），请直接使用 `start_bg` 或 `git_workflow(action=clone|fetch|pull|push, background=true)`。
 - **`direct` 与 `devcontainer` 隔离边界**：`direct` 模式下 `run_bash` 直接在控制面宿主机/容器内执行，依赖文件系统权限而非容器边界（可访问同级工作区目录）；需要强隔离的项目请配置 `.devcontainer/devcontainer.json`（`runtime.default_mode: "auto"` 会自动路由至独立 Dev Container）。
 
 ## 5. 宿主机原生部署（systemd）

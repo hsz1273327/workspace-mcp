@@ -68,6 +68,7 @@ type SyncResult struct {
 	TimedOut    bool         `json:"timed_out"`
 	RuntimeMode runtime.Mode `json:"runtime_mode"`
 	Warnings    []string     `json:"warnings,omitempty"`
+	Hint        string       `json:"hint,omitempty"`
 }
 
 // BGStatus describes the lifecycle state of a background task.
