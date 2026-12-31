@@ -19,12 +19,11 @@ func ApplyEnv(cfg *Config, lookup EnvLookup) error {
 	if cfg == nil {
 		return fmt.Errorf("config cannot be nil")
 	}
-	useProcessEnv := lookup == nil
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
 	steps := []func(*Config, EnvLookup) error{
-		func(_ *Config, l EnvLookup) error { return rejectRemovedSideloadEnvOverrides(l, useProcessEnv) },
+		rejectRemovedSideloadEnvOverrides,
 		applyServerWorkspaceEnvOverrides,
 		applyAssetsPreviewEnvOverrides,
 		applyAuthEnvOverrides,
@@ -67,21 +66,10 @@ var removedSideloadEnvKeys = []string{
 	"WORKSPACE_MCP_COMFYUI_ALLOW_PRIVATE_DNS",
 }
 
-func rejectRemovedSideloadEnvOverrides(lookup EnvLookup, scanProcessEnv bool) error {
+func rejectRemovedSideloadEnvOverrides(_ *Config, lookup EnvLookup) error {
 	for _, key := range removedSideloadEnvKeys {
 		if envTrimmed(lookup, key) != "" {
 			return fmt.Errorf(`environment variable %q is not supported; configure Blender/ComfyUI as external Streamable HTTP MCP servers under "sideload.mcp_servers" (see docs/deployment-and-resources.md)`, key)
-		}
-	}
-	if scanProcessEnv {
-		for _, entry := range os.Environ() {
-			key, val, ok := strings.Cut(entry, "=")
-			if !ok || strings.TrimSpace(val) == "" {
-				continue
-			}
-			if strings.HasPrefix(key, "WORKSPACE_MCP_BLENDER_") || strings.HasPrefix(key, "WORKSPACE_MCP_COMFYUI_") {
-				return fmt.Errorf(`environment variable %q is not supported; configure Blender/ComfyUI as external Streamable HTTP MCP servers under "sideload.mcp_servers" (see docs/deployment-and-resources.md)`, key)
-			}
 		}
 	}
 	return nil

@@ -314,4 +314,12 @@ func TestApplyEnvRejectsRemovedBlenderAndComfyUIEnvVars(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("production LoadBytes path", func(t *testing.T) {
+		t.Setenv("WORKSPACE_MCP_BLENDER_ENDPOINT", "http://127.0.0.1:8765")
+		_, err := LoadBytes([]byte("auth:\n  local_dev_bypass: true\nworkspace:\n  root: /tmp/ws\n"), "yaml")
+		if err == nil || !strings.Contains(err.Error(), "WORKSPACE_MCP_BLENDER_ENDPOINT") || !strings.Contains(err.Error(), "sideload.mcp_servers") {
+			t.Fatalf("expected LoadBytes migration error for WORKSPACE_MCP_BLENDER_ENDPOINT, got %v", err)
+		}
+	})
 }
