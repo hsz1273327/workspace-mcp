@@ -28,6 +28,7 @@ const (
 	maxCustomAPITimeout    = 5 * time.Minute
 	maxCustomAPIReqBytes   = 5 * 1024 * 1024
 	maxCustomAPIRespBytes  = 10 * 1024 * 1024
+	maxMCPServerTimeout    = 5 * time.Minute
 )
 
 func validateBlenderConfig(b BlenderConfig, exec ExecutionConfig, workspaceRoot string, assets AssetsConfig) error {
@@ -389,6 +390,125 @@ func validateEndpointSchemas(ep CustomAPIEndpointConfig, epPrefix string) error 
 		if err != nil {
 			return fmt.Errorf("%s.%s: %w", epPrefix, pair.name, err)
 		}
+	}
+	return nil
+}
+
+func validateMCPServers(servers []MCPServerConfig, srv ServerConfig) error {
+	seenNames := make(map[string]struct{}, len(servers))
+	seenPrefixes := make(map[string]struct{}, len(servers))
+	for idx, s := range servers {
+		prefix := fmt.Sprintf("sideload.mcp_servers[%d]", idx)
+		if err := toolmeta.ValidateToolName(s.Name); err != nil {
+			return fmt.Errorf("%s.name: %w", prefix, err)
+		}
+		if _, dup := seenNames[s.Name]; dup {
+			return fmt.Errorf("sideload.mcp_servers has duplicate name %q", s.Name)
+		}
+		seenNames[s.Name] = struct{}{}
+		prefix = fmt.Sprintf("sideload.mcp_servers[%q]", s.Name)
+
+		effPrefix := s.ToolPrefix
+		if effPrefix == "" {
+			effPrefix = s.Name
+		}
+		if err := validateMCPToolPrefix(effPrefix); err != nil {
+			return fmt.Errorf("%s.tool_prefix: %w", prefix, err)
+		}
+		if _, dup := seenPrefixes[effPrefix]; dup {
+			return fmt.Errorf("%s effective tool_prefix %q collides with another server", prefix, effPrefix)
+		}
+		seenPrefixes[effPrefix] = struct{}{}
+
+		//Why: Validate raw untrimmed URL so whitespace/CR/LF cannot bypass netguard checks.
+		if err := validateSingleLineNoNull(s.URL, prefix+".url"); err != nil {
+			return err
+		}
+		if strings.TrimSpace(s.URL) != s.URL {
+			return fmt.Errorf("%s.url %q: leading/trailing whitespace is forbidden", prefix, s.URL)
+		}
+		if _, err := netguard.ValidateSideloadBaseURL(s.URL, s.AllowPrivateDNS); err != nil {
+			return fmt.Errorf("%s.url: %w", prefix, err)
+		}
+		if s.Timeout.Duration <= 0 || s.Timeout.Duration > maxMCPServerTimeout {
+			return fmt.Errorf("%s.timeout must be in (0, %s]", prefix, maxMCPServerTimeout)
+		}
+		if srv.WriteTimeout.Duration > 0 && s.Timeout.Duration+time.Second > srv.WriteTimeout.Duration {
+			return fmt.Errorf("%s.timeout + 1s (%s) exceeds server.write_timeout (%s)",
+				prefix, s.Timeout.Duration+time.Second, srv.WriteTimeout.Duration)
+		}
+		if s.MaxConcurrent < 1 || s.MaxConcurrent > 32 {
+			return fmt.Errorf("%s.max_concurrent must be in [1, 32]", prefix)
+		}
+
+		normStatic, err := netguard.NormalizeHeaderMap(s.Headers, netguard.ValidateStaticHeaderName)
+		if err != nil {
+			return fmt.Errorf("%s.headers: %w", prefix, err)
+		}
+		for k, v := range normStatic {
+			if err := netguard.ValidateHeaderValue(v); err != nil {
+				return fmt.Errorf("%s.headers[%q]: %w", prefix, k, err)
+			}
+		}
+		normSecret, err := netguard.NormalizeHeaderMap(s.HeadersEnv, netguard.ValidateSecretHeaderName)
+		if err != nil {
+			return fmt.Errorf("%s.headers_env: %w", prefix, err)
+		}
+		for k, envName := range normSecret {
+			if err := validateEnvVarName(envName, fmt.Sprintf("%s.headers_env[%q]", prefix, k), true); err != nil {
+				return err
+			}
+			for sk := range normStatic {
+				if strings.EqualFold(sk, k) {
+					return fmt.Errorf("%s header %q cannot appear in both headers and headers_env", prefix, k)
+				}
+			}
+		}
+		if err := validateMCPToolList(s.AllowedTools, prefix+".allowed_tools"); err != nil {
+			return err
+		}
+		if err := validateMCPToolList(s.ReadOnlyTools, prefix+".read_only_tools"); err != nil {
+			return err
+		}
+		if len(s.AllowedTools) > 0 && len(s.ReadOnlyTools) > 0 {
+			allowSet := make(map[string]struct{}, len(s.AllowedTools))
+			for _, name := range s.AllowedTools {
+				allowSet[name] = struct{}{}
+			}
+			for _, ro := range s.ReadOnlyTools {
+				if _, ok := allowSet[ro]; !ok {
+					return fmt.Errorf("%s.read_only_tools entry %q must be present in allowed_tools when allowed_tools is non-empty", prefix, ro)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func validateMCPToolPrefix(p string) error {
+	if len(p) < 1 || len(p) > 32 || p[0] < 'a' || p[0] > 'z' {
+		return fmt.Errorf("invalid tool prefix %q: must match ^[a-z][a-z0-9_]{0,31}$", p)
+	}
+	for i := 1; i < len(p); i++ {
+		c := p[i]
+		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
+			continue
+		}
+		return fmt.Errorf("invalid tool prefix %q: must match ^[a-z][a-z0-9_]{0,31}$", p)
+	}
+	return nil
+}
+
+func validateMCPToolList(list []string, field string) error {
+	seen := make(map[string]struct{}, len(list))
+	for i, raw := range list {
+		if raw == "" || strings.TrimSpace(raw) != raw || strings.ContainsAny(raw, " \t\r\n\x00") {
+			return fmt.Errorf("%s[%d] %q must be a non-empty tool identifier without whitespace", field, i, raw)
+		}
+		if _, dup := seen[raw]; dup {
+			return fmt.Errorf("%s contains duplicate tool name %q", field, raw)
+		}
+		seen[raw] = struct{}{}
 	}
 	return nil
 }

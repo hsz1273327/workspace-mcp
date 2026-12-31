@@ -254,6 +254,11 @@ func (c *Config) SecretEnvNames() []string {
 			}
 		}
 	}
+	for _, srv := range c.Sideload.MCPServers {
+		for _, envName := range srv.HeadersEnv {
+			add(envName)
+		}
+	}
 
 	add(c.Notifications.Email.PasswordEnv)
 	add(c.Notifications.Webhook.BearerTokenEnv)
