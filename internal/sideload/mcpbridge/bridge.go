@@ -26,7 +26,7 @@ const (
 	maxListToolPages     = 100
 )
 
-// errExposedCollision marks invalid or colliding exposed tool names so Start always
+// errExposedCollision marks colliding exposed tool names so Start always
 // fails fast regardless of whether a server is marked required=false.
 var errExposedCollision = errors.New("exposed tool name collision")
 

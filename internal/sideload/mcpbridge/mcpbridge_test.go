@@ -2,6 +2,7 @@ package mcpbridge
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -597,4 +598,49 @@ func TestBridgeCloseContextDeadlineAndConcurrent(t *testing.T) {
 	if err := b.CloseContext(canceledCtx); err != nil {
 		t.Fatalf("expected nil from CloseContext after completed teardown, got %v", err)
 	}
+
+	t.Run("deadline_expired_on_stalled_delete", func(t *testing.T) {
+		delRelease := make(chan struct{})
+		var delOnce sync.Once
+		doDelRelease := func() { delOnce.Do(func() { close(delRelease) }) }
+		defer doDelRelease()
+
+		stallSrv := mcp.NewServer(&mcp.Implementation{Name: "stall-del-ctx", Version: "1.0.0"}, nil)
+		stallSrv.AddTool(&mcp.Tool{Name: "ping", InputSchema: map[string]any{"type": "object"}},
+			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{}, nil
+			})
+		mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return stallSrv }, nil)
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete {
+				select {
+				case <-delRelease:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			mcpHandler.ServeHTTP(w, r)
+		}))
+		t.Cleanup(func() {
+			doDelRelease()
+			ts.Close()
+		})
+
+		sb, _, err := Start(context.Background(), []ServerConfig{
+			{Name: "stall", Enabled: true, URL: ts.URL, Timeout: 2 * time.Second},
+		})
+		if err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+
+		shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+		defer cancel()
+		if err := sb.CloseContext(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded from CloseContext, got %v", err)
+		}
+		doDelRelease()
+		if err := sb.CloseContext(context.Background()); err != nil {
+			t.Fatalf("expected nil from follow-up CloseContext after teardown, got %v", err)
+		}
+	})
 }
