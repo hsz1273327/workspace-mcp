@@ -105,11 +105,12 @@ type Bridge struct {
 	moduleCtx    context.Context
 	cancelModule context.CancelFunc
 
-	mu        sync.Mutex
-	stopping  bool
-	closeOnce sync.Once
-	closeErr  error
-	inFlight  sync.WaitGroup
+	mu           sync.Mutex
+	stopping     bool
+	closeStarted bool
+	closeDone    chan struct{}
+	closeErr     error
+	inFlight     sync.WaitGroup
 
 	servers  map[string]*serverConn
 	tools    []DiscoveredTool
@@ -461,7 +462,8 @@ func (b *Bridge) Close() error {
 }
 
 // CloseContext stops accepting calls, cancels active calls, and waits for in-flight
-// calls and downstream ClientSession closes up to ctx's deadline.
+// calls and downstream ClientSession closes up to ctx's deadline using single-leader
+// teardown so repeated/concurrent callers never leak goroutines or race on closeErr.
 func (b *Bridge) CloseContext(ctx context.Context) error {
 	if b == nil {
 		return nil
@@ -469,13 +471,24 @@ func (b *Bridge) CloseContext(ctx context.Context) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	b.StopAccepting()
+
+	//Why: Single-leader election guarantees closeErr is written strictly before close(done)
+	// and never read until <-done succeeds, eliminating data races and duplicate teardown goroutines.
+	b.mu.Lock()
+	b.stopping = true
+	if b.closeDone == nil {
+		b.closeDone = make(chan struct{})
+	}
+	done := b.closeDone
+	isLeader := !b.closeStarted
+	b.closeStarted = true
+	b.mu.Unlock()
+
 	b.CancelActive()
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		b.closeOnce.Do(func() {
+	if isLeader {
+		go func() {
+			defer close(done)
 			b.inFlight.Wait()
 
 			var wg sync.WaitGroup
@@ -498,13 +511,24 @@ func (b *Bridge) CloseContext(ctx context.Context) error {
 			}
 			wg.Wait()
 			b.closeErr = errors.Join(errs...)
-		})
-	}()
+		}()
+	}
+
+	select {
+	case <-done:
+		return b.closeErr
+	default:
+	}
 
 	select {
 	case <-done:
 		return b.closeErr
 	case <-ctx.Done():
-		return errors.Join(b.closeErr, ctx.Err())
+		select {
+		case <-done:
+			return b.closeErr
+		default:
+			return ctx.Err()
+		}
 	}
 }

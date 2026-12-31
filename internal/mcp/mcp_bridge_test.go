@@ -423,3 +423,81 @@ func TestMCPBridgeSyncBudgetExhaustion(t *testing.T) {
 		t.Fatalf("expected %s in error payload, got %q", errcode.QueueFull, text)
 	}
 }
+
+func TestMCPBridgePerServerConcurrencyQueueFull(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	downstream := newMockDownstreamMCP(t, []*sdkmcp.Tool{
+		{Name: "slow", Description: "Blocks until released", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}, func(ctx context.Context, _ *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "done"}}}, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	})
+
+	cfg := config.Default()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Sideload.MCPServers = []config.MCPServerConfig{
+		{
+			Name:          "sat",
+			URL:           downstream.URL,
+			ToolPrefix:    "sat",
+			Required:      true,
+			ReadOnlyTools: []string{"slow"},
+			Timeout:       config.Duration{Duration: 5 * time.Second},
+			MaxConcurrent: 1,
+		},
+	}
+
+	deps := newTestDepsBase(t, cfg, 4)
+	rt, err := NewHTTPRuntime(deps)
+	if err != nil {
+		t.Fatalf("NewHTTPRuntime: %v", err)
+	}
+	defer func() {
+		close(release)
+		_ = rt.Close(context.Background())
+	}()
+
+	firstDone := make(chan *httptest.ResponseRecorder, 1)
+	go func() {
+		firstDone <- postMCPJSONRPC(t, rt.Handler, map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": "sat_slow", "arguments": map[string]any{}},
+		})
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("first call did not reach downstream in time")
+	}
+
+	secondRec := postMCPJSONRPC(t, rt.Handler, map[string]any{
+		"jsonrpc": "2.0",
+		"id":      2,
+		"method":  "tools/call",
+		"params":  map[string]any{"name": "sat_slow", "arguments": map[string]any{}},
+	})
+	if secondRec.Code != http.StatusOK {
+		t.Fatalf("second call HTTP %d: %s", secondRec.Code, secondRec.Body.String())
+	}
+	secondResp := parseMCPResultJSON(t, secondRec.Body.Bytes())
+	secondRes := secondResp["result"].(map[string]any)
+	if secondRes["isError"] != true {
+		t.Fatalf("expected isError=true for saturated per-server sem, got %v", secondRes)
+	}
+	secondText := secondRes["content"].([]any)[0].(map[string]any)["text"].(string)
+	if !strings.Contains(secondText, string(errcode.QueueFull)) {
+		t.Fatalf("expected %s for saturated per-server sem, got %q", errcode.QueueFull, secondText)
+	}
+}

@@ -524,3 +524,77 @@ func TestBridgeConcurrentCloseWaitsForCompletion(t *testing.T) {
 		t.Fatalf("expected identical close errors across concurrent callers, got %v", errs)
 	}
 }
+
+func TestBridgeCloseContextDeadlineAndConcurrent(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var relOnce sync.Once
+	doRelease := func() { relOnce.Do(func() { close(release) }) }
+	defer doRelease()
+
+	msrv := mcp.NewServer(&mcp.Implementation{Name: "hold-srv", Version: "1.0.0"}, nil)
+	msrv.AddTool(&mcp.Tool{
+		Name:        "hold",
+		Description: "hold",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return msrv }, &mcp.StreamableHTTPOptions{Stateless: true})
+	srv := httptest.NewServer(handler)
+	t.Cleanup(func() {
+		doRelease()
+		srv.Close()
+	})
+
+	b, _, err := Start(context.Background(), []ServerConfig{
+		{Name: "slow", Enabled: true, URL: srv.URL, Required: true, Timeout: 5 * time.Second, MaxConcurrent: 2},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	callDone := make(chan struct{})
+	go func() {
+		defer close(callDone)
+		_, _ = b.CallTool(context.Background(), "slow", "hold", map[string]any{})
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CallTool did not start")
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 5)
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			errs <- b.CloseContext(ctx)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for cerr := range errs {
+		if cerr != nil {
+			t.Fatalf("concurrent CloseContext returned unexpected error: %v", cerr)
+		}
+	}
+	<-callDone
+	doRelease()
+
+	// Calling CloseContext after teardown completes must return nil immediately even with a canceled ctx.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := b.CloseContext(canceledCtx); err != nil {
+		t.Fatalf("expected nil from CloseContext after completed teardown, got %v", err)
+	}
+}
