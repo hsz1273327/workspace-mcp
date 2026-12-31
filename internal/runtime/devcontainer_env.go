@@ -153,11 +153,15 @@ func isAllowedDevContainerEnv(upperName string) bool {
 	if upperName == "DOCKER_AUTH_CONFIG" {
 		return false
 	}
+	//Why: Preserve container-entrypoint NSS wrapper and cgroup Node.js tuning
+	// variables for host-owned devcontainer/docker child processes without
+	// adding them to isAllowedLocalEnvRef (repo devcontainer.json cannot read them).
 	switch upperName {
 	case "PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TEMP", "TMP",
 		"LANG", "LANGUAGE", "TZ", "NO_COLOR", "FORCE_COLOR", "CI",
 		"DOCKER_HOST", "DOCKER_CERT_PATH", "DOCKER_TLS_VERIFY", "DOCKER_CONFIG",
 		"DOCKER_BUILDKIT", "COMPOSE_DOCKER_CLI_BUILD",
+		"LD_PRELOAD", "NSS_WRAPPER_PASSWD", "NSS_WRAPPER_GROUP", "NODE_OPTIONS", "UV_THREADPOOL_SIZE",
 		"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY", "FTP_PROXY":
 		return true
 	}

@@ -7,6 +7,7 @@ import (
 	"sort"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/safefs"
 )
@@ -238,8 +239,15 @@ func isSafeDesignDocName(name string) bool {
 	if len(name) == 0 || len(name) > MaxDesignDocNameLen {
 		return false
 	}
+	if !utf8.ValidString(name) {
+		return false
+	}
+	//Why: Restrict design doc filenames injected into agent prompts to graphic,
+	// non-format, non-line-separator runes and reject commas/quotes so repository
+	// filenames cannot spoof list boundaries or inject prompt instructions.
 	for _, r := range name {
-		if unicode.IsControl(r) {
+		if !unicode.IsGraphic(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) ||
+			r == ',' || r == '"' || r == '\'' || r == '`' || r == '\n' || r == '\r' {
 			return false
 		}
 	}
@@ -298,12 +306,20 @@ func DiscoverDesignDocs(repoRoot string) ([]string, int) {
 	//Why: Stream all directory entries in bounded chunks while keeping only the
 	// lexicographically smallest MaxDesignDocs names in memory so large dirs
 	// remain deterministic, report exact totals, and use O(MaxDesignDocs) RAM.
+	//Why: Cap total scanned entries so an adversarial docs/design directory cannot
+	// stall synchronous branch operations while holding the repo write lock.
 	const readChunkSize = 64
+	const maxScanEntries = 2048
 	top := make([]string, 0, MaxDesignDocs)
 	total := 0
-	for {
+	scanned := 0
+	for scanned < maxScanEntries {
 		entries, readErr := dir.ReadDir(readChunkSize)
 		for _, entry := range entries {
+			scanned++
+			if scanned > maxScanEntries {
+				break
+			}
 			name := entry.Name()
 			if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
 				continue

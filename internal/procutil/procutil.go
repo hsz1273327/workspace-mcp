@@ -253,11 +253,13 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		safePostReapKill = hasHandle && (runtime.GOOS != "linux" || pinned)
 		reaped.safePostReapKill.Store(safePostReapKill)
 	}
-	defer reaped.ClosePin()
 	var leaderExited atomic.Bool
 	waitDone := make(chan error, 1)
 	waitBeforeReapFn := waitBeforeReapInWaitFn
 	go func() {
+		//Why: Always close the pidfd pin inside the waiter goroutine AFTER cmd.Wait()
+		// returns so bounded fallback returns never close the pin while cmd is still live.
+		defer reaped.ClosePin()
 		//Why: Always run WaitBeforeReap before cmd.Wait() (even when pidfd_open
 		// succeeded), because Linux pidfd does not reserve numeric PID/PGID after reap.
 		// Quiescing lingering same-PGID descendants while the leader is still an
@@ -425,10 +427,13 @@ func OutputWithContext(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	if cmd.Stdout != nil {
 		return nil, errors.New("exec: Stdout already set")
 	}
-	var stdout bytes.Buffer
-	cmd.Stdout = &stdout
+	//Why: Use a mutex-protected buffer for stdout/stderr snapshots so even if
+	// WaitWithContext returns via the bounded fallback path while cmd.Wait() is
+	// still draining pipes, reading the snapshot never races under -race.
+	stdout := &lockedBuffer{}
+	cmd.Stdout = stdout
 	captureStderr := cmd.Stderr == nil
-	stderr := &prefixSuffixSaver{N: defaultOutputStderrCap}
+	stderr := &lockedPrefixSuffixSaver{inner: prefixSuffixSaver{N: defaultOutputStderrCap}}
 	if captureStderr {
 		cmd.Stderr = stderr
 	}
@@ -440,6 +445,40 @@ func OutputWithContext(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 		}
 	}
 	return stdout.Bytes(), err
+}
+
+type lockedBuffer struct {
+	mu  sync.Mutex
+	buf bytes.Buffer
+}
+
+func (b *lockedBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.buf.Write(p)
+}
+
+func (b *lockedBuffer) Bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buf.Bytes())
+}
+
+type lockedPrefixSuffixSaver struct {
+	mu    sync.Mutex
+	inner prefixSuffixSaver
+}
+
+func (s *lockedPrefixSuffixSaver) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.inner.Write(p)
+}
+
+func (s *lockedPrefixSuffixSaver) Bytes() []byte {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return bytes.Clone(s.inner.Bytes())
 }
 
 // prefixSuffixSaver is an io.Writer that retains the first N bytes and the last

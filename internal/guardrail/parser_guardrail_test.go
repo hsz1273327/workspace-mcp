@@ -439,32 +439,70 @@ func checkSubprocessImportBoundary(fset *token.FileSet, file *ast.File, slashPat
 			Msg:  fmt.Sprintf("import %q is outside reviewedSubprocessImportAllowlist (local //Why: comments cannot bypass this rule)", pkgPath),
 		})
 	}
-	if !imports.allPaths["os"] {
+	//Why: Also reject direct syscall/unix spawn primitives (Exec/ForkExec/StartProcess)
+	// even in files allowlisted at import level for syscall/unix, except for the
+	// explicitly reviewed Landlock re-exec helper.
+	restrictedSpawnSymbols := map[string]map[string]bool{
+		"os":                        {"StartProcess": true},
+		"syscall":                   {"Exec": true, "ForkExec": true, "StartProcess": true},
+		"golang.org/x/sys/unix":     {"Exec": true, "ForkExec": true},
+	}
+	allowedSyscallSpawn := map[allowKey]bool{
+		{File: "internal/security/landlock_linux.go", Func: "MaybeRunLandlockHelper"}: true,
+	}
+	hasAnySpawnImport := imports.allPaths["os"] || imports.allPaths["syscall"] || imports.allPaths["golang.org/x/sys/unix"]
+	if !hasAnySpawnImport {
 		return
 	}
-	ast.Inspect(file, func(n ast.Node) bool {
-		var hitPos token.Pos
-		switch node := n.(type) {
-		case *ast.SelectorExpr:
-			if id, ok := node.X.(*ast.Ident); ok && imports.aliasToPath[id.Name] == "os" && node.Sel.Name == "StartProcess" {
-				hitPos = node.Pos()
+	checkNode := func(root ast.Node, funcName string) {
+		ast.Inspect(root, func(n ast.Node) bool {
+			var hitPos token.Pos
+			var hitPkg, hitSym string
+			switch node := n.(type) {
+			case *ast.SelectorExpr:
+				if id, ok := node.X.(*ast.Ident); ok {
+					pkg := imports.aliasToPath[id.Name]
+					if restrictedSpawnSymbols[pkg][node.Sel.Name] {
+						hitPos = node.Pos()
+						hitPkg = pkg
+						hitSym = node.Sel.Name
+					}
+				}
+			case *ast.Ident:
+				for pkg, syms := range restrictedSpawnSymbols {
+					if imports.dotPaths[pkg] && syms[node.Name] {
+						hitPos = node.Pos()
+						hitPkg = pkg
+						hitSym = node.Name
+						break
+					}
+				}
 			}
-		case *ast.Ident:
-			if imports.dotPaths["os"] && node.Name == "StartProcess" {
-				hitPos = node.Pos()
+			if hitPos.IsValid() {
+				if hitPkg == "syscall" && hitSym == "Exec" && allowedSyscallSpawn[allowKey{File: slashPath, Func: funcName}] {
+					return true
+				}
+				res.violations = append(res.violations, violation{
+					Rule: ruleUnallowlistedExecCommand,
+					File: slashPath,
+					Line: fset.Position(hitPos).Line,
+					Func: funcName,
+					Msg:  fmt.Sprintf("%s.%s is forbidden outside reviewedSubprocessImportAllowlist (local //Why: comments cannot bypass this rule)", hitPkg, hitSym),
+				})
 			}
+			return true
+		})
+	}
+	for _, decl := range file.Decls {
+		switch d := decl.(type) {
+		case *ast.FuncDecl:
+			if d.Body != nil {
+				checkNode(d.Body, d.Name.Name)
+			}
+		default:
+			checkNode(d, pkgInitScope)
 		}
-		if hitPos.IsValid() {
-			res.violations = append(res.violations, violation{
-				Rule: ruleUnallowlistedExecCommand,
-				File: slashPath,
-				Line: fset.Position(hitPos).Line,
-				Func: pkgInitScope,
-				Msg:  "os.StartProcess is forbidden outside reviewedSubprocessImportAllowlist (local //Why: comments cannot bypass this rule)",
-			})
-		}
-		return true
-	})
+	}
 }
 
 // Rule 1B: Default-deny allowlist on banned git plumbing subcommand literals.

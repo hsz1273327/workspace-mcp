@@ -69,10 +69,10 @@ func ValidatePathParam(val string) error {
 	if hasControlOrSpace(val) {
 		return fmt.Errorf("netguard: path parameter contains control characters or whitespace")
 	}
-	if strings.ContainsAny(val, "%/\\?#") {
-		return fmt.Errorf("netguard: path parameter must not contain percent, path separators, query, or fragment")
+	if strings.ContainsAny(val, "%/\\?#;") {
+		return fmt.Errorf("netguard: path parameter must not contain percent, path separators, matrix delimiter, query, or fragment")
 	}
-	if val == "." || val == ".." {
+	if isDotTraversalSegment(val) {
 		return fmt.Errorf("netguard: path parameter must not be dot traversal segment")
 	}
 	return nil
@@ -343,11 +343,27 @@ func validateRawSegments(p string) error {
 		return fmt.Errorf("netguard: path must not contain empty segments (//)")
 	}
 	for _, seg := range strings.Split(p, "/") {
-		if seg == "." || seg == ".." {
+		if isDotTraversalSegment(seg) {
 			return fmt.Errorf("netguard: path must not contain dot traversal segment %q", seg)
 		}
 	}
 	return nil
+}
+
+// isDotTraversalSegment reports whether seg normalizes to "." or ".." after
+// stripping upstream matrix-parameter suffixes (Tomcat/Spring `;...`) and
+// trailing spaces/dots (IIS/Windows).
+func isDotTraversalSegment(seg string) bool {
+	if semi := strings.IndexByte(seg, ';'); semi >= 0 {
+		seg = seg[:semi]
+	}
+	//Why: Reject ".", "..", and segments that normalize to dots after stripping
+	// matrix params (Tomcat/Spring `;...`) or trailing spaces/dots (IIS/Windows).
+	trimmed := strings.TrimRight(seg, " ")
+	if trimmed == "." || trimmed == ".." {
+		return true
+	}
+	return len(trimmed) > 0 && strings.Trim(trimmed, ".") == ""
 }
 
 func expandPathParams(tmpl string, params map[string]string) (string, error) {

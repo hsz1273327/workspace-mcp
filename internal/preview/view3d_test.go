@@ -18,11 +18,12 @@ func makeValidASCIISTL() []byte {
 }
 
 func makeValidGLB() []byte {
-	jsonChunk := []byte(`{"asset":{"version":"2.0"}}`)
+	jsonChunk := []byte(`{"asset":{"version":"2.0"},"buffers":[{"byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`)
 	for len(jsonChunk)%4 != 0 {
 		jsonChunk = append(jsonChunk, ' ')
 	}
-	total := 12 + 8 + len(jsonChunk)
+	binChunk := make([]byte, 36)
+	total := 12 + 8 + len(jsonChunk) + 8 + len(binChunk)
 	buf := make([]byte, total)
 	binary.LittleEndian.PutUint32(buf[0:4], 0x46546C67)
 	binary.LittleEndian.PutUint32(buf[4:8], 2)
@@ -30,6 +31,10 @@ func makeValidGLB() []byte {
 	binary.LittleEndian.PutUint32(buf[12:16], uint32(len(jsonChunk)))
 	binary.LittleEndian.PutUint32(buf[16:20], 0x4E4F534A)
 	copy(buf[20:], jsonChunk)
+	binOff := 20 + len(jsonChunk)
+	binary.LittleEndian.PutUint32(buf[binOff:binOff+4], uint32(len(binChunk)))
+	binary.LittleEndian.PutUint32(buf[binOff+4:binOff+8], 0x004E4942)
+	copy(buf[binOff+8:], binChunk)
 	return buf
 }
 
@@ -62,7 +67,8 @@ func TestView3DMIMEDetectionAndViewerURLGating(t *testing.T) {
 		wantViewerURL bool
 	}{
 		{"glb", "mesh.glb", makeValidGLB(), model3d.MIMEGLB, true},
-		{"gltf_embedded", "mesh.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream;base64,AAAA","byteLength":3}]}`), model3d.MIMEGLTF, true},
+		{"gltf_embedded", "mesh.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","byteLength":36}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`), model3d.MIMEGLTF, true},
+		{"gltf_zero_tri", "empty.gltf", []byte(`{"asset":{"version":"2.0"},"buffers":[{"uri":"data:application/octet-stream;base64,AAAA","byteLength":3}]}`), model3d.MIMEGLTF, false},
 		{"stl_ascii", "part.stl", makeValidASCIISTL(), model3d.MIMESTL, true},
 		{"obj_clean", "cube.obj", []byte("v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n"), model3d.MIMEOBJ, true},
 		{"blend_download_only", "scene.blend", []byte("BLENDER-v305"), model3d.MIMEBlend, false},

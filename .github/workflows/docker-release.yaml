@@ -4,6 +4,10 @@ on:
   release:
     types: [published]
 
+concurrency:
+  group: docker-release
+  cancel-in-progress: false
+
 permissions:
   contents: read
   packages: write
@@ -33,15 +37,22 @@ jobs:
         id: meta
         env:
           TAG: ${{ github.event.release.tag_name }}
+          IS_PRERELEASE: ${{ github.event.release.prerelease }}
           REPO: ${{ github.repository }}
           DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOK: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           REPO_LOWER="$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
-          TAGS="ghcr.io/${REPO_LOWER}:${TAG},ghcr.io/${REPO_LOWER}:latest"
+          TAGS="ghcr.io/${REPO_LOWER}:${TAG}"
+          if [ "$IS_PRERELEASE" != "true" ]; then
+            TAGS="${TAGS},ghcr.io/${REPO_LOWER}:latest"
+          fi
           if [ -n "$DOCKERHUB_USER" ] && [ -n "$DOCKERHUB_TOK" ]; then
             USER_LOWER="$(echo "$DOCKERHUB_USER" | tr '[:upper:]' '[:lower:]')"
-            TAGS="${TAGS},docker.io/${USER_LOWER}/workspace-mcp:${TAG},docker.io/${USER_LOWER}/workspace-mcp:latest"
+            TAGS="${TAGS},docker.io/${USER_LOWER}/workspace-mcp:${TAG}"
+            if [ "$IS_PRERELEASE" != "true" ]; then
+              TAGS="${TAGS},docker.io/${USER_LOWER}/workspace-mcp:latest"
+            fi
             echo "has_dockerhub=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_dockerhub=false" >> "$GITHUB_OUTPUT"

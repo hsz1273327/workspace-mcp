@@ -37,7 +37,7 @@ type gltfDocument struct {
 		URI string `json:"uri"`
 	} `json:"images"`
 	Accessors []struct {
-		BufferView    *int   `json:"bufferView"`
+		BufferView    optionalInt `json:"bufferView"`
 		ByteOffset    int    `json:"byteOffset"`
 		ComponentType int    `json:"componentType"`
 		Type          string `json:"type"`
@@ -281,13 +281,39 @@ func validateGLTFViewerCaps(doc *gltfDocument, actualBufLens []int64) error {
 				return err
 			}
 		}
-		return nil
-	}
-	for i := range doc.Meshes {
-		if err := countMeshTris(i); err != nil {
-			return err
+	} else {
+		for i := range doc.Meshes {
+			if err := countMeshTris(i); err != nil {
+				return err
+			}
 		}
 	}
+	//Why: Match viewer3d_parsers.js which throws "glTF/GLB contains no triangle primitives"
+	// when totalTris == 0, so viewer_url is only issued for renderable geometry.
+	if totalTris == 0 {
+		return errors.New("glTF/GLB contains no triangle primitives")
+	}
+	return nil
+}
+
+type optionalInt struct {
+	Present bool
+	IsNull  bool
+	Value   int
+}
+
+func (o *optionalInt) UnmarshalJSON(data []byte) error {
+	o.Present = true
+	trimmed := strings.TrimSpace(string(data))
+	if trimmed == "null" {
+		o.IsNull = true
+		return nil
+	}
+	var v int
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	o.Value = v
 	return nil
 }
 
@@ -296,10 +322,15 @@ func gltfAccessorReadableLen(doc *gltfDocument, actualBufLens []int64, idx int) 
 		return 0, false, nil
 	}
 	acc := doc.Accessors[idx]
-	if acc.BufferView == nil {
+	//Why: Match viewer3d_parsers.js where absent bufferView (undefined) is skipped
+	// while explicit JSON null throws "glTF accessor references missing bufferView".
+	if !acc.BufferView.Present {
 		return 0, false, nil
 	}
-	bvIdx := *acc.BufferView
+	if acc.BufferView.IsNull {
+		return 0, false, fmt.Errorf("glTF accessor[%d] references null bufferView", idx)
+	}
+	bvIdx := acc.BufferView.Value
 	if bvIdx < 0 || bvIdx >= len(doc.BufferViews) {
 		return 0, false, fmt.Errorf("glTF accessor[%d] references missing bufferView %d", idx, bvIdx)
 	}

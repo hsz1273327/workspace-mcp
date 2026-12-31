@@ -44,9 +44,80 @@ func RenameNoOverwrite(src, dst string) error {
 
 // RenameNoOverwriteInRoot atomically links srcName -> dstName and removes
 // srcName inside an fd-pinned os.Root, eliminating directory symlink-swap TOCTOU.
+func splitParentLeaf(rel string) (string, string, error) {
+	slashed := filepath.ToSlash(rel)
+	segs, err := ParseSafeRelSegments(slashed, false)
+	if err != nil {
+		return "", "", err
+	}
+	if len(segs) == 1 {
+		return "", segs[0], nil
+	}
+	return strings.Join(segs[:len(segs)-1], "/"), segs[len(segs)-1], nil
+}
+
+func pinRelativeParent(dir *os.Root, parentRel string) (*os.Root, bool, error) {
+	if parentRel == "" {
+		return dir, false, nil
+	}
+	sub, err := OpenPinnedSubdirNoCreate(dir, parentRel)
+	if err != nil {
+		return nil, false, err
+	}
+	return sub, true, nil
+}
+
 func RenameNoOverwriteInRoot(dir *os.Root, srcName, dstName string) error {
 	if dir == nil {
 		return fmt.Errorf("safefs: pinned root must not be nil")
+	}
+	//Why: os.Root.Link/Remove resolve in-root symlinks on multi-segment paths.
+	// Pin both source and destination parent directories segment-by-segment so
+	// intermediate symlink swaps are rejected, Remove only uses single leaf names,
+	// and cross-dir links verify the linked leaf inode inside the pinned dst parent.
+	srcDir, srcLeaf, err := splitParentLeaf(srcName)
+	if err != nil {
+		return fmt.Errorf("safefs: invalid staged path %q: %w", srcName, err)
+	}
+	dstDir, dstLeaf, err := splitParentLeaf(dstName)
+	if err != nil {
+		return fmt.Errorf("safefs: invalid destination path %q: %w", dstName, err)
+	}
+	srcParent, closeSrc, err := pinRelativeParent(dir, srcDir)
+	if err != nil {
+		return fmt.Errorf("safefs: pin source parent %q: %w", srcDir, err)
+	}
+	if closeSrc {
+		defer func() { _ = srcParent.Close() }()
+	}
+	srcInfo, err := srcParent.Lstat(srcLeaf)
+	if err != nil {
+		return fmt.Errorf("safefs: lstat staged %q: %w", srcName, err)
+	}
+	if srcInfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: staged source %q is a symlink", ErrDestinationCollision, srcName)
+	}
+	if srcDir == dstDir {
+		if err := srcParent.Link(srcLeaf, dstLeaf); err != nil {
+			if errors.Is(err, os.ErrExist) {
+				return fmt.Errorf("%w: %s", ErrAlreadyExists, dstName)
+			}
+			return fmt.Errorf("safefs: link %q -> %q: %w", srcName, dstName, err)
+		}
+		if err := srcParent.Remove(srcLeaf); err != nil {
+			if cleanupErr := srcParent.Remove(dstLeaf); cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {
+				return fmt.Errorf("%w (%s): remove staged %q failed (%v); rollback remove failed (%v)", ErrResidualDestination, dstName, srcName, err, cleanupErr)
+			}
+			return fmt.Errorf("safefs: remove staged %q: %w", srcName, err)
+		}
+		return nil
+	}
+	dstParent, closeDst, err := pinRelativeParent(dir, dstDir)
+	if err != nil {
+		return fmt.Errorf("safefs: pin destination parent %q: %w", dstDir, err)
+	}
+	if closeDst {
+		defer func() { _ = dstParent.Close() }()
 	}
 	if err := dir.Link(srcName, dstName); err != nil {
 		if errors.Is(err, os.ErrExist) {
@@ -54,8 +125,12 @@ func RenameNoOverwriteInRoot(dir *os.Root, srcName, dstName string) error {
 		}
 		return fmt.Errorf("safefs: link %q -> %q: %w", srcName, dstName, err)
 	}
-	if err := dir.Remove(srcName); err != nil {
-		if cleanupErr := dir.Remove(dstName); cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {
+	dstInfo, statErr := dstParent.Lstat(dstLeaf)
+	if statErr != nil || !os.SameFile(srcInfo, dstInfo) {
+		return fmt.Errorf("%w: destination %q did not resolve inside pinned parent after link", ErrDestinationCollision, dstName)
+	}
+	if err := srcParent.Remove(srcLeaf); err != nil {
+		if cleanupErr := dstParent.Remove(dstLeaf); cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {
 			return fmt.Errorf("%w (%s): remove staged %q failed (%v); rollback remove failed (%v)", ErrResidualDestination, dstName, srcName, err, cleanupErr)
 		}
 		return fmt.Errorf("safefs: remove staged %q: %w", srcName, err)
@@ -66,13 +141,23 @@ func RenameNoOverwriteInRoot(dir *os.Root, srcName, dstName string) error {
 // OpenPinnedRoot resolves destRoot once via CanonicalDirRoot and pins the
 // resulting canonical directory with segment-by-segment inode verification.
 func OpenPinnedRoot(destRoot string) (*os.Root, string, error) {
-	canonicalPath, err := CanonicalDirRoot(destRoot)
+	canonicalPath, canonicalInfo, err := canonicalDirRootInfo(destRoot)
 	if err != nil {
 		return nil, "", err
 	}
 	root, err := openPinnedCanonicalDir(canonicalPath)
 	if err != nil {
 		return nil, "", err
+	}
+	//Why: Confirm the pinned root inode still matches the directory observed
+	// during canonicalization so concurrent directory replacement cannot decouple
+	// canonicalPath (used for lock keys) from the pinned *os.Root.
+	if pinnedInfo, statErr := root.Stat("."); statErr != nil || !os.SameFile(canonicalInfo, pinnedInfo) {
+		_ = root.Close()
+		if statErr != nil {
+			return nil, "", fmt.Errorf("safefs: stat pinned root %q: %w", canonicalPath, statErr)
+		}
+		return nil, "", fmt.Errorf("%w: directory %q changed concurrently during pin", ErrDestinationCollision, canonicalPath)
 	}
 	return root, canonicalPath, nil
 }
@@ -321,19 +406,43 @@ func RemoveEmptyDirsVerifiedInRoot(baseRoot *os.Root, createdDirs []CreatedDir) 
 		}
 	}
 	for _, d := range unique {
-		p := filepath.FromSlash(d.Rel)
-		fi, err := baseRoot.Lstat(p)
+		//Why: Pin the parent directory segment-by-segment before Lstat/Remove on
+		// the single leaf name so in-root symlink swaps on intermediate segments
+		// cannot redirect cleanup inside baseRoot.
+		parentRel, leaf, splitErr := splitParentLeaf(d.Rel)
+		if splitErr != nil {
+			recordErr(d.Rel, splitErr)
+			continue
+		}
+		parentRoot, closeParent, pinErr := pinRelativeParent(baseRoot, parentRel)
+		if pinErr != nil {
+			if !errors.Is(pinErr, os.ErrNotExist) {
+				recordErr(d.Rel, pinErr)
+			}
+			continue
+		}
+		fi, err := parentRoot.Lstat(leaf)
 		if err != nil {
+			if closeParent {
+				_ = parentRoot.Close()
+			}
 			if !errors.Is(err, os.ErrNotExist) {
 				recordErr(d.Rel, err)
 			}
 			continue
 		}
 		if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() || !os.SameFile(d.Info, fi) {
+			if closeParent {
+				_ = parentRoot.Close()
+			}
 			recordErr(d.Rel, fmt.Errorf("created directory %q inode changed before cleanup", d.Rel))
 			continue
 		}
-		if rmErr := baseRoot.Remove(p); rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
+		rmErr := parentRoot.Remove(leaf)
+		if closeParent {
+			_ = parentRoot.Close()
+		}
+		if rmErr != nil && !errors.Is(rmErr, os.ErrNotExist) {
 			recordErr(d.Rel, rmErr)
 		}
 	}
@@ -420,11 +529,7 @@ func openParentPinnedForStandalone(filePath string) (*os.Root, string, error) {
 	if base == "" || base == "." || base == string(filepath.Separator) {
 		return nil, "", fmt.Errorf("safefs: invalid file path %q", filePath)
 	}
-	parentCanonical, err := CanonicalDirRoot(filepath.Dir(abs))
-	if err != nil {
-		return nil, "", err
-	}
-	root, err := openPinnedCanonicalDir(parentCanonical)
+	root, _, err := OpenPinnedRoot(filepath.Dir(abs))
 	if err != nil {
 		return nil, "", err
 	}
@@ -435,30 +540,33 @@ func openParentPinnedForStandalone(filePath string) (*os.Root, string, error) {
 // relFilePath's parent segments beneath baseDir rejecting every intermediate
 // symlink and concurrent inode swap.
 func openParentPinnedUnderBase(baseDir, filePath string) (*os.Root, string, error) {
-	canonicalBase, err := CanonicalDirRoot(baseDir)
+	cur, canonicalBase, err := OpenPinnedRoot(baseDir)
 	if err != nil {
 		return nil, "", err
 	}
 	absBase, err := filepath.Abs(filepath.Clean(baseDir))
 	if err != nil {
+		_ = cur.Close()
 		return nil, "", fmt.Errorf("safefs: resolve base dir %q: %w", baseDir, err)
 	}
 	absFile, err := filepath.Abs(filepath.Clean(filePath))
 	if err != nil {
+		_ = cur.Close()
 		return nil, "", fmt.Errorf("safefs: resolve file path %q: %w", filePath, err)
 	}
 	rel, relErr := filepath.Rel(absBase, absFile)
 	if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 		rel, relErr = filepath.Rel(canonicalBase, absFile)
 		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			_ = cur.Close()
 			return nil, "", fmt.Errorf("safefs: source file %q escapes source root %q", filePath, baseDir)
 		}
 	}
 	segs, err := ParseSafeRelSegments(filepath.ToSlash(rel), false)
 	if err != nil {
+		_ = cur.Close()
 		return nil, "", err
 	}
-	cur, err := openPinnedCanonicalDir(canonicalBase)
 	if err != nil {
 		return nil, "", err
 	}

@@ -390,7 +390,7 @@ auth:
   ```bash
   docker exec workspace-mcp docker system prune -f
   ```
-- **UID / GID 写入权限与任意非 root UID 兼容**：镜像默认启用 `GIT_SAFE_DIRECTORY_WILDCARD=true`（安全加固自构建可通过 `--build-arg GIT_SAFE_DIRECTORY_WILDCARD=false` 关闭），默认非 root 用户 `workspace`（UID `1000`、GID `1000`）可直接执行 `git_workflow(action=status)` 与只读检索；若宿主机 `/srv/workspaces` 或挂载的 `.ssh` / `.config/gh` / `.config/tea` 属主为其他 UID/GID，可在 `docker-compose.example.yml` 中设置对应的 `user: "<uid>:<gid>"`（如 `user: "1000:1000"` 或 `user: "1001:1001"`）——容器启动脚本会自动检测 `id -u -n` 并在无特权（`no-new-privileges:true`）下通过 `libnss-wrapper` 生成临时 `/tmp` 账号映射，避免 `Command failed: id -u -n`。
+- **UID / GID 写入权限与任意非 root UID 兼容**：镜像默认**关闭** `GIT_SAFE_DIRECTORY_WILDCARD=false`（`git_workflow` 会按仓库注入受限 `safe.directory`，仅在确需放宽任意非 root UID 直接调用宿主机 `git` 时可通过 `--build-arg GIT_SAFE_DIRECTORY_WILDCARD=true` 显式开启）；若宿主机 `/srv/workspaces` 或挂载的 `.ssh` / `.config/gh` / `.config/tea` 属主为其他 UID/GID，可在 `docker-compose.example.yml` 中设置对应的 `user: "<uid>:<gid>"`（如 `user: "1000:1000"` 或 `user: "1001:1001"`）——容器启动脚本会自动检测 `id -u -n` 并在无特权（`no-new-privileges:true`）下通过 `libnss-wrapper` 生成临时 `/tmp` 账号映射，避免 `Command failed: id -u -n`。
 - **控制面与 DevContainer 交叉读写 UID 对齐**：控制面容器（默认 `1000:1000`）、宿主机工作区目录与项目 DevContainer 镜像的用户 UID/GID 建议保持对齐（通常统一使用 `1000:1000`，或在项目 `.devcontainer/devcontainer.json` 中开启 `"updateRemoteUserUID": true`）；若各侧非 root UID 不一致，控制面与 DevContainer 交叉修改或创建工作区文件时可能出现权限不足。
 - **同步超时与后台任务边界**：`run_bash` / `run_python` 默认同步超时为 `30s`、硬上限默认 `45s`（对齐主流 MCP 宿主单次 RPC 超时窗口，避免 `DEADLINE_EXCEEDED`）；对于预计超过 15–20s 的操作（如大仓库克隆、拉取、推送、依赖安装、首次 `.devcontainer` 冷启动预热或构建测试），请直接使用 `start_bg` 或 `git_workflow(action=clone|fetch|pull|push, background=true)`。
 - **`direct` 与 `devcontainer` 隔离边界**：`direct` 模式下 `run_bash` 直接在控制面宿主机/容器内执行，依赖文件系统权限而非容器边界（可访问同级工作区目录）；需要强隔离的项目请配置 `.devcontainer/devcontainer.json`（`runtime.default_mode: "auto"` 会自动路由至独立 Dev Container）。
@@ -434,7 +434,7 @@ WantedBy=multi-user.target
 
 - **零依赖默认行为**：`preview.redis_url` 留空时，控制面不会连接 Redis，也不会在 MCP 中暴露 `create_preview_link` 工具。
 - **启用方式**：
-  1. 在 `config.yaml` 中配置 `preview.redis_url: "redis://valkey-preview:6379/0"`（如需密码，配合 `preview.redis_password_env: "WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD"`，禁止将密码写进 URL）；`preview.public_url` 留空时会自动复用 `auth.oauth.public_url`；`preview.signing_secret_env` 留空时会自动生成进程级临时随机密钥（重启后旧链接失效，不再复用 OAuth 密钥；若显式配置该环境变量名但值为空，服务会 fail-closed 拒绝启动）。
+  1. 在 `config.yaml` 中配置 `preview.redis_url: "redis://valkey-preview:6379/0"`（如需密码，配合 `preview.redis_password_env: "WORKSPACE_MCP_PREVIEW_REDIS_PASSWORD"`，禁止将密码写进 URL）；`preview.public_url` 留空时会自动复用 `auth.oauth.public_url`；`preview.signing_secret_env` 留空时会自动生成进程级临时随机密钥（重启后旧链接失效，不再复用 OAuth 密钥；若显式配置该环境变量名，则值须不少于 32 字节，为空或过短时服务会 fail-closed 拒绝启动）。
   2. 使用 `docker compose -f docker-compose.example.yml --profile preview up -d` 启动纯内存 `valkey/valkey:8-alpine` Sidecar（默认 `--maxmemory 512mb --maxmemory-policy allkeys-lru --save "" --appendonly no`，自动限容与 LRU 淘汰，零磁盘持久化）。
 - **DevContainer `/tmp` 无侵入提取**：Agent 可在容器内把调试产物直接写到 `/tmp/demo.mp3`，无需修改 `.devcontainer/devcontainer.json` 或新增任何挂载点；需要给用户试听/评审时调用 `create_preview_link(work_dir="ws_...", container_path="/tmp/demo.mp3")` 即可按需拉取并签发短期 HTTPS 预览链接。
 - **零 CDN 嵌入式 3D 模型预览（`.glb`/`.gltf`/`.stl`/`.obj`）**：
@@ -482,12 +482,10 @@ WantedBy=multi-user.target
 
 ```bash
 # 1. 按客户端统计工具调用总次数
-docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("
-") | map(fromjson? | select(.msg == "mcp tool call")) | group_by(.client_id) | map({client_id: .[0].client_id, calls: length})'
+docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("\n") | map(fromjson? | select(.msg == "mcp tool call")) | group_by(.client_id) | map({client_id: .[0].client_id, calls: length})'
 
 # 2. 按客户端 + 工具名统计调用次数与平均耗时
-docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("
-") | map(fromjson? | select(.msg == "mcp tool call")) | group_by([.client_id, .tool_name]) | map({client_id: .[0].client_id, tool: .[0].tool_name, calls: length, avg_ms: ((map(.duration_ms) | add) / length | round)})'
+docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("\n") | map(fromjson? | select(.msg == "mcp tool call")) | group_by([.client_id, .tool_name]) | map({client_id: .[0].client_id, tool: .[0].tool_name, calls: length, avg_ms: ((map(.duration_ms) | add) / length | round)})'
 
 # 3. 排查被 RBAC 拒绝（denied）或执行报错（error）的调用
 docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(.msg == "mcp tool call" and (.status == "denied" or .status == "error")) | {time, client_id, tool_name, project, status, error_kind, error_summary, duration_ms}'
@@ -505,7 +503,7 @@ docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(
      - `/workspaces` 挂载目录的 UID/GID 会经由 rootless subuid 映射（`dind-rootless` 内的 UID `1000` 对应嵌套容器内 `root`），需同步对齐宿主机 `./workspaces` 权限与 `workspace-mcp` 的 `user:` 设置。
      - Compose 外层 DinD 容器仍需 `privileged: true`（或显式放行 seccomp/apparmor 与 `/dev/fuse`），但能显著降低嵌套容器内 root 权限的暴露面。
 2. **Sidecar 资源限额（`mem_limit`、`cpus`、`pids_limit`）**：
-   - `docker-compose.example.yml` 已为 `workspace-mcp`（`512m` / `2.0` / `256`）、`cloudflared`（`128m` / `0.5` / `128`）、`rclone-sync`（`128m` / `0.5` / `128`）与 `valkey-preview`（`640m` / `0.5` / `128`）配置了明确的内存、CPU 与进程数上限。
+   - `docker-compose.example.yml` 已为 `workspace-mcp`（`512m` / `2.0` / `512`）、`cloudflared`（`128m` / `0.5` / `128`）、`rclone-sync`（`128m` / `0.5` / `128`）与 `valkey-preview`（`640m` / `0.5` / `128`）配置了明确的内存、CPU 与进程数上限。
    - 建议取消注释并按宿主机规格为 `dind` 服务配置 `mem_limit`、`cpus` 与 `pids_limit`（如 `4g` / `4.0` / `1024`），防止失控编译或 fork 炸弹拖垮宿主机。
 3. **鉴权与接口默认加固**：
    - 显式配置 `auth.oauth.builtin.signing_secret_env` 时长度不得少于 **32 字节**（256 bit），否则启动直接报错退出；管理员密码若短于 12 字符或命中常见占位符（如 `changeme`），启动会输出告警日志。

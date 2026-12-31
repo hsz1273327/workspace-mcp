@@ -319,7 +319,7 @@ auth:
   ```bash
   docker exec workspace-mcp docker system prune -f
   ```
-- **UID / GID permissions and non-root compatibility**: `GIT_SAFE_DIRECTORY_WILDCARD=true` is enabled by default (`--build-arg GIT_SAFE_DIRECTORY_WILDCARD=false` to disable). Set `user: "<uid>:<gid>"` in `docker-compose.example.yml` if host mounts use a non-default UID/GID; the entrypoint handles `libnss-wrapper` fallback under `no-new-privileges:true`.
+- **UID / GID permissions and non-root compatibility**: `GIT_SAFE_DIRECTORY_WILDCARD` is **disabled (`false`) by default** (`git_workflow` injects per-repo restricted `safe.directory` entries; opt in via `--build-arg GIT_SAFE_DIRECTORY_WILDCARD=true` only if needed for custom `git` invocations). Set `user: "<uid>:<gid>"` in `docker-compose.example.yml` if host mounts use a non-default UID/GID; the entrypoint handles `libnss-wrapper` fallback under `no-new-privileges:true`.
 - **Cross-side UID alignment**: Keep UID/GID aligned across the control plane (default `1000:1000`), host workspace directories, and project DevContainers (typically `1000:1000`, or `"updateRemoteUserUID": true` in `.devcontainer/devcontainer.json`).
 - **Sync timeouts vs. background tasks**: `run_bash` and `run_python` default to a `30s` timeout and `45s` hard cap; use `start_bg` or `git_workflow(action=clone|fetch|pull|push, background=true)` for operations expected to exceed 15-20s (including large-repo clone, fetch, pull, or push).
 - **`direct` vs. `devcontainer` isolation**: `direct` runs commands directly on the control-plane host/container without container isolation from sibling directories; add `.devcontainer/devcontainer.json` with `runtime.default_mode: "auto"` for isolated Dev Container execution.
@@ -402,12 +402,10 @@ Example `jq` aggregation queries against `docker compose logs --no-log-prefix wo
 
 ```bash
 # 1. Total tool calls per client_id
-docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("
-") | map(fromjson? | select(.msg == "mcp tool call")) | group_by(.client_id) | map({client_id: .[0].client_id, calls: length})'
+docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("\n") | map(fromjson? | select(.msg == "mcp tool call")) | group_by(.client_id) | map({client_id: .[0].client_id, calls: length})'
 
 # 2. Call counts and average duration by client_id and tool_name
-docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("
-") | map(fromjson? | select(.msg == "mcp tool call")) | group_by([.client_id, .tool_name]) | map({client_id: .[0].client_id, tool: .[0].tool_name, calls: length, avg_ms: ((map(.duration_ms) | add) / length | round)})'
+docker compose logs --no-log-prefix workspace-mcp   | jq -Rs 'split("\n") | map(fromjson? | select(.msg == "mcp tool call")) | group_by([.client_id, .tool_name]) | map({client_id: .[0].client_id, tool: .[0].tool_name, calls: length, avg_ms: ((map(.duration_ms) | add) / length | round)})'
 
 # 3. Inspect RBAC denials (denied) and tool errors (error)
 docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(.msg == "mcp tool call" and (.status == "denied" or .status == "error")) | {time, client_id, tool_name, project, status, error_kind, error_summary, duration_ms}'
@@ -425,7 +423,7 @@ For production or multi-project self-hosted deployments, you can further tighten
      - Container bind-mount UID/GID ownership on `/workspaces` maps through the rootless subuid range (`1000` inside `dind-rootless` maps to `root` inside nested containers); align `workspace-mcp`'s `user:` and host `./workspaces` directory permissions accordingly.
      - Note that `docker:27-dind-rootless` still requires `privileged: true` (or explicit seccomp/apparmor unconfined + `/dev/fuse`) on the outer DinD container in Compose, while significantly reducing root-equivalent exposure inside nested containers.
 2. **Sidecar Resource Limits (`mem_limit`, `cpus`, `pids_limit`)**:
-   - `docker-compose.example.yml` sets explicit `mem_limit`, `cpus`, and `pids_limit` on `workspace-mcp` (`512m` / `2.0` / `256`), `cloudflared` (`128m` / `0.5` / `128`), `rclone-sync` (`128m` / `0.5` / `128`), and `valkey-preview` (`640m` / `0.5` / `128`).
+   - `docker-compose.example.yml` sets explicit `mem_limit`, `cpus`, and `pids_limit` on `workspace-mcp` (`512m` / `2.0` / `512`), `cloudflared` (`128m` / `0.5` / `128`), `rclone-sync` (`128m` / `0.5` / `128`), and `valkey-preview` (`640m` / `0.5` / `128`).
    - Uncomment and size `mem_limit`, `cpus`, and `pids_limit` on the `dind` service (for example `4g` / `4.0` / `1024`) to cap total memory and process counts across all nested Dev Containers and subagent runs.
 3. **Auth & Endpoint Hardening Defaults**:
    - `auth.oauth.builtin.signing_secret_env`, when set, must be at least **32 bytes** (256 bits) or startup fails fast; weak/short (`< 12` chars) or placeholder admin passwords emit a startup warning log.

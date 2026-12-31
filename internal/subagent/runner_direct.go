@@ -114,9 +114,12 @@ func sanitizeDirectProxyEnvValue(val string) (string, bool) {
 }
 
 func isAllowedDirectSubagentEnv(upperName string) bool {
+	//Why: Preserve container-entrypoint NSS wrapper and cgroup Node.js tuning
+	// variables so direct-runtime subagents (e.g. Node-based pi) work under arbitrary UID:GID.
 	switch upperName {
 	case "PATH", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TEMP", "TMP",
 		"LANG", "LANGUAGE", "TZ", "NO_COLOR", "FORCE_COLOR", "CI", "NO_PROXY",
+		"LD_PRELOAD", "NSS_WRAPPER_PASSWD", "NSS_WRAPPER_GROUP", "NODE_OPTIONS", "UV_THREADPOOL_SIZE",
 		"LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY",
 		"LC_NUMERIC", "LC_TIME", "LC_ADDRESS", "LC_IDENTIFICATION",
 		"LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE":

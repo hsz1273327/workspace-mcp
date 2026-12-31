@@ -95,6 +95,6 @@ Unconfigured optional tools are **omitted from MCP `tools/list`** with zero cont
 
 ## 6. GitHub Actions Automation and Releases
 
-- **Branch CI (`.github/workflows/feature-test.yml`)**: Runs `go vet`, `go test -race`, `golangci-lint`, build checks, and on-demand Docker build checks on pushes to matching branches (or manual dispatch), and does not trigger on merges to `master`.
+- **Branch CI (`.github/workflows/feature-test.yml`)**: Runs `go vet`, `go test -race`, `golangci-lint`, build checks, and on-demand Docker build checks on pushes to `feature*`, `fix*`, and `review*` branches (or manual dispatch), and does not trigger on merges to `master`.
 - **Binary Releases (`.github/workflows/release.yml`)**: Cross-compiles `linux/amd64`, `linux/arm64`, `darwin/amd64`, `darwin/arm64`, and `windows/amd64` artifacts on GitHub Release and uploads `checksums.txt`.
 - **Multi-Arch Container Releases (`.github/workflows/docker-release.yaml`)**: Builds and pushes `linux/amd64` and `linux/arm64` images to GHCR (and optionally Docker Hub when secrets are configured) on GitHub Release.
