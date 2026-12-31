@@ -93,6 +93,7 @@ var reviewedSubprocessImportAllowlist = map[string][]string{
 	"internal/procutil/pidfd_linux.go":          {"golang.org/x/sys/unix", "os/exec", "syscall"},
 	"internal/procutil/pidfd_other.go":          {"os/exec", "syscall"},
 	"internal/procutil/procutil.go":             {"os/exec", "syscall"},
+	"internal/procutil/reap_guard.go":           {"os/exec"},
 	"internal/procutil/tagged_linux.go":         {"golang.org/x/sys/unix", "syscall"},
 	"internal/procutil/tagged_other.go":         {"syscall"},
 	"internal/procutil/wait_bsd.go":             {"golang.org/x/sys/unix", "os/exec"},
