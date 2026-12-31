@@ -24,7 +24,7 @@ type routeRegistrar func(pattern string, authCfg security.RouteAuthConfig, csrfP
 func NewHTTPHandler(deps Dependencies) (http.Handler, error) {
 	//Why: NewHTTPHandler discards *ServerRuntime, so starting SideloadModules here would
 	// leak background workers/sockets with no way to StopAccepting/CancelActive/Close them.
-	if len(deps.SideloadModules) > 0 || (deps.Plan != nil && hasEnabledCustomAPITools(deps.Plan.Config())) {
+	if len(deps.SideloadModules) > 0 || (deps.Plan != nil && (hasEnabledCustomAPITools(deps.Plan.Config()) || hasEnabledMCPServers(deps.Plan.Config()))) {
 		return nil, errors.New("NewHTTPHandler does not support SideloadModules; use NewHTTPRuntime to own module lifecycle")
 	}
 	rt, err := NewHTTPRuntime(deps)

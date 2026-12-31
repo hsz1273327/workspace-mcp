@@ -514,3 +514,41 @@ docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(
    - 在 Linux >= 6.12（Landlock ABI >= 6）上，控制面 `DirectExecutor` 沙箱会自动启用 `LANDLOCK_SCOPE_SIGNAL` 与 `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET`，阻断沙箱子进程向 PID 1（`workspace-mcp`）发送信号或连接抽象 Unix Socket。
    - 如控制面直跑命令无需访问外部网络，可在 Linux >= 6.7（Landlock ABI >= 4）上开启 `execution.sandbox.block_tcp: true`（或环境变量 `WORKSPACE_MCP_SANDBOX_BLOCK_TCP=true`），在内核层拦截沙箱进程发起的一切出站 TCP 连接（防止对 `rclone`/`valkey`/`dind` 等内网 Sidecar 的 SSRF）。
    - **裸机 Linux `systemd` 部署建议**：在非容器化宿主机上建议确认 `kernel.yama.ptrace_scope >= 1`（例如在 `/etc/sysctl.d/99-workspace-mcp.conf` 中写入 `kernel.yama.ptrace_scope = 1` 并执行 `sysctl --system`），防止同 UID 沙箱子进程通过 `ptrace` 附加父进程 `workspace-mcp`。
+
+## 6. 接入外部 Blender / ComfyUI MCP 服务（`sideload.mcp_servers`）
+
+`workspace-mcp` 运行时**不硬编码** Blender 或 ComfyUI。请将它们作为独立的 Streamable HTTP MCP 服务部署，再通过 `sideload.mcp_servers` 桥接（Scheme A：按 `<tool_prefix>_<tool>` 暴露）。
+
+1. 启动外部 MCP 服务并仅绑定回环或私网地址（例如 Blender MCP 监听 `http://127.0.0.1:8765/mcp`，ComfyUI MCP 监听 `http://127.0.0.1:8766/mcp`），通过环境变量注入 Bearer Token 鉴权。
+2. 在 `config.yaml` 中添加脱敏的 `sideload.mcp_servers` 配置（严禁硬编码明文 Token，统一通过 `headers_env` 引用环境变量）：
+
+```yaml
+sideload:
+  mcp_servers:
+    - name: "blender"
+      enabled: true
+      url: "http://127.0.0.1:8765/mcp"
+      tool_prefix: "blender"
+      required: false
+      headers_env:
+        Authorization: "BLENDER_MCP_AUTH_HEADER"
+      read_only_tools: ["get_scene_info", "get_object_info"]
+      trust_readonly_hint: false
+      timeout: "30s"
+      max_concurrent: 4
+    - name: "comfyui"
+      enabled: true
+      url: "http://127.0.0.1:8766/mcp"
+      tool_prefix: "comfyui"
+      required: false
+      headers_env:
+        Authorization: "COMFYUI_MCP_AUTH_HEADER"
+      read_only_tools: ["list_models", "get_queue"]
+      trust_readonly_hint: false
+      timeout: "30s"
+      max_concurrent: 2
+```
+
+3. 在 `auth.oauth.builtin.clients.<id>.sideload_allowed_tools` 中显式授权（例如 `["blender_get_scene_info", "comfyui_list_models"]`）。`trust_readonly_hint` 默认为 `false`，未列入 `read_only_tools` 的工具一律按**写工具**处理，仅允许 `developer` 客户端经 `AuthorizeSideloadWrite` 调用。
+4. 确认满足 `timeout + 1s <= server.write_timeout`，并在运行环境（如 `.env` 或 systemd `EnvironmentFile`）中导出 `BLENDER_MCP_AUTH_HEADER` / `COMFYUI_MCP_AUTH_HEADER`。
+5. 由于工具发现严格在启动期执行一次，下游增删工具后需重启 `workspace-mcp`；若暴露名与内置工具、固定侧载工具、`custom_api_tools` 或其他 MCP 服务冲突，将在启动期直接 fail-fast 报错。

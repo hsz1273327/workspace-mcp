@@ -724,6 +724,42 @@ sideload:
   #             type: "boolean"
   #         additionalProperties: false
 
+  # --- 可选：下游 Streamable HTTP MCP 服务桥接列表（MCP->Tools） ---
+  # 说明：
+  # - 仅支持 Streamable HTTP 传输（不支持 stdio）；启动期一次性分页发现工具，按 <tool_prefix>_<tool> 暴露（Scheme A）
+  # - 重名冲突（与内置工具、固定侧载工具、custom_api_tools 或其他 mcp_servers 工具冲突）在启动期 fail-fast 报错
+  # - Fail-Closed RBAC：代理工具须显式加入 sideload_allowed_tools；除 read_only_tools 或（trust_readonly_hint: true 且下游声明 readOnlyHint: true）外一律视为写工具（AuthorizeSideloadWrite）
+  # - 共享全局 execution.max_sync_tasks 预算与每服务 max_concurrent，且 timeout + 1s <= server.write_timeout
+  # - Blender / ComfyUI 仅作为外部独立部署的 Streamable HTTP MCP 服务接入，不硬编码进 workspace-mcp 运行时
+  mcp_servers: []
+  # - name: "blender"
+  #   enabled: true
+  #   url: "http://127.0.0.1:8765/mcp"
+  #   tool_prefix: "blender"          # 可选，默认等于 name；暴露名形如 blender_<remote_tool>
+  #   required: false                 # true 时启动期不可达直接 fail-fast；false 时记警告并跳过
+  #   headers:
+  #     Accept: "application/json, text/event-stream"
+  #   headers_env:
+  #     Authorization: "BLENDER_MCP_AUTH_HEADER"
+  #   allowed_tools: []               # 省略或 [] 表示发现全部下游工具；非空时仅暴露白名单中的远端工具名
+  #   read_only_tools: ["get_scene_info", "get_object_info"]
+  #   trust_readonly_hint: false      # 默认 false（不信任下游 ReadOnlyHint 注解）
+  #   timeout: "30s"
+  #   max_concurrent: 4
+  #   allow_redirects: false
+  #   allow_private_dns: false
+  # - name: "comfyui"
+  #   enabled: true
+  #   url: "http://127.0.0.1:8766/mcp"
+  #   tool_prefix: "comfyui"
+  #   required: false
+  #   headers_env:
+  #     Authorization: "COMFYUI_MCP_AUTH_HEADER"
+  #   read_only_tools: ["list_models", "get_queue"]
+  #   trust_readonly_hint: false
+  #   timeout: "30s"
+  #   max_concurrent: 2
+
 logging:
   # 日志级别: "debug" | "info" | "warn" | "error"（默认 "info"；设为 "debug" 可输出命令路由与耗时日志，并在子代理/代码审查任务日志中保留原始未压缩 JSONL 流）
   level: "info"

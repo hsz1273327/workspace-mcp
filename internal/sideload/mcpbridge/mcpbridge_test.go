@@ -2,6 +2,7 @@ package mcpbridge
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -523,4 +524,154 @@ func TestBridgeConcurrentCloseWaitsForCompletion(t *testing.T) {
 	if len(errs) != 2 || errs[0] != errs[1] {
 		t.Fatalf("expected identical close errors across concurrent callers, got %v", errs)
 	}
+}
+
+func TestBridgeCloseContextDeadlineAndConcurrent(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	var relOnce sync.Once
+	doRelease := func() { relOnce.Do(func() { close(release) }) }
+	defer doRelease()
+
+	msrv := mcp.NewServer(&mcp.Implementation{Name: "hold-srv", Version: "1.0.0"}, nil)
+	msrv.AddTool(&mcp.Tool{
+		Name:        "hold",
+		Description: "hold",
+		InputSchema: map[string]any{"type": "object"},
+	}, func(_ context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+		select {
+		case started <- struct{}{}:
+		default:
+		}
+		<-release
+		return &mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}, nil
+	})
+	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return msrv }, &mcp.StreamableHTTPOptions{Stateless: true})
+	srv := httptest.NewServer(handler)
+	t.Cleanup(func() {
+		doRelease()
+		srv.Close()
+	})
+
+	b, _, err := Start(context.Background(), []ServerConfig{
+		{Name: "slow", Enabled: true, URL: srv.URL, Required: true, Timeout: 5 * time.Second, MaxConcurrent: 2},
+	})
+	if err != nil {
+		t.Fatalf("Start: %v", err)
+	}
+
+	callDone := make(chan struct{})
+	go func() {
+		defer close(callDone)
+		_, _ = b.CallTool(context.Background(), "slow", "hold", map[string]any{})
+	}()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("CallTool did not start")
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 5)
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+			defer cancel()
+			errs <- b.CloseContext(ctx)
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for cerr := range errs {
+		if cerr != nil {
+			t.Fatalf("concurrent CloseContext returned unexpected error: %v", cerr)
+		}
+	}
+	<-callDone
+	doRelease()
+
+	// Calling CloseContext after teardown completes must return nil immediately even with a canceled ctx.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if err := b.CloseContext(canceledCtx); err != nil {
+		t.Fatalf("expected nil from CloseContext after completed teardown, got %v", err)
+	}
+
+	t.Run("deadline_expired_on_stalled_delete", func(t *testing.T) {
+		delStarted := make(chan struct{})
+		var delStartOnce sync.Once
+		markDelStarted := func() { delStartOnce.Do(func() { close(delStarted) }) }
+		delRelease := make(chan struct{})
+		var delOnce sync.Once
+		doDelRelease := func() { delOnce.Do(func() { close(delRelease) }) }
+		defer doDelRelease()
+
+		stallSrv := mcp.NewServer(&mcp.Implementation{Name: "stall-del-ctx", Version: "1.0.0"}, nil)
+		stallSrv.AddTool(&mcp.Tool{Name: "ping", InputSchema: map[string]any{"type": "object"}},
+			func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+				return &mcp.CallToolResult{}, nil
+			})
+		mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return stallSrv }, nil)
+		ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete {
+				markDelStarted()
+				select {
+				case <-delRelease:
+				case <-r.Context().Done():
+				}
+				return
+			}
+			mcpHandler.ServeHTTP(w, r)
+		}))
+		t.Cleanup(func() {
+			doDelRelease()
+			ts.Close()
+		})
+
+		sb, _, err := Start(context.Background(), []ServerConfig{
+			{Name: "stall", Enabled: true, URL: ts.URL, Timeout: 2 * time.Second},
+		})
+		if err != nil {
+			t.Fatalf("Start failed: %v", err)
+		}
+
+		// Start teardown leader with a generous timeout and confirm DELETE is stalled first.
+		leaderCtx, leaderCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer leaderCancel()
+		leaderErr := make(chan error, 1)
+		go func() {
+			leaderErr <- sb.CloseContext(leaderCtx)
+		}()
+
+		select {
+		case <-delStarted:
+		case err := <-leaderErr:
+			t.Fatalf("leader CloseContext returned %v before DELETE handler entered stall", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("DELETE handler did not start")
+		}
+
+		shortCtx, shortCancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+		defer shortCancel()
+		if err := sb.CloseContext(shortCtx); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("expected context.DeadlineExceeded while DELETE is stalled, got %v", err)
+		}
+
+		doDelRelease()
+		select {
+		case err := <-leaderErr:
+			if err != nil {
+				t.Fatalf("leader CloseContext returned unexpected error: %v", err)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatal("leader CloseContext did not finish after releasing DELETE")
+		}
+		followCtx, followCancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer followCancel()
+		if err := sb.CloseContext(followCtx); err != nil {
+			t.Fatalf("expected nil from follow-up CloseContext after teardown, got %v", err)
+		}
+	})
 }

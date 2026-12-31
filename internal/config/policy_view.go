@@ -93,6 +93,7 @@ type PolicyView struct {
 	clientIDs                []string
 	clients                  map[string]ClientPolicyView
 	sideloadFacts            map[string]SideloadToolFacts
+	mcpServerPrefixes        []string
 }
 
 // IsValid reports whether v was constructed by a sealed RuntimePlan.
@@ -155,6 +156,17 @@ func (v PolicyView) SideloadFacts(toolName string) (SideloadToolFacts, bool) {
 	return f.clone(), true
 }
 
+// MCPServerPrefixes returns a sorted defensive copy of effective tool_prefix values
+// for all declared sideload.mcp_servers entries (including enabled=false).
+func (v PolicyView) MCPServerPrefixes() []string {
+	if !v.valid || len(v.mcpServerPrefixes) == 0 {
+		return nil
+	}
+	cp := make([]string, len(v.mcpServerPrefixes))
+	copy(cp, v.mcpServerPrefixes)
+	return cp
+}
+
 func buildPolicyView(cfg *Config, fingerprint [32]byte, cat *toolmeta.Catalog, enabled toolmeta.EnabledSet, wsRoot string, facts map[string]SideloadToolFacts) PolicyView {
 	authMode := strings.ToLower(strings.TrimSpace(cfg.Auth.Mode))
 	if authMode == "" {
@@ -194,6 +206,25 @@ func buildPolicyView(cfg *Config, fingerprint [32]byte, cat *toolmeta.Catalog, e
 		factsCopy[k] = f.clone()
 	}
 
+	var mcpPrefixes []string
+	if len(cfg.Sideload.MCPServers) > 0 {
+		seen := make(map[string]struct{}, len(cfg.Sideload.MCPServers))
+		for _, s := range cfg.Sideload.MCPServers {
+			p := strings.TrimSpace(s.ToolPrefix)
+			if p == "" {
+				p = strings.TrimSpace(s.Name)
+			}
+			if p == "" {
+				continue
+			}
+			if _, dup := seen[p]; !dup {
+				seen[p] = struct{}{}
+				mcpPrefixes = append(mcpPrefixes, p)
+			}
+		}
+		sort.Strings(mcpPrefixes)
+	}
+
 	return PolicyView{
 		valid:                    true,
 		planFingerprint:          fingerprint,
@@ -207,5 +238,6 @@ func buildPolicyView(cfg *Config, fingerprint [32]byte, cat *toolmeta.Catalog, e
 		clientIDs:                clientIDs,
 		clients:                  clients,
 		sideloadFacts:            factsCopy,
+		mcpServerPrefixes:        mcpPrefixes,
 	}
 }

@@ -434,3 +434,41 @@ For production or multi-project self-hosted deployments, you can further tighten
    - On Linux >= 6.12 (Landlock ABI >= 6), the control-plane `DirectExecutor` sandbox automatically enables `LANDLOCK_SCOPE_SIGNAL` and `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` to prevent sandboxed child processes from signaling PID 1 (`workspace-mcp`) or connecting to abstract Unix sockets.
    - If control-plane direct commands do not require outbound network access, set `execution.sandbox.block_tcp: true` (or `WORKSPACE_MCP_SANDBOX_BLOCK_TCP=true`) on Linux >= 6.7 (Landlock ABI >= 4) to block all outbound TCP `connect()` calls from sandboxed processes and prevent SSRF against internal sidecars (`rclone`, `valkey`, `dind`).
    - **Bare-metal Linux (`systemd`) recommendation**: Verify `kernel.yama.ptrace_scope >= 1` (e.g., set `kernel.yama.ptrace_scope = 1` in `/etc/sysctl.d/99-workspace-mcp.conf` and run `sysctl --system`) so same-UID sandboxed child processes cannot `ptrace` the parent `workspace-mcp` process.
+
+## 6. Connecting External Blender / ComfyUI MCP Servers (`sideload.mcp_servers`)
+
+`workspace-mcp` does **not** hardcode Blender or ComfyUI runtimes. Run them as separate, operator-managed Streamable HTTP MCP servers and bridge their tools via `sideload.mcp_servers` (using Scheme A `<tool_prefix>_<tool>` naming).
+
+1. Start each external MCP server listening only on loopback or a private network interface (for example, Blender MCP on `http://127.0.0.1:8765/mcp` and ComfyUI MCP on `http://127.0.0.1:8766/mcp`). Protect them with bearer tokens injected from environment variables.
+2. Add sanitized `sideload.mcp_servers` entries in `config.yaml` (never commit literal tokens; reference env vars via `headers_env`):
+
+```yaml
+sideload:
+  mcp_servers:
+    - name: "blender"
+      enabled: true
+      url: "http://127.0.0.1:8765/mcp"
+      tool_prefix: "blender"
+      required: false
+      headers_env:
+        Authorization: "BLENDER_MCP_AUTH_HEADER"
+      read_only_tools: ["get_scene_info", "get_object_info"]
+      trust_readonly_hint: false
+      timeout: "30s"
+      max_concurrent: 4
+    - name: "comfyui"
+      enabled: true
+      url: "http://127.0.0.1:8766/mcp"
+      tool_prefix: "comfyui"
+      required: false
+      headers_env:
+        Authorization: "COMFYUI_MCP_AUTH_HEADER"
+      read_only_tools: ["list_models", "get_queue"]
+      trust_readonly_hint: false
+      timeout: "30s"
+      max_concurrent: 2
+```
+
+3. Grant explicit per-client access under `auth.oauth.builtin.clients.<id>.sideload_allowed_tools` (for example, `["blender_get_scene_info", "comfyui_list_models"]`). Because `trust_readonly_hint` defaults to `false`, any tool omitted from `read_only_tools` is classified as a **write** tool and requires a `developer` client plus `AuthorizeSideloadWrite`.
+4. Ensure `server.write_timeout` satisfies `timeout + 1s <= server.write_timeout`, and export `BLENDER_MCP_AUTH_HEADER` / `COMFYUI_MCP_AUTH_HEADER` in the service environment (for example, `.env` or systemd `EnvironmentFile`).
+5. Restart `workspace-mcp` after adding or updating downstream tools because discovery is strictly one-shot at startup; name collisions with built-in tools, fixed sideload specs, `custom_api_tools`, or other MCP servers fail fast during startup.

@@ -26,6 +26,10 @@ const (
 	maxListToolPages     = 100
 )
 
+// errExposedCollision marks colliding exposed tool names so Start always
+// fails fast regardless of whether a server is marked required=false.
+var errExposedCollision = errors.New("exposed tool name collision")
+
 // ServerConfig configures a single downstream Streamable HTTP MCP server.
 type ServerConfig struct {
 	Name              string
@@ -101,11 +105,12 @@ type Bridge struct {
 	moduleCtx    context.Context
 	cancelModule context.CancelFunc
 
-	mu        sync.Mutex
-	stopping  bool
-	closeOnce sync.Once
-	closeErr  error
-	inFlight  sync.WaitGroup
+	mu           sync.Mutex
+	stopping     bool
+	closeStarted bool
+	closeDone    chan struct{}
+	closeErr     error
+	inFlight     sync.WaitGroup
 
 	servers  map[string]*serverConn
 	tools    []DiscoveredTool
@@ -147,6 +152,10 @@ func Start(ctx context.Context, configs []ServerConfig) (*Bridge, []StartupWarni
 			detail := err.Error()
 			if ce, ok := err.(*errcode.Error); ok && ce != nil && ce.Message != "" {
 				detail = ce.Message
+			}
+			if errors.Is(err, errExposedCollision) {
+				_ = b.Close()
+				return nil, nil, errcode.Wrap(errcode.Code(code), fmt.Sprintf("MCP server %q failed startup: %s", cfg.Name, detail), err)
 			}
 			if cfg.Required {
 				_ = b.Close()
@@ -284,11 +293,11 @@ func filterAndClassifyTools(cfg ServerConfig, prefix string, remote []*mcp.Tool,
 		}
 		if prev, dup := localExposed[exposed]; dup {
 			msg := fmt.Sprintf("exposed tool name %q collides with %s on server %q", exposed, prev, cfg.Name)
-			return nil, nil, errcode.New(errcode.InvalidParams, redactor.ScrubString(msg))
+			return nil, nil, errcode.Wrap(errcode.InvalidParams, redactor.ScrubString(msg), errExposedCollision)
 		}
 		if prev, dup := seenExposed[exposed]; dup {
 			msg := fmt.Sprintf("exposed tool name %q collides with %s", exposed, prev)
-			return nil, nil, errcode.New(errcode.InvalidParams, redactor.ScrubString(msg))
+			return nil, nil, errcode.Wrap(errcode.InvalidParams, redactor.ScrubString(msg), errExposedCollision)
 		}
 		localExposed[exposed] = cfg.Name + "/" + t.Name
 
@@ -381,11 +390,13 @@ func (b *Bridge) CallTool(ctx context.Context, serverName, remoteName string, ar
 	callCtx, cancelTimeout := context.WithTimeout(mergedCtx, sc.timeout)
 	defer cancelTimeout()
 
+	//Why: Acquire per-server concurrency non-blockingly so a saturated downstream server
+	// returns queue_full immediately instead of pinning global execution.max_sync_tasks slots.
 	select {
 	case sc.sem <- struct{}{}:
 		defer func() { <-sc.sem }()
-	case <-callCtx.Done():
-		return nil, classifyTransportError(callCtx.Err(), ctx, callCtx, cancelSource, sc.redactor)
+	default:
+		return nil, errcode.Newf(errcode.QueueFull, "MCP server %q concurrency limit reached", serverName)
 	}
 
 	res, err := sc.session.CallTool(callCtx, &mcp.CallToolParams{
@@ -447,25 +458,77 @@ func (b *Bridge) CancelActive() {
 // Close idempotently stops accepting calls, cancels active calls, waits for
 // in-flight calls to finish, and closes all downstream ClientSessions.
 func (b *Bridge) Close() error {
+	return b.CloseContext(context.Background())
+}
+
+// CloseContext stops accepting calls, cancels active calls, and waits for in-flight
+// calls and downstream ClientSession closes up to ctx's deadline using single-leader
+// teardown so repeated/concurrent callers never leak goroutines or race on closeErr.
+func (b *Bridge) CloseContext(ctx context.Context) error {
 	if b == nil {
 		return nil
 	}
-	//Why: sync.Once ensures concurrent Close callers all block until shutdown and
-	// session cleanup finish, and observe the identical scrubbed error result.
-	b.closeOnce.Do(func() {
-		b.StopAccepting()
-		b.CancelActive()
-		b.inFlight.Wait()
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-		var errs []error
-		for _, sc := range b.servers {
-			if sc.session != nil {
-				if err := sc.session.Close(); err != nil {
-					errs = append(errs, errors.New(sc.redactor.ScrubString(err.Error())))
+	//Why: Single-leader election guarantees closeErr is written strictly before close(done)
+	// and never read until <-done succeeds, eliminating data races and duplicate teardown goroutines.
+	b.mu.Lock()
+	b.stopping = true
+	if b.closeDone == nil {
+		b.closeDone = make(chan struct{})
+	}
+	done := b.closeDone
+	isLeader := !b.closeStarted
+	b.closeStarted = true
+	b.mu.Unlock()
+
+	b.CancelActive()
+
+	if isLeader {
+		go func() {
+			defer close(done)
+			b.inFlight.Wait()
+
+			var wg sync.WaitGroup
+			var errMu sync.Mutex
+			var errs []error
+			for _, sc := range b.servers {
+				if sc.session == nil {
+					continue
 				}
+				sc := sc
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					if err := sc.session.Close(); err != nil {
+						errMu.Lock()
+						errs = append(errs, errors.New(sc.redactor.ScrubString(err.Error())))
+						errMu.Unlock()
+					}
+				}()
 			}
+			wg.Wait()
+			b.closeErr = errors.Join(errs...)
+		}()
+	}
+
+	select {
+	case <-done:
+		return b.closeErr
+	default:
+	}
+
+	select {
+	case <-done:
+		return b.closeErr
+	case <-ctx.Done():
+		select {
+		case <-done:
+			return b.closeErr
+		default:
+			return ctx.Err()
 		}
-		b.closeErr = errors.Join(errs...)
-	})
-	return b.closeErr
+	}
 }
