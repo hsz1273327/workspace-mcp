@@ -27,6 +27,7 @@ type InProcessBGOptions struct {
 	RepoRoot             string
 	WorkDir              string
 	CommandLabel         string
+	HeadSHA              string
 	WorkflowGuidance     string
 	WorkflowGuidanceFn   func() string
 	RuntimeMode          runtime.Mode
@@ -161,6 +162,7 @@ func (m *Manager) StartInProcessBG(opts InProcessBGOptions) (*BGTaskInfo, error)
 			WorkDir:          opts.WorkDir,
 			Command:          opts.CommandLabel,
 			RuntimeMode:      rtMode,
+			HeadSHA:          opts.HeadSHA,
 			Status:           BGStatusRunning,
 			StartedAt:        time.Now(),
 			LogPath:          logPath,

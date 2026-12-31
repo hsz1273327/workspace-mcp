@@ -123,6 +123,7 @@ type PreparedReview struct {
 	HeadRef           string
 	ResolvedBase      string
 	ResolvedHead      string
+	HeadSHA           string
 	CleanPaths        []string
 	ExcludePaths      []string
 	ExcludeCategories []string
@@ -324,6 +325,16 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		DiffPatch:         diffPatch,
 	})
 
+	headSHA := strings.TrimSpace(resolvedHead)
+	if headSHA == "" || strings.EqualFold(headSHA, "HEAD") {
+		//Why: Best-effort resolve HEAD to a concrete commit SHA for notification/task metadata
+		// without altering ResolvedHead used by diffing logic.
+		if sha, revErr := e.resolveGitRef(prepCtx, repoRoot, opts.Git, "HEAD", false); revErr == nil {
+			headSHA = strings.TrimSpace(sha)
+		} else {
+			headSHA = ""
+		}
+	}
 	return &PreparedReview{
 		Mode:              mode,
 		Project:           strings.TrimSpace(opts.Project),
@@ -333,6 +344,7 @@ func (e *Engine) PrepareReview(ctx context.Context, opts ReviewPrepareOptions) (
 		HeadRef:           headRef,
 		ResolvedBase:      resolvedBase,
 		ResolvedHead:      resolvedHead,
+		HeadSHA:           headSHA,
 		CleanPaths:        cleanPaths,
 		ExcludePaths:      excludePaths,
 		ExcludeCategories: excludeCategories,

@@ -42,6 +42,7 @@ type TaskCompletionEvent struct {
 	Command          string
 	Status           string
 	ExitCode         int
+	HeadSHA          string
 	StartedAt        time.Time
 	FinishedAt       time.Time
 	LogPath          string
@@ -193,6 +194,20 @@ func (n *EmailNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCompl
 	return n.sendFn(sendCtx, addr, n.cfg.SMTPHost, auth, n.fromAddr, n.toAddrs, rawMsg, n.cfg.UseImplicitTLS)
 }
 
+func shortHeadSHA(sha string) string {
+	trimmed := strings.TrimSpace(sha)
+	if len(trimmed) <= 7 {
+		return trimmed
+	}
+	for i := 0; i < len(trimmed); i++ {
+		c := trimmed[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return trimmed
+		}
+	}
+	return trimmed[:7]
+}
+
 func (n *EmailNotifier) formatSubject(event TaskCompletionEvent) string {
 	prefix := sanitizeHeader(strings.TrimSpace(n.cfg.SubjectPrefix))
 	target := sanitizeHeader(strings.TrimSpace(event.Project))
@@ -201,10 +216,14 @@ func (n *EmailNotifier) formatSubject(event TaskCompletionEvent) string {
 	}
 	status := sanitizeHeader(event.Status)
 	taskID := sanitizeHeader(event.TaskID)
-	if prefix == "" {
-		return fmt.Sprintf("[%s] %s (%s)", status, target, taskID)
+	label := taskID
+	if headSHA := shortHeadSHA(sanitizeHeader(event.HeadSHA)); headSHA != "" {
+		label = fmt.Sprintf("%s @ %s", taskID, headSHA)
 	}
-	return fmt.Sprintf("%s [%s] %s (%s)", prefix, status, target, taskID)
+	if prefix == "" {
+		return fmt.Sprintf("[%s] %s (%s)", status, target, label)
+	}
+	return fmt.Sprintf("%s [%s] %s (%s)", prefix, status, target, label)
 }
 
 func formatBody(event TaskCompletionEvent) string {
@@ -217,6 +236,9 @@ func formatBody(event TaskCompletionEvent) string {
 
 	var b strings.Builder
 	fmt.Fprintf(&b, "Task ID:   %s\n", event.TaskID)
+	if headSHA := strings.TrimSpace(event.HeadSHA); headSHA != "" {
+		fmt.Fprintf(&b, "Head SHA:  %s\n", headSHA)
+	}
 	if event.Project != "" {
 		fmt.Fprintf(&b, "Project:   %s\n", event.Project)
 	}

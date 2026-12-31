@@ -570,6 +570,9 @@ func TestPrepareReview_DerivedWorkDirMatchesAuthorizeTaskSubmit(t *testing.T) {
 		t.Fatalf("PrepareReview: %v", err)
 	}
 	defer prep.Cleanup()
+	if prep.HeadSHA != headSHA {
+		t.Fatalf("expected prep.HeadSHA=%q, got %q", headSHA, prep.HeadSHA)
+	}
 
 	cfg := config.Default()
 	cfg.Workspace.Root = wsRoot

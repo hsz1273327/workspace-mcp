@@ -559,6 +559,7 @@ func (m *Manager) notifyBGTaskCompletion(snap BGTaskInfo, bt *bgTask, now time.T
 			Command:          snap.Command,
 			Status:           string(snap.Status),
 			ExitCode:         snap.ExitCode,
+			HeadSHA:          snap.HeadSHA,
 			StartedAt:        snap.StartedAt,
 			FinishedAt:       now,
 			LogPath:          snap.LogPath,

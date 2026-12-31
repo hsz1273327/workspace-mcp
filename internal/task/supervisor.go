@@ -59,6 +59,7 @@ type bgLaunchSpec struct {
 	RepoRoot           string
 	WorkDir            string
 	CommandLabel       string
+	HeadSHA            string
 	WorkflowGuidance   string
 	WorkflowGuidanceFn func() string
 	ReadOnly           bool
@@ -414,6 +415,7 @@ func buildLaunchedBGTask(spec bgLaunchSpec, prep *bgPreparedCmd, a bgTaskLaunchA
 			Command:          spec.CommandLabel,
 			Status:           BGStatusRunning,
 			StartedAt:        time.Now(),
+			HeadSHA:          spec.HeadSHA,
 			LogPath:          a.logPath,
 			RuntimeMode:      a.rtMode,
 			WorkflowGuidance: spec.WorkflowGuidance,
