@@ -52,3 +52,12 @@ func openLeafRegularNoFollow(root *os.Root, base, origPath string) (*os.File, os
 	}
 	return f, stat, nil
 }
+
+// OpenRegularNoFollowOwnedByCurrentUID falls back to OpenRegularNoFollowUnderBase on non-Unix platforms.
+func OpenRegularNoFollowOwnedByCurrentUID(baseDir, filePath string) (*os.File, os.FileInfo, error) {
+	return OpenRegularNoFollowUnderBase(baseDir, filePath)
+}
+
+func linkAcrossPinnedParents(dir *os.Root, _ *os.Root, srcName, _ string, _ *os.Root, dstName, _ string) error {
+	return dir.Link(srcName, dstName)
+}

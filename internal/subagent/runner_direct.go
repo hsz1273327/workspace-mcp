@@ -5,14 +5,17 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
+	"github.com/hsz1273327/workspace-mcp/internal/safefs"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -85,6 +88,10 @@ func sanitizeDirectSubagentEnv(env []string) []string {
 			}
 			continue
 		}
+		if validated, ok := sanitizeDirectEntrypointEnv(upper, val); ok {
+			out = append(out, key+"="+validated)
+			continue
+		}
 		if isAllowedDirectSubagentEnv(upper) {
 			out = append(out, entry)
 		}
@@ -114,12 +121,9 @@ func sanitizeDirectProxyEnvValue(val string) (string, bool) {
 }
 
 func isAllowedDirectSubagentEnv(upperName string) bool {
-	//Why: Preserve container-entrypoint NSS wrapper and cgroup Node.js tuning
-	// variables so direct-runtime subagents (e.g. Node-based pi) work under arbitrary UID:GID.
 	switch upperName {
 	case "PATH", "USER", "LOGNAME", "SHELL", "TERM", "TMPDIR", "TEMP", "TMP",
 		"LANG", "LANGUAGE", "TZ", "NO_COLOR", "FORCE_COLOR", "CI", "NO_PROXY",
-		"LD_PRELOAD", "NSS_WRAPPER_PASSWD", "NSS_WRAPPER_GROUP", "NODE_OPTIONS", "UV_THREADPOOL_SIZE",
 		"LC_ALL", "LC_COLLATE", "LC_CTYPE", "LC_MESSAGES", "LC_MONETARY",
 		"LC_NUMERIC", "LC_TIME", "LC_ADDRESS", "LC_IDENTIFICATION",
 		"LC_MEASUREMENT", "LC_NAME", "LC_PAPER", "LC_TELEPHONE":
@@ -127,6 +131,158 @@ func isAllowedDirectSubagentEnv(upperName string) bool {
 	default:
 		return false
 	}
+}
+
+// sanitizeDirectEntrypointEnv validates the exact entrypoint-generated shapes of
+// high-risk loader and Node.js runtime variables before forwarding them to direct
+// Landlock-confined subagents.
+// Why: Forwarding raw LD_PRELOAD or NODE_OPTIONS would allow ambient shared-object
+// injection into the Landlock helper or arbitrary --require/--import code execution.
+func sanitizeDirectEntrypointEnv(upperName, val string) (string, bool) {
+	trimmed := strings.TrimSpace(val)
+	if trimmed == "" {
+		return "", false
+	}
+	switch upperName {
+	case "LD_PRELOAD":
+		parts := strings.Split(trimmed, ":")
+		for _, p := range parts {
+			if !isTrustedNSSWrapperLibraryPath(p) {
+				return "", false
+			}
+		}
+		return trimmed, true
+	case "NODE_OPTIONS":
+		tokens := strings.Fields(trimmed)
+		if len(tokens) == 0 {
+			return "", false
+		}
+		for _, tok := range tokens {
+			if !strings.HasPrefix(tok, "--v8-pool-size=") {
+				return "", false
+			}
+			if !isBoundedPositiveInt(strings.TrimPrefix(tok, "--v8-pool-size="), 1, 128) {
+				return "", false
+			}
+		}
+		return strings.Join(tokens, " "), true
+	case "UV_THREADPOOL_SIZE":
+		if !isBoundedPositiveInt(trimmed, 1, 128) {
+			return "", false
+		}
+		return trimmed, true
+	case "NSS_WRAPPER_PASSWD":
+		if !isExpectedNSSWrapperFilePath(trimmed, "passwd", os.Getuid()) {
+			return "", false
+		}
+		return trimmed, true
+	case "NSS_WRAPPER_GROUP":
+		if !isExpectedNSSWrapperFilePath(trimmed, "group", os.Getuid()) {
+			return "", false
+		}
+		return trimmed, true
+	default:
+		return "", false
+	}
+}
+
+func isTrustedNSSWrapperLibraryPath(p string) bool {
+	if p == "" || !strings.HasPrefix(p, "/") || filepath.Clean(p) != p {
+		return false
+	}
+	trustedPrefix := strings.HasPrefix(p, "/usr/lib/") ||
+		strings.HasPrefix(p, "/lib/") ||
+		strings.HasPrefix(p, "/usr/local/lib/")
+	if !trustedPrefix {
+		return false
+	}
+	base := filepath.Base(p)
+	return base == "libnss_wrapper.so" || strings.HasPrefix(base, "libnss_wrapper.so.")
+}
+
+func isBoundedPositiveInt(s string, minVal, maxVal int) bool {
+	if len(s) == 0 || len(s) > 4 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(s)
+	return err == nil && n >= minVal && n <= maxVal
+}
+
+func isExpectedNSSWrapperFilePath(p, expectedBase string, uid int) bool {
+	if p == "" || !filepath.IsAbs(p) || filepath.Clean(p) != p {
+		return false
+	}
+	if filepath.Base(p) != expectedBase {
+		return false
+	}
+	parentDir := filepath.Dir(p)
+	prefix := fmt.Sprintf("workspace-mcp-nss-%d.", uid)
+	if !strings.HasPrefix(filepath.Base(parentDir), prefix) {
+		return false
+	}
+	grandParent := filepath.Dir(parentDir)
+	tmpDir := filepath.Clean(os.TempDir())
+	return grandParent == "/tmp" || grandParent == tmpDir
+}
+
+// stageDirectNSSWrapperFiles copies validated NSS_WRAPPER_PASSWD and
+// NSS_WRAPPER_GROUP files into the subagent's ephemeral tempDir and rewrites
+// the env entries to point at the copied files.
+// Why: Landlock grants read/write access to tempDir without exposing /tmp, so
+// staging copies inside tempDir lets libnss_wrapper resolve arbitrary UID:GID
+// inside the sandbox while closing any TOCTOU window on the original /tmp files.
+func copyNSSWrapperFile(srcPath, tempDir, dstName string) (string, bool) {
+	const maxNSSFileBytes = 64 * 1024
+	if srcPath == "" {
+		return "", false
+	}
+	f, info, err := safefs.OpenRegularNoFollowOwnedByCurrentUID(filepath.Dir(srcPath), srcPath)
+	if err != nil {
+		return "", false
+	}
+	defer func() { _ = f.Close() }()
+	if info.Size() > maxNSSFileBytes {
+		return "", false
+	}
+	data, err := io.ReadAll(io.LimitReader(f, maxNSSFileBytes+1))
+	if err != nil || len(data) > maxNSSFileBytes {
+		return "", false
+	}
+	dstPath := filepath.Join(tempDir, dstName)
+	if err := os.WriteFile(dstPath, data, 0o400); err != nil {
+		return "", false
+	}
+	return dstPath, true
+}
+
+func stageDirectNSSWrapperFiles(env []string, tempDir string) []string {
+	out := make([]string, 0, len(env))
+	for _, entry := range env {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			out = append(out, entry)
+			continue
+		}
+		key, val := entry[:eq], entry[eq+1:]
+		switch strings.ToUpper(key) {
+		case "NSS_WRAPPER_PASSWD":
+			if staged, ok := copyNSSWrapperFile(val, tempDir, "nss_passwd"); ok {
+				out = append(out, key+"="+staged)
+			}
+		case "NSS_WRAPPER_GROUP":
+			if staged, ok := copyNSSWrapperFile(val, tempDir, "nss_group"); ok {
+				out = append(out, key+"="+staged)
+			}
+		default:
+			out = append(out, entry)
+		}
+	}
+	return out
 }
 
 func (e *Engine) prepareDirectCommand(
@@ -157,6 +313,7 @@ func (e *Engine) prepareDirectCommand(
 			return nil, fmt.Errorf("create direct review temp dir: %w", mkErr)
 		}
 		releaseFn = func() { _ = os.RemoveAll(reviewTmpDir) }
+		cmdEnv = stageDirectNSSWrapperFiles(cmdEnv, reviewTmpDir)
 		cmdEnv = security.MergeEnvPairs(cmdEnv, []string{"HOME=" + reviewTmpDir})
 		var extraRO []string
 		if nodePath, lookErr := exec.LookPath("node"); lookErr == nil && nodePath != "" {
@@ -188,6 +345,7 @@ func (e *Engine) prepareDirectCommand(
 			return nil, fmt.Errorf("create direct scoped dispatch temp dir: %w", mkErr)
 		}
 		releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
+		cmdEnv = stageDirectNSSWrapperFiles(cmdEnv, dispatchTmpDir)
 		cmdEnv = security.MergeEnvPairs(cmdEnv, []string{"HOME=" + dispatchTmpDir})
 
 		var rwDirs []string
@@ -242,6 +400,7 @@ func (e *Engine) prepareDirectCommand(
 			return nil, fmt.Errorf("create direct dispatch temp dir: %w", mkErr)
 		}
 		releaseFn = func() { _ = os.RemoveAll(dispatchTmpDir) }
+		cmdEnv = stageDirectNSSWrapperFiles(cmdEnv, dispatchTmpDir)
 		cmdEnv = security.MergeEnvPairs(cmdEnv, []string{"HOME=" + dispatchTmpDir})
 
 		var rwDirs []string

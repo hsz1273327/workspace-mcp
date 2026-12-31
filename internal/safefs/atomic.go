@@ -67,14 +67,20 @@ func pinRelativeParent(dir *os.Root, parentRel string) (*os.Root, bool, error) {
 	return sub, true, nil
 }
 
+// Test hooks for deterministic race/rollback verification in RenameNoOverwriteInRoot.
+var (
+	beforeRenameLinkHook      func(srcParent, dstParent *os.Root, srcLeaf, dstLeaf string)
+	afterRenameLinkVerifyHook func(dstParent *os.Root, dstLeaf string) error
+)
+
 func RenameNoOverwriteInRoot(dir *os.Root, srcName, dstName string) error {
 	if dir == nil {
 		return fmt.Errorf("safefs: pinned root must not be nil")
 	}
 	//Why: os.Root.Link/Remove resolve in-root symlinks on multi-segment paths.
-	// Pin both source and destination parent directories segment-by-segment so
-	// intermediate symlink swaps are rejected, Remove only uses single leaf names,
-	// and cross-dir links verify the linked leaf inode inside the pinned dst parent.
+	// Pin both source and destination parent directories segment-by-segment,
+	// hard-link strictly via single leaf names on pinned parent dirfds, verify
+	// post-link inode identity (rolling back on mismatch), and unlink via leaf.
 	srcDir, srcLeaf, err := splitParentLeaf(srcName)
 	if err != nil {
 		return fmt.Errorf("safefs: invalid staged path %q: %w", srcName, err)
@@ -90,6 +96,17 @@ func RenameNoOverwriteInRoot(dir *os.Root, srcName, dstName string) error {
 	if closeSrc {
 		defer func() { _ = srcParent.Close() }()
 	}
+	dstParent := srcParent
+	if srcDir != dstDir {
+		var closeDst bool
+		dstParent, closeDst, err = pinRelativeParent(dir, dstDir)
+		if err != nil {
+			return fmt.Errorf("safefs: pin destination parent %q: %w", dstDir, err)
+		}
+		if closeDst {
+			defer func() { _ = dstParent.Close() }()
+		}
+	}
 	srcInfo, err := srcParent.Lstat(srcLeaf)
 	if err != nil {
 		return fmt.Errorf("safefs: lstat staged %q: %w", srcName, err)
@@ -97,37 +114,33 @@ func RenameNoOverwriteInRoot(dir *os.Root, srcName, dstName string) error {
 	if srcInfo.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%w: staged source %q is a symlink", ErrDestinationCollision, srcName)
 	}
+	if beforeRenameLinkHook != nil {
+		beforeRenameLinkHook(srcParent, dstParent, srcLeaf, dstLeaf)
+	}
 	if srcDir == dstDir {
-		if err := srcParent.Link(srcLeaf, dstLeaf); err != nil {
-			if errors.Is(err, os.ErrExist) {
-				return fmt.Errorf("%w: %s", ErrAlreadyExists, dstName)
-			}
-			return fmt.Errorf("safefs: link %q -> %q: %w", srcName, dstName, err)
-		}
-		if err := srcParent.Remove(srcLeaf); err != nil {
-			if cleanupErr := srcParent.Remove(dstLeaf); cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {
-				return fmt.Errorf("%w (%s): remove staged %q failed (%v); rollback remove failed (%v)", ErrResidualDestination, dstName, srcName, err, cleanupErr)
-			}
-			return fmt.Errorf("safefs: remove staged %q: %w", srcName, err)
-		}
-		return nil
+		err = srcParent.Link(srcLeaf, dstLeaf)
+	} else {
+		err = linkAcrossPinnedParents(dir, srcParent, srcName, srcLeaf, dstParent, dstName, dstLeaf)
 	}
-	dstParent, closeDst, err := pinRelativeParent(dir, dstDir)
 	if err != nil {
-		return fmt.Errorf("safefs: pin destination parent %q: %w", dstDir, err)
-	}
-	if closeDst {
-		defer func() { _ = dstParent.Close() }()
-	}
-	if err := dir.Link(srcName, dstName); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			return fmt.Errorf("%w: %s", ErrAlreadyExists, dstName)
 		}
 		return fmt.Errorf("safefs: link %q -> %q: %w", srcName, dstName, err)
 	}
 	dstInfo, statErr := dstParent.Lstat(dstLeaf)
-	if statErr != nil || !os.SameFile(srcInfo, dstInfo) {
-		return fmt.Errorf("%w: destination %q did not resolve inside pinned parent after link", ErrDestinationCollision, dstName)
+	verifyErr := statErr
+	if verifyErr == nil && (dstInfo.Mode()&os.ModeSymlink != 0 || !os.SameFile(srcInfo, dstInfo)) {
+		verifyErr = fmt.Errorf("inode mismatch or symlink at %q", dstName)
+	}
+	if verifyErr == nil && afterRenameLinkVerifyHook != nil {
+		verifyErr = afterRenameLinkVerifyHook(dstParent, dstLeaf)
+	}
+	if verifyErr != nil {
+		if cleanupErr := dstParent.Remove(dstLeaf); cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {
+			return fmt.Errorf("%w (%s): post-link verify failed (%v); rollback remove failed (%v)", ErrResidualDestination, dstName, verifyErr, cleanupErr)
+		}
+		return fmt.Errorf("%w: destination %q failed post-link verification: %v", ErrDestinationCollision, dstName, verifyErr)
 	}
 	if err := srcParent.Remove(srcLeaf); err != nil {
 		if cleanupErr := dstParent.Remove(dstLeaf); cleanupErr != nil && !errors.Is(cleanupErr, os.ErrNotExist) {

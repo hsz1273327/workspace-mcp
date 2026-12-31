@@ -166,22 +166,28 @@ func objFaceHasValidRefs(line []byte, vertCount int) bool {
 	if vertCount <= 0 {
 		return false
 	}
-	i := 0
-	n := len(line)
+	//Why: Tokenize with the same ECMAScript whitespace predicate (isECMASpace)
+	// used by countSpaceTokensUpTo and the JS viewer's line.split(/\s+/) so
+	// \f/\v/NBSP/U+FEFF separators never diverge between server and viewer.
+	rem := line
 	fieldIdx := 0
-	for i < n {
-		for i < n && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r') {
-			i++
+	for len(rem) > 0 {
+		r, sz := utf8.DecodeRune(rem)
+		if isECMASpace(r) {
+			rem = rem[sz:]
+			continue
 		}
-		if i >= n {
-			break
+		tokEnd := 0
+		for tokEnd < len(rem) {
+			tr, tsz := utf8.DecodeRune(rem[tokEnd:])
+			if isECMASpace(tr) {
+				break
+			}
+			tokEnd += tsz
 		}
-		start := i
-		for i < n && line[i] != ' ' && line[i] != '\t' && line[i] != '\r' {
-			i++
-		}
+		tok := rem[:tokEnd]
+		rem = rem[tokEnd:]
 		if fieldIdx > 0 {
-			tok := line[start:i]
 			if slash := bytes.IndexByte(tok, '/'); slash >= 0 {
 				tok = tok[:slash]
 			}

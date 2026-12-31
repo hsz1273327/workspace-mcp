@@ -3,8 +3,10 @@
 package safefs
 
 import (
+	"errors"
 	"fmt"
 	"os"
+	"runtime"
 
 	"golang.org/x/sys/unix"
 )
@@ -73,4 +75,50 @@ func openLeafRegularNoFollow(root *os.Root, base, origPath string) (*os.File, os
 		return nil, nil, fmt.Errorf("safefs: source file %q changed concurrently during open", origPath)
 	}
 	return f, stat, nil
+}
+
+// OpenRegularNoFollowOwnedByCurrentUID opens a regular non-symlink file beneath
+// baseDir and verifies via kernel fstat that it is owned by the current UID.
+func OpenRegularNoFollowOwnedByCurrentUID(baseDir, filePath string) (*os.File, os.FileInfo, error) {
+	f, stat, err := OpenRegularNoFollowUnderBase(baseDir, filePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	var st unix.Stat_t
+	if err := unix.Fstat(int(f.Fd()), &st); err != nil {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("safefs: fstat uid for %q: %w", filePath, err)
+	}
+	runtime.KeepAlive(f)
+	if int(st.Uid) != os.Getuid() {
+		_ = f.Close()
+		return nil, nil, fmt.Errorf("safefs: file %q is owned by uid %d, want %d", filePath, st.Uid, os.Getuid())
+	}
+	return f, stat, nil
+}
+
+// linkAcrossPinnedParents creates a hard link from srcLeaf in srcParent to
+// dstLeaf in dstParent using unix.Linkat on the pinned parent directory fds so
+// no multi-segment path resolution or intermediate symlink swap can occur.
+func linkAcrossPinnedParents(_ *os.Root, srcParent *os.Root, _, srcLeaf string, dstParent *os.Root, _, dstLeaf string) error {
+	srcDirFile, err := srcParent.Open(".")
+	if err != nil {
+		return fmt.Errorf("open pinned source parent dir: %w", err)
+	}
+	defer func() { _ = srcDirFile.Close() }()
+	dstDirFile, err := dstParent.Open(".")
+	if err != nil {
+		return fmt.Errorf("open pinned destination parent dir: %w", err)
+	}
+	defer func() { _ = dstDirFile.Close() }()
+	//Why: unix.Linkat with AT_SYMLINK_FOLLOW unset (flags=0) operates strictly on
+	// single leaf names inside the already-pinned parent dirfds, eliminating the
+	// multi-segment symlink resolution window of os.Root.Link.
+	err = unix.Linkat(int(srcDirFile.Fd()), srcLeaf, int(dstDirFile.Fd()), dstLeaf, 0)
+	runtime.KeepAlive(srcDirFile)
+	runtime.KeepAlive(dstDirFile)
+	if errors.Is(err, unix.EEXIST) {
+		return os.ErrExist
+	}
+	return err
 }

@@ -4,8 +4,10 @@ on:
   release:
     types: [published]
 
+# Why: Key concurrency by release tag instead of a single global group so a third
+# rapid release never cancels a queued release build and silently skips its tag.
 concurrency:
-  group: docker-release
+  group: docker-release-${{ github.event.release.tag_name || github.ref }}
   cancel-in-progress: false
 
 permissions:

@@ -6,8 +6,6 @@ import (
 	"io/fs"
 	"sort"
 	"strings"
-	"unicode"
-	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/safefs"
 )
@@ -239,15 +237,16 @@ func isSafeDesignDocName(name string) bool {
 	if len(name) == 0 || len(name) > MaxDesignDocNameLen {
 		return false
 	}
-	if !utf8.ValidString(name) {
+	if strings.HasPrefix(name, " ") || strings.HasSuffix(name, " ") || strings.Contains(name, "  ") || strings.Contains(name, "..") {
 		return false
 	}
-	//Why: Restrict design doc filenames injected into agent prompts to graphic,
-	// non-format, non-line-separator runes and reject commas/quotes so repository
-	// filenames cannot spoof list boundaries or inject prompt instructions.
-	for _, r := range name {
-		if !unicode.IsGraphic(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) ||
-			r == ',' || r == '"' || r == '\'' || r == '`' || r == '\n' || r == '\r' {
+	//Why: Use a strict structural allowlist (ASCII letters/digits, '.', '_', '-',
+	// and single interior spaces) instead of a punctuation blocklist so untrusted
+	// repository filenames cannot smuggle prompt-injection punctuation or markup.
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		isAlphaNum := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+		if !isAlphaNum && c != '.' && c != '_' && c != '-' && c != ' ' {
 			return false
 		}
 	}
@@ -272,54 +271,65 @@ func insertTopDesignDoc(top []string, name string, limit int) []string {
 	return top
 }
 
+// maxDesignDocScanEntries bounds total directory entries scanned by
+// DiscoverDesignDocs so an adversarial docs/design directory cannot stall
+// synchronous branch operations while holding the repository write lock.
+const maxDesignDocScanEntries = 2048
+
 // DiscoverDesignDocs returns a bounded, lexicographically sorted list of regular
 // non-hidden *.md filenames directly under <repoRoot>/docs/design (filenames
-// only, never file contents), plus the total count of qualifying files found.
+// only, never file contents), plus the count of qualifying files observed within
+// the best-effort maxDesignDocScanEntries scan cap.
 //
 // Why: Reuses safefs.OpenPinnedRoot + safefs.OpenPinnedSubdirNoCreate so each
 // path segment is inode-pinned (closing symlink-swap TOCTOU even within
 // repoRoot), and silently returns empty when docs/design is absent or
 // unreadable so branch transitions never fail.
 func DiscoverDesignDocs(repoRoot string) ([]string, int) {
+	top, total, _ := discoverDesignDocsBounded(repoRoot)
+	return top, total
+}
+
+func discoverDesignDocsBounded(repoRoot string) ([]string, int, bool) {
 	rootDir := strings.TrimSpace(repoRoot)
 	if rootDir == "" {
-		return nil, 0
+		return nil, 0, false
 	}
 	repoPinned, _, err := safefs.OpenPinnedRoot(rootDir)
 	if err != nil {
-		return nil, 0
+		return nil, 0, false
 	}
 	defer func() { _ = repoPinned.Close() }()
 
 	designRoot, err := safefs.OpenPinnedSubdirNoCreate(repoPinned, "docs/design")
 	if err != nil {
-		return nil, 0
+		return nil, 0, false
 	}
 	defer func() { _ = designRoot.Close() }()
 
 	dir, err := designRoot.Open(".")
 	if err != nil {
-		return nil, 0
+		return nil, 0, false
 	}
 	defer func() { _ = dir.Close() }()
 
-	//Why: Stream all directory entries in bounded chunks while keeping only the
-	// lexicographically smallest MaxDesignDocs names in memory so large dirs
-	// remain deterministic, report exact totals, and use O(MaxDesignDocs) RAM.
-	//Why: Cap total scanned entries so an adversarial docs/design directory cannot
-	// stall synchronous branch operations while holding the repo write lock.
+	//Why: Stream entries in bounded chunks keeping only the lexicographically
+	// smallest MaxDesignDocs names in O(MaxDesignDocs) RAM. Stop after
+	// maxDesignDocScanEntries and report truncated=true so callers never render
+	// a misleading exact total when a directory exceeds the scan budget.
 	const readChunkSize = 64
-	const maxScanEntries = 2048
 	top := make([]string, 0, MaxDesignDocs)
 	total := 0
 	scanned := 0
-	for scanned < maxScanEntries {
+	truncated := false
+	for {
 		entries, readErr := dir.ReadDir(readChunkSize)
 		for _, entry := range entries {
-			scanned++
-			if scanned > maxScanEntries {
+			if scanned >= maxDesignDocScanEntries {
+				truncated = true
 				break
 			}
+			scanned++
 			name := entry.Name()
 			if strings.HasPrefix(name, ".") || !strings.HasSuffix(strings.ToLower(name), ".md") {
 				continue
@@ -340,11 +350,11 @@ func DiscoverDesignDocs(repoRoot string) ([]string, int) {
 			total++
 			top = insertTopDesignDoc(top, name, MaxDesignDocs)
 		}
-		if readErr == io.EOF || len(entries) == 0 || readErr != nil {
+		if truncated || readErr == io.EOF || len(entries) == 0 || readErr != nil {
 			break
 		}
 	}
-	return top, total
+	return top, total, truncated
 }
 
 // BuildBranchGuidance renders built-in progressive-disclosure guidance for
@@ -395,9 +405,11 @@ func BuildBranchGuidanceForActionWithTemplates(branch string, action BranchActio
 		parts = append(parts, base)
 	}
 	if phaseIncludesDesignDocs(phase) {
-		docs, total := DiscoverDesignDocs(repoRoot)
+		docs, total, truncated := discoverDesignDocsBounded(repoRoot)
 		if len(docs) > 0 {
-			if total > len(docs) {
+			if truncated {
+				parts = append(parts, fmt.Sprintf("Design docs (%d/%d+): %s.", len(docs), total, strings.Join(docs, ", ")))
+			} else if total > len(docs) {
 				parts = append(parts, fmt.Sprintf("Design docs (%d/%d): %s.", len(docs), total, strings.Join(docs, ", ")))
 			} else {
 				parts = append(parts, fmt.Sprintf("Design docs: %s.", strings.Join(docs, ", ")))

@@ -2,15 +2,36 @@ package netguard
 
 import "testing"
 
-func TestMatrixAndTrailingDotTraversalRejected(t *testing.T) {
-	for _, bad := range []string{"..;", "..;x", ".;", ".. ", "..."} {
-		if err := ValidatePathParam(bad); err == nil {
-			t.Errorf("ValidatePathParam(%q) = nil, want error", bad)
+func TestValidatePathParamAndResolvedPathRejectMatrixAndDotSpaceTraversal(t *testing.T) {
+	badParams := []string{
+		"..;jsessionid=1",
+		".;foo=bar",
+		"abc;def",
+		".. ",
+		"...",
+		".. .",
+		".. ..",
+	}
+	for _, p := range badParams {
+		if err := ValidatePathParam(p); err == nil {
+			t.Errorf("ValidatePathParam(%q) = nil, want error", p)
 		}
 	}
-	for _, p := range []string{"/api/v1/..;/secret", "/api/v1/..;x/secret", "/api/v1/%2e%2e;/secret", "/api/v1/..%20/secret"} {
+
+	badPaths := []string{
+		"/api/v1/..;jsessionid=1/secret",
+		"/api/v1/.. ./secret",
+		"/api/v1/%2e%2e%20./secret",
+		"/api/v1/..%20../secret",
+		"/api/v1/.../secret",
+	}
+	for _, p := range badPaths {
 		if err := ValidateResolvedPath("/api/v1", p); err == nil {
-			t.Errorf("ValidateResolvedPath(%q) = nil, want error", p)
+			t.Errorf("ValidateResolvedPath(/api/v1, %q) = nil, want error", p)
 		}
+	}
+
+	if err := ValidateResolvedPath("/api/v1", "/api/v1/repos/workspace-mcp"); err != nil {
+		t.Errorf("expected normal path to pass, got %v", err)
 	}
 }

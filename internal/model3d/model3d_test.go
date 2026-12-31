@@ -213,24 +213,36 @@ func TestValidateBinarySTLTriangleCapBoundary(t *testing.T) {
 func TestValidateOBJSingleFaceOverCapAndFEFFSeparators(t *testing.T) {
 	// Single face with MaxViewerTriangles+4 tokens yields MaxViewerTriangles+1 fan triangles -> must reject.
 	var bigFace bytes.Buffer
+	bigFace.WriteString("v 0 0 0\n")
 	bigFace.WriteString("f")
 	for i := 0; i < MaxViewerTriangles+3; i++ {
 		bigFace.WriteString(" 1")
 	}
 	bigFace.WriteByte('\n')
-	if err := ValidateSelfContained("bigface.obj", bigFace.Bytes()); err == nil {
-		t.Fatalf("expected single face with %d tokens to exceed triangle cap", MaxViewerTriangles+4)
+	if err := ValidateSelfContained("bigface.obj", bigFace.Bytes()); err == nil || !strings.Contains(err.Error(), "triangle limit") {
+		t.Fatalf("expected triangle limit error for %d tokens, got %v", MaxViewerTriangles+4, err)
 	}
 
 	// U+FEFF-separated tokens in OBJ must be counted toward the triangle cap.
 	var feffFace bytes.Buffer
+	feffFace.WriteString("v 0 0 0\n")
 	feffFace.WriteString("f")
 	for i := 0; i < MaxViewerTriangles+3; i++ {
 		feffFace.WriteString("\ufeff1")
 	}
 	feffFace.WriteByte('\n')
-	if err := ValidateSelfContained("feff_face.obj", feffFace.Bytes()); err == nil {
-		t.Fatalf("expected FEFF-separated over-cap OBJ face to be rejected")
+	if err := ValidateSelfContained("feff_face.obj", feffFace.Bytes()); err == nil || !strings.Contains(err.Error(), "triangle limit") {
+		t.Fatalf("expected triangle limit error for FEFF-separated over-cap OBJ face, got %v", err)
+	}
+
+	// Valid OBJ faces using \f, \v, NBSP, and U+FEFF separators must match JS \s+ tokenization.
+	for _, payload := range []string{
+		"v 0 0 0\nv 1 0 0\nv 0 1 0\nv 1 1 0\nf 1 2 3\f4\n",
+		"v 0 0 0\nv 1 0 0\nv 0 1 0\nf\v1\u00a02\ufeff3\n",
+	} {
+		if err := ValidateSelfContained("ecma_ws.obj", []byte(payload)); err != nil {
+			t.Fatalf("expected ECMAScript-whitespace OBJ to pass, got %v", err)
+		}
 	}
 }
 

@@ -445,7 +445,7 @@ func checkSubprocessImportBoundary(fset *token.FileSet, file *ast.File, slashPat
 	restrictedSpawnSymbols := map[string]map[string]bool{
 		"os":                        {"StartProcess": true},
 		"syscall":                   {"Exec": true, "ForkExec": true, "StartProcess": true},
-		"golang.org/x/sys/unix":     {"Exec": true, "ForkExec": true},
+		"golang.org/x/sys/unix":     {"Exec": true, "ForkExec": true, "StartProcess": true},
 	}
 	allowedSyscallSpawn := map[allowKey]bool{
 		{File: "internal/security/landlock_linux.go", Func: "MaybeRunLandlockHelper"}: true,
@@ -497,7 +497,7 @@ func checkSubprocessImportBoundary(fset *token.FileSet, file *ast.File, slashPat
 		switch d := decl.(type) {
 		case *ast.FuncDecl:
 			if d.Body != nil {
-				checkNode(d.Body, d.Name.Name)
+				checkNode(d.Body, formatFuncName(d))
 			}
 		default:
 			checkNode(d, pkgInitScope)

@@ -357,13 +357,17 @@ func isDotTraversalSegment(seg string) bool {
 	if semi := strings.IndexByte(seg, ';'); semi >= 0 {
 		seg = seg[:semi]
 	}
-	//Why: Reject ".", "..", and segments that normalize to dots after stripping
-	// matrix params (Tomcat/Spring `;...`) or trailing spaces/dots (IIS/Windows).
-	trimmed := strings.TrimRight(seg, " ")
-	if trimmed == "." || trimmed == ".." {
-		return true
+	if seg == "" {
+		return false
 	}
-	return len(trimmed) > 0 && strings.Trim(trimmed, ".") == ""
+	//Why: Reject ".", "..", and mixed trailing dot/space traversal forms (e.g.
+	// ".. .", ".. ..") after stripping matrix params (Tomcat/Spring `;...`) or
+	// trailing dots/spaces (IIS/Windows).
+	base := strings.TrimRight(seg, ". ")
+	if base == "" {
+		return strings.ContainsRune(seg, '.')
+	}
+	return base == "." || base == ".."
 }
 
 func expandPathParams(tmpl string, params map[string]string) (string, error) {

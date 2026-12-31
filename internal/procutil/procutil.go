@@ -257,9 +257,6 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	waitDone := make(chan error, 1)
 	waitBeforeReapFn := waitBeforeReapInWaitFn
 	go func() {
-		//Why: Always close the pidfd pin inside the waiter goroutine AFTER cmd.Wait()
-		// returns so bounded fallback returns never close the pin while cmd is still live.
-		defer reaped.ClosePin()
 		//Why: Always run WaitBeforeReap before cmd.Wait() (even when pidfd_open
 		// succeeded), because Linux pidfd does not reserve numeric PID/PGID after reap.
 		// Quiescing lingering same-PGID descendants while the leader is still an
@@ -282,6 +279,10 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		// terminate a live process instead of hanging indefinitely on <-waitDone.
 		err := cmd.Wait()
 		reaped.MarkReaped()
+		//Why: Close the pidfd pin synchronously BEFORE signaling waitDone so callers
+		// reusing the same ReapGuard immediately after WaitWithContext returns cannot
+		// race with a stale post-send defer closing the newly installed pin.
+		reaped.ClosePin()
 		waitDone <- err
 	}()
 

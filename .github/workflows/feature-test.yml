@@ -55,7 +55,8 @@ jobs:
       - name: Run golangci-lint
         uses: golangci/golangci-lint-action@9fae48acfc02a90574d7c304a1758ef9895495fa # v7
         with:
-          version: v2.1.6
+          # Why: go.mod targets Go 1.25.0; v2.1.6 was built with go1.24 and fails to load config. Pin to v2.15.0 to match the DevContainer toolchain.
+          version: v2.15.0
 
   compile-check:
     name: Compile Check

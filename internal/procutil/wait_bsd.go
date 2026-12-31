@@ -9,6 +9,9 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+// kqueueFn is a test hook around unix.Kqueue.
+var kqueueFn = unix.Kqueue
+
 // WaitBeforeReap blocks until cmd's leader process exits WITHOUT reaping it via
 // kqueue(EVFILT_PROC, NOTE_EXIT). Returning true guarantees the leader is still
 // an un-reaped zombie whose PID/PGID cannot be recycled until cmd.Wait() runs,
@@ -19,7 +22,7 @@ func WaitBeforeReap(cmd *exec.Cmd) bool {
 	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 || cmd.ProcessState != nil {
 		return false
 	}
-	kq, err := unix.Kqueue()
+	kq, err := kqueueFn()
 	if err != nil {
 		return false
 	}
