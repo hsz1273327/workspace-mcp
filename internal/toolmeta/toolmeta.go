@@ -58,8 +58,7 @@ func (c AccessClass) ReadOnlyHint() bool {
 	return c == AccessReadOnly
 }
 
-// FeatureGate identifies the deployment-level toggle controlling whether a built-in
-// or fixed sideload tool is registered on the server.
+// FeatureGate identifies the deployment-level toggle controlling whether a built-in tool is registered on the server.
 // GateCustomAPI is resolved from per-tool config rather than BuiltinEnabled.
 type FeatureGate uint8
 
@@ -73,8 +72,6 @@ const (
 	GatePreview
 	GateSubagentReview
 	GateSubagentDispatch
-	GateBlender
-	GateComfyUI
 	GateCustomAPI
 )
 
@@ -88,17 +85,14 @@ type FeatureFlags struct {
 	Preview          bool
 	SubagentReview   bool
 	SubagentDispatch bool
-	Blender          bool
-	ComfyUI          bool
 }
 
 // ToolSpec describes a single tool's immutable metadata in the catalog.
 type ToolSpec struct {
-	Name           string
-	Domain         Domain
-	Access         AccessClass
-	RequiresBGTask bool
-	Gate           FeatureGate
+	Name   string
+	Domain Domain
+	Access AccessClass
+	Gate   FeatureGate
 }
 
 // ValidateToolName enforces the global canonical tool naming invariant:
@@ -145,17 +139,8 @@ func BuiltInSpecs() []ToolSpec {
 	}
 }
 
-// FixedSideloadSpecs returns a fresh copy of the compile-time fixed sideload tools.
-// These names are permanently reserved in the Catalog regardless of whether configured.
-func FixedSideloadSpecs() []ToolSpec {
-	return []ToolSpec{
-		{Name: "blender_run", Domain: DomainSideload, Access: AccessWrite, RequiresBGTask: true, Gate: GateBlender},
-		{Name: "comfyui_run", Domain: DomainSideload, Access: AccessWrite, RequiresBGTask: true, Gate: GateComfyUI},
-	}
-}
-
-// BuiltinEnabled reports whether a static built-in or fixed sideload tool is enabled
-// under the given deployment-level FeatureFlags.
+// BuiltinEnabled reports whether a static built-in tool is enabled under the
+// given deployment-level FeatureFlags.
 // GateUnknown and GateCustomAPI always return false (custom API tools are enabled via per-tool config).
 func BuiltinEnabled(spec ToolSpec, flags FeatureFlags) bool {
 	switch spec.Gate {
@@ -173,17 +158,13 @@ func BuiltinEnabled(spec ToolSpec, flags FeatureFlags) bool {
 		return flags.SubagentReview
 	case GateSubagentDispatch:
 		return flags.SubagentDispatch
-	case GateBlender:
-		return flags.Blender
-	case GateComfyUI:
-		return flags.ComfyUI
 	default:
 		return false
 	}
 }
 
-// Catalog is an immutable, globally unique registry of all known tools (built-in,
-// fixed sideload, and declared custom API tools).
+// Catalog is an immutable, globally unique registry of all known static tools
+// (built-in and declared custom API tools).
 type Catalog struct {
 	byName map[string]ToolSpec
 	sorted []ToolSpec

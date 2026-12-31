@@ -54,12 +54,6 @@ func validateStageA(c *Config) (*toolmeta.Catalog, toolmeta.FeatureFlags, toolme
 	if err := validateSubagentConfig(c.Sideload.Subagent, c.Server, c.Workspace.Root); err != nil {
 		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
-	if err := validateBlenderConfig(c.Sideload.Blender, c.Execution, c.Workspace.Root, c.Sideload.Assets); err != nil {
-		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
-	}
-	if err := validateComfyUIConfig(c.Sideload.ComfyUI, c.Execution, c.Workspace.Root, c.Sideload.Assets); err != nil {
-		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
-	}
 	customSpecs, facts, err := validateCustomAPITools(c.Sideload.CustomAPITools, c.Server)
 	if err != nil {
 		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
@@ -80,9 +74,8 @@ func validateStageA(c *Config) (*toolmeta.Catalog, toolmeta.FeatureFlags, toolme
 		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
 
-	allSpecs := make([]toolmeta.ToolSpec, 0, len(toolmeta.BuiltInSpecs())+len(toolmeta.FixedSideloadSpecs())+len(customSpecs))
+	allSpecs := make([]toolmeta.ToolSpec, 0, len(toolmeta.BuiltInSpecs())+len(customSpecs))
 	allSpecs = append(allSpecs, toolmeta.BuiltInSpecs()...)
-	allSpecs = append(allSpecs, toolmeta.FixedSideloadSpecs()...)
 	allSpecs = append(allSpecs, customSpecs...)
 	cat, err := toolmeta.BuildCatalog(allSpecs)
 	if err != nil {
@@ -103,8 +96,6 @@ func deriveFeatureFlags(c *Config) toolmeta.FeatureFlags {
 		Preview:          strings.TrimSpace(c.Preview.RedisURL) != "",
 		SubagentReview:   c.Sideload.Subagent.Enabled && c.Sideload.Subagent.ReviewEnabled,
 		SubagentDispatch: c.Sideload.Subagent.Enabled && c.Sideload.Subagent.DispatchEnabled,
-		Blender:          strings.TrimSpace(c.Sideload.Blender.Endpoint) != "" || strings.TrimSpace(c.Sideload.Blender.Binary) != "",
-		ComfyUI:          strings.TrimSpace(c.Sideload.ComfyUI.URL) != "",
 	}
 }
 

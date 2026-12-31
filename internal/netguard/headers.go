@@ -40,8 +40,8 @@ func ValidateStaticHeaderName(name string) error {
 }
 
 // ValidateSecretHeaderName enforces the shared outbound header-name predicate
-// for HeadersEnv and BlenderConfig.AuthHeader: rejects hop-by-hop and reserved
-// transport/framing headers while allowing Authorization and custom auth headers.
+// for HeadersEnv: rejects hop-by-hop and reserved transport/framing headers
+// while allowing Authorization and custom auth headers.
 func ValidateSecretHeaderName(name string) error {
 	if err := validateHeaderToken(name); err != nil {
 		return err

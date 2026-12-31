@@ -12,45 +12,8 @@ import (
 type SideloadConfig struct {
 	Subagent       SubagentConfig        `json:"subagent" yaml:"subagent"`
 	Assets         AssetsConfig          `json:"assets" yaml:"assets"`
-	Blender        BlenderConfig         `json:"blender" yaml:"blender"`
-	ComfyUI        ComfyUIConfig         `json:"comfyui" yaml:"comfyui"`
 	CustomAPITools []CustomAPIToolConfig `json:"custom_api_tools,omitempty" yaml:"custom_api_tools,omitempty"`
 	MCPServers     []MCPServerConfig     `json:"mcp_servers,omitempty" yaml:"mcp_servers,omitempty"`
-}
-
-// BlenderConfig configures the optional sideloaded Blender render/export runner.
-// When both Endpoint and Binary are empty, blender_run is disabled.
-type BlenderConfig struct {
-	Endpoint            string   `json:"endpoint" yaml:"endpoint"`
-	Binary              string   `json:"binary" yaml:"binary"`
-	AuthHeader          string   `json:"auth_header" yaml:"auth_header"`
-	AuthTokenEnv        string   `json:"auth_token_env" yaml:"auth_token_env"`
-	Timeout             Duration `json:"timeout" yaml:"timeout"`
-	QueueWaitTimeout    Duration `json:"queue_wait_timeout" yaml:"queue_wait_timeout"`
-	MaxQueueDepth       int      `json:"max_queue_depth" yaml:"max_queue_depth"`
-	MaxInputBytes       int64    `json:"max_input_bytes" yaml:"max_input_bytes"`
-	MaxOutputBytes      int64    `json:"max_output_bytes" yaml:"max_output_bytes"`
-	MaxArtifacts        int      `json:"max_artifacts" yaml:"max_artifacts"`
-	MaxTotalOutputBytes int64    `json:"max_total_output_bytes" yaml:"max_total_output_bytes"`
-	AllowRedirects      bool     `json:"allow_redirects" yaml:"allow_redirects"`
-	AllowPrivateDNS     bool     `json:"allow_private_dns" yaml:"allow_private_dns"`
-	AllowedEnv          []string `json:"allowed_env,omitempty" yaml:"allowed_env,omitempty"`
-}
-
-// ComfyUIConfig configures the optional sideloaded ComfyUI workflow runner.
-// When URL is empty, comfyui_run is disabled.
-type ComfyUIConfig struct {
-	URL                   string            `json:"url" yaml:"url"`
-	WorkflowsDir          string            `json:"workflows_dir" yaml:"workflows_dir"`
-	HeadersEnv            map[string]string `json:"headers_env,omitempty" yaml:"headers_env,omitempty"`
-	Timeout               Duration          `json:"timeout" yaml:"timeout"`
-	PollInterval          Duration          `json:"poll_interval" yaml:"poll_interval"`
-	MaxConcurrent         int               `json:"max_concurrent" yaml:"max_concurrent"`
-	MaxArtifactBytes      int64             `json:"max_artifact_bytes" yaml:"max_artifact_bytes"`
-	MaxArtifacts          int               `json:"max_artifacts" yaml:"max_artifacts"`
-	MaxTotalArtifactBytes int64             `json:"max_total_artifact_bytes" yaml:"max_total_artifact_bytes"`
-	AllowRedirects        bool              `json:"allow_redirects" yaml:"allow_redirects"`
-	AllowPrivateDNS       bool              `json:"allow_private_dns" yaml:"allow_private_dns"`
 }
 
 // CustomAPIToolConfig defines a host-reachable custom HTTP API exposed as a single MCP tool.

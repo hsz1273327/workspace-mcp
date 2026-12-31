@@ -243,10 +243,6 @@ func (c *Config) SecretEnvNames() []string {
 	}
 	add(c.Sideload.Subagent.ReviewHTTP.BearerTokenEnv)
 
-	add(c.Sideload.Blender.AuthTokenEnv)
-	for _, envName := range c.Sideload.ComfyUI.HeadersEnv {
-		add(envName)
-	}
 	for _, ct := range c.Sideload.CustomAPITools {
 		for _, ep := range ct.Endpoints {
 			for _, envName := range ep.HeadersEnv {

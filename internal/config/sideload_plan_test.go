@@ -2,6 +2,8 @@ package config
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -168,12 +170,6 @@ func TestRuntimePlan_IsolationFingerprintAndSecrets(t *testing.T) {
 	cfg := Default()
 	cfg.Workspace.Root = "/tmp/ws"
 	cfg.Auth.LocalDevBypass = true
-	cfg.Sideload.Blender.Endpoint = "https://blender.example.com"
-	cfg.Sideload.Blender.AuthHeader = "Authorization"
-	cfg.Sideload.Blender.AuthTokenEnv = "BLENDER_TOKEN"
-	cfg.Sideload.ComfyUI.URL = "https://comfy.example.com"
-	cfg.Sideload.ComfyUI.WorkflowsDir = "/opt/comfy/workflows"
-	cfg.Sideload.ComfyUI.HeadersEnv = map[string]string{"X-Api-Key": "COMFY_KEY"}
 	cfg.Sideload.CustomAPITools = []CustomAPIToolConfig{{
 		ToolName:         "weather_api",
 		URL:              "https://api.weather.example.com",
@@ -195,28 +191,24 @@ func TestRuntimePlan_IsolationFingerprintAndSecrets(t *testing.T) {
 		t.Fatalf("Resolve failed: %v", err)
 	}
 	// Mutating original cfg must not affect sealed plan.
-	cfg.Sideload.Blender.AuthTokenEnv = "MUTATED"
-	if got := plan.Sideload().Blender.AuthTokenEnv; got != "BLENDER_TOKEN" {
+	cfg.Sideload.CustomAPITools[0].Endpoints[0].HeadersEnv["Authorization"] = "MUTATED"
+	if got := plan.Sideload().CustomAPITools[0].Endpoints[0].HeadersEnv["Authorization"]; got != "WEATHER_TOKEN" {
 		t.Fatalf("plan was mutated via input cfg: got %q", got)
 	}
 	// Mutating returned section copy must not affect plan.
 	sl := plan.Sideload()
-	sl.ComfyUI.HeadersEnv["X-Api-Key"] = "MUTATED"
-	if got := plan.Sideload().ComfyUI.HeadersEnv["X-Api-Key"]; got != "COMFY_KEY" {
+	sl.CustomAPITools[0].Endpoints[0].HeadersEnv["Authorization"] = "MUTATED"
+	if got := plan.Sideload().CustomAPITools[0].Endpoints[0].HeadersEnv["Authorization"]; got != "WEATHER_TOKEN" {
 		t.Fatalf("plan was mutated via returned section copy: got %q", got)
 	}
 
 	secrets := strings.Join(plan.SecretEnvNames(), ",")
-	for _, want := range []string{"BLENDER_TOKEN", "COMFY_KEY", "WEATHER_TOKEN"} {
-		if !strings.Contains(secrets, want) {
-			t.Fatalf("expected SecretEnvNames to contain %q, got %q", want, secrets)
-		}
+	if !strings.Contains(secrets, "WEATHER_TOKEN") {
+		t.Fatalf("expected SecretEnvNames to contain WEATHER_TOKEN, got %q", secrets)
 	}
 
-	if !plan.ConfiguredEnabled().Contains("blender_run") ||
-		!plan.ConfiguredEnabled().Contains("comfyui_run") ||
-		!plan.ConfiguredEnabled().Contains("weather_api") {
-		t.Fatalf("expected sideload tools in ConfiguredEnabled, got %v", plan.ConfiguredEnabled().Names())
+	if !plan.ConfiguredEnabled().Contains("weather_api") {
+		t.Fatalf("expected weather_api in ConfiguredEnabled, got %v", plan.ConfiguredEnabled().Names())
 	}
 
 	defCfg := Default()
@@ -279,4 +271,55 @@ func TestStageA_AuthOriginBypassAndServiceTokenValidation(t *testing.T) {
 	if _, err := Resolve(cfg); err == nil || !strings.Contains(err.Error(), "conflicts") {
 		t.Fatalf("expected origin conflict error, got %v", err)
 	}
+}
+
+func TestLoadRejectsRemovedBlenderAndComfyUISideloadKeys(t *testing.T) {
+	cases := []struct {
+		name string
+		ext  string
+		body string
+		want string
+	}{
+		{name: "yaml blender", ext: ".yaml", body: "sideload:\n  blender:\n    enabled: true\n", want: `"sideload.blender" is not supported`},
+		{name: "yaml comfyui", ext: ".yaml", body: "sideload:\n  comfyui:\n    enabled: true\n", want: `"sideload.comfyui" is not supported`},
+		{name: "json blender", ext: ".json", body: `{"sideload":{"blender":{"enabled":true}}}`, want: `"sideload.blender" is not supported`},
+		{name: "json comfyui", ext: ".json", body: `{"sideload":{"comfyui":{"enabled":true}}}`, want: `"sideload.comfyui" is not supported`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "config"+tc.ext)
+			if err := os.WriteFile(path, []byte(tc.body), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			_, err := Load(path)
+			if err == nil || !strings.Contains(err.Error(), tc.want) || !strings.Contains(err.Error(), "sideload.mcp_servers") {
+				t.Fatalf("expected migration error containing %q and sideload.mcp_servers, got %v", tc.want, err)
+			}
+		})
+	}
+}
+
+func TestApplyEnvRejectsRemovedBlenderAndComfyUIEnvVars(t *testing.T) {
+	for _, key := range []string{"WORKSPACE_MCP_BLENDER_ENDPOINT", "WORKSPACE_MCP_COMFYUI_URL"} {
+		t.Run(key, func(t *testing.T) {
+			cfg := Default()
+			err := ApplyEnv(cfg, func(k string) (string, bool) {
+				if k == key {
+					return "http://127.0.0.1:8765", true
+				}
+				return "", false
+			})
+			if err == nil || !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "sideload.mcp_servers") {
+				t.Fatalf("expected migration error for %s pointing to sideload.mcp_servers, got %v", key, err)
+			}
+		})
+	}
+
+	t.Run("production LoadBytes path", func(t *testing.T) {
+		t.Setenv("WORKSPACE_MCP_BLENDER_ENDPOINT", "http://127.0.0.1:8765")
+		_, err := LoadBytes([]byte("auth:\n  local_dev_bypass: true\nworkspace:\n  root: /tmp/ws\n"), "yaml")
+		if err == nil || !strings.Contains(err.Error(), "WORKSPACE_MCP_BLENDER_ENDPOINT") || !strings.Contains(err.Error(), "sideload.mcp_servers") {
+			t.Fatalf("expected LoadBytes migration error for WORKSPACE_MCP_BLENDER_ENDPOINT, got %v", err)
+		}
+	})
 }

@@ -14,7 +14,7 @@ import (
 const sideloadRollbackTimeout = 10 * time.Second
 
 // SideloadModule defines lifecycle hooks for an optional sideloaded capability
-// (e.g. custom_api_tools, comfyui, blender) registered inside ServerRuntime.
+// (e.g. custom_api_tools, mcp_servers) registered inside ServerRuntime.
 type SideloadModule interface {
 	Name() string
 	Start(srv *sdkmcp.Server, mux *http.ServeMux) error
