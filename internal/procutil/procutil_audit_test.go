@@ -474,3 +474,54 @@ func TestWaitWithContextIgnoresConcurrentClosePinWhileWaitActive(t *testing.T) {
 		t.Fatalf("expected 0 pidfds for reaped PID %d after WaitWithContext, got %d", cmd.Process.Pid, got)
 	}
 }
+
+func TestWaitWithContextBoundedFallbackReleasesPinAndWaitActive(t *testing.T) {
+	if !probeLinuxPidfdUsable() {
+		t.Skip("pidfd not supported in this environment")
+	}
+	origWait := waitBeforeReapInWaitFn
+	origHandle := processHasKernelHandleFn
+	origSend := pidfdSendSignalFn
+	defer func() {
+		waitBeforeReapInWaitFn = origWait
+		processHasKernelHandleFn = origHandle
+		pidfdSendSignalFn = origSend
+	}()
+
+	waitBeforeReapInWaitFn = func(_ *exec.Cmd) bool { return false }
+	processHasKernelHandleFn = func(_ *exec.Cmd) bool { return false }
+	pidfdSendSignalFn = func(_ int, _ unix.Signal, _ *unix.Siginfo, _ int) error {
+		return syscall.EPERM
+	}
+
+	cmd := exec.Command("sleep", "5")
+	cmd.WaitDelay = 80 * time.Millisecond
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	baseline := countProcSelfPidfdsForPID(t, cmd.Process.Pid)
+
+	guard := &ReapGuard{}
+	if !guard.Pin(cmd) {
+		_ = cmd.Process.Kill()
+		_ = cmd.Wait()
+		t.Fatalf("expected guard.Pin(cmd) to succeed")
+	}
+	defer func() {
+		_ = cmd.Process.Kill()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer cancel()
+	waitErr, timedOut := WaitWithContext(ctx, cmd, guard, nil)
+	if !timedOut || waitErr == nil || !strings.Contains(waitErr.Error(), "process group kill failed without safe leader fallback") {
+		t.Fatalf("expected bounded-fallback timeout error, got (err=%v, timedOut=%v)", waitErr, timedOut)
+	}
+	guard.ClosePin()
+	if guard.Pinned() {
+		t.Fatalf("expected guard pin released after bounded-fallback return")
+	}
+	if got := countProcSelfPidfdsForPID(t, cmd.Process.Pid); got > baseline {
+		t.Fatalf("expected <= baseline (%d) pidfds after bounded-fallback return + ClosePin, got %d (leaked pidfd)", baseline, got)
+	}
+}

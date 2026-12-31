@@ -461,6 +461,14 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 					case waitErr = <-waitDone:
 						timer.Stop()
 					case <-timer.C:
+						//Why: WaitWithContext is returning early without waiting for waitDone;
+						// release ownedPin and clear waitActive now so a stuck cmd.Wait() cannot
+						// leak the pidfd or leave caller ClosePin() permanently disabled. The
+						// waiter goroutine's later closePinIfSame(ownedPin) is idempotent.
+						reaped.closePinIfSame(ownedPin)
+						reaped.mu.Lock()
+						reaped.waitActive = false
+						reaped.mu.Unlock()
 						waitErr = fmt.Errorf("procutil: process group kill failed without safe leader fallback: %w", unsafeKillErr)
 					}
 				} else {
