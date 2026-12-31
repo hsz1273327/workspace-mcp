@@ -4,8 +4,11 @@ package procutil
 
 import (
 	"context"
+	"errors"
+	"os"
 	"os/exec"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -37,26 +40,57 @@ func TestWaitBeforeReapRejectsAlreadyReapedWithoutCallingWaitid(t *testing.T) {
 	}
 }
 
-func TestWaitWithContextClosesPinBeforeReturning(t *testing.T) {
+func TestWaitWithContextClosesOwnedPinBeforeReturningAndPreservesNewerPin(t *testing.T) {
+	if !probeLinuxPidfdUsable() {
+		t.Skip("pidfd not supported in this environment")
+	}
 	cmd := exec.Command("true")
 	ConfigureManagedProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("cmd.Start: %v", err)
 	}
 	reaped := &ReapGuard{}
+	reaped.Pin(cmd)
+	reaped.mu.Lock()
+	installedPin := reaped.pin
+	reaped.mu.Unlock()
+	if installedPin == nil || !installedPin.Pinned() {
+		t.Fatalf("expected active pidfd pin before WaitWithContext")
+	}
 	if err, _ := WaitWithContext(context.Background(), cmd, reaped, nil); err != nil {
 		t.Fatalf("WaitWithContext: %v", err)
 	}
-	// Pin must already be closed/cleared synchronously before WaitWithContext returns.
 	reaped.mu.Lock()
 	remainingPin := reaped.pin
 	reaped.mu.Unlock()
-	if remainingPin != nil {
-		t.Fatalf("expected ReapGuard pin to be detached before WaitWithContext returned")
+	if remainingPin != nil || installedPin.Pinned() {
+		t.Fatalf("expected owned pin detached and closed before WaitWithContext returned")
 	}
+
+	// Verify closePinIfSame never detaches/closes a newer pin installed on the reused guard.
+	cmd2 := exec.Command("sleep", "2")
+	if err := cmd2.Start(); err != nil {
+		t.Fatalf("cmd2.Start: %v", err)
+	}
+	defer func() {
+		_ = cmd2.Process.Kill()
+		_ = cmd2.Wait()
+	}()
+	reaped.Pin(cmd2)
+	reaped.closePinIfSame(installedPin)
+	reaped.mu.Lock()
+	currentPin := reaped.pin
+	reaped.mu.Unlock()
+	if currentPin == nil || !currentPin.MatchesCmd(cmd2) {
+		t.Fatalf("stale closePinIfSame unexpectedly detached newer command's pin")
+	}
+	reaped.ClosePin()
 }
 
 func TestProcessGroupPinConcurrentSignalAndCloseRace(t *testing.T) {
+	if !probeLinuxPidfdUsable() {
+		t.Skip("pidfd not supported in this environment")
+	}
 	cmd := exec.Command("sleep", "2")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("cmd.Start: %v", err)
@@ -67,14 +101,18 @@ func TestProcessGroupPinConcurrentSignalAndCloseRace(t *testing.T) {
 	}()
 	pin := PinProcessGroup(cmd)
 	if pin == nil {
-		t.Skip("pidfd not supported in this environment")
+		t.Skip("pidfd_open unavailable")
+	}
+	// Positive harmless signal must succeed before Close() (exercises mutex + pidfd_send_signal).
+	if err := pin.Signal(syscall.SIGCONT); err != nil {
+		t.Fatalf("expected SIGCONT to succeed before Close, got %v", err)
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go func() {
 		defer wg.Done()
 		for i := 0; i < 100; i++ {
-			_ = pin.Signal(0)
+			_ = pin.Signal(syscall.SIGCONT)
 		}
 	}()
 	go func() {
@@ -83,8 +121,8 @@ func TestProcessGroupPinConcurrentSignalAndCloseRace(t *testing.T) {
 		pin.Close()
 	}()
 	wg.Wait()
-	if err := pin.Signal(0); err == nil {
-		t.Fatalf("expected Signal(0) to return error after Close()")
+	if err := pin.Signal(syscall.SIGCONT); !errors.Is(err, os.ErrProcessDone) {
+		t.Fatalf("expected os.ErrProcessDone after Close(), got %v", err)
 	}
 }
 

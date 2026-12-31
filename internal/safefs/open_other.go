@@ -5,6 +5,7 @@ package safefs
 import (
 	"fmt"
 	"os"
+	"runtime"
 )
 
 // OpenRegularNoFollow opens a regular file inside a pinned parent os.Root while
@@ -53,11 +54,14 @@ func openLeafRegularNoFollow(root *os.Root, base, origPath string) (*os.File, os
 	return f, stat, nil
 }
 
-// OpenRegularNoFollowOwnedByCurrentUID falls back to OpenRegularNoFollowUnderBase on non-Unix platforms.
-func OpenRegularNoFollowOwnedByCurrentUID(baseDir, filePath string) (*os.File, os.FileInfo, error) {
-	return OpenRegularNoFollowUnderBase(baseDir, filePath)
+// OpenRegularNoFollowOwnedByCurrentUID fails closed on non-Unix platforms where
+// POSIX UID/mode verification is unavailable.
+func OpenRegularNoFollowOwnedByCurrentUID(_, filePath string) (*os.File, os.FileInfo, error) {
+	return nil, nil, fmt.Errorf("safefs: UID-owned no-follow open for %q is unsupported on %s", filePath, runtime.GOOS)
 }
 
-func linkAcrossPinnedParents(dir *os.Root, _ *os.Root, srcName, _ string, _ *os.Root, dstName, _ string) error {
-	return dir.Link(srcName, dstName)
+// linkAcrossPinnedParents fails closed on non-Unix platforms rather than falling
+// back to multi-segment os.Root.Link path resolution.
+func linkAcrossPinnedParents(_ *os.Root, _ *os.Root, _, _ string, _ *os.Root, _, _ string) error {
+	return fmt.Errorf("%w: cross-directory pinned-parent link is unsupported on %s", ErrDestinationCollision, runtime.GOOS)
 }

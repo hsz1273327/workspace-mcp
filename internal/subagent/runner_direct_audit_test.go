@@ -29,10 +29,17 @@ func TestSanitizeDirectSubagentEnvValidatesEntrypointVars(t *testing.T) {
 		}
 	}
 
+	// RPM-family /usr/lib64/libnss_wrapper.so probed by docker-entrypoint.sh must be preserved.
+	if gotLib64 := sanitizeDirectSubagentEnv([]string{"LD_PRELOAD=/usr/lib64/libnss_wrapper.so"}); !slices.Contains(gotLib64, "LD_PRELOAD=/usr/lib64/libnss_wrapper.so") {
+		t.Fatalf("expected /usr/lib64/libnss_wrapper.so preserved, got %v", gotLib64)
+	}
+
 	malicious := []string{
 		"LD_PRELOAD=/tmp/evil.so",
 		"LD_PRELOAD=/usr/lib/../tmp/libnss_wrapper.so",
 		"LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libnss_wrapper.so:/tmp/evil.so",
+		"LD_PRELOAD=/usr/lib/ /tmp/evil.so /usr/lib/libnss_wrapper.so",
+		"LD_PRELOAD=/usr/lib/\t/tmp/evil.so\t/usr/lib/libnss_wrapper.so",
 		"NODE_OPTIONS=--require=/tmp/evil.js",
 		"NODE_OPTIONS=--v8-pool-size=4 --import=file:///tmp/evil.mjs",
 		"NODE_OPTIONS=--v8-pool-size=999",
@@ -89,5 +96,19 @@ func TestStageDirectNSSWrapperFilesCopiesRegularAndRejectsSymlinks(t *testing.T)
 	data, err := os.ReadFile(filepath.Join(ephemeral, "nss_passwd"))
 	if err != nil || !strings.Contains(string(data), "u:x:1000:1000") {
 		t.Fatalf("unexpected staged passwd content: %q, %v", data, err)
+	}
+
+	// Symlinked workspace-mcp-nss-* parent directory must also be rejected.
+	symlinkParent := filepath.Join(os.TempDir(), fmt.Sprintf("workspace-mcp-nss-%d.symlinktest", uid))
+	_ = os.Remove(symlinkParent)
+	if err := os.Symlink(nssDir, symlinkParent); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Remove(symlinkParent) }()
+	outSym := stageDirectNSSWrapperFiles([]string{"NSS_WRAPPER_PASSWD=" + filepath.Join(symlinkParent, "passwd")}, t.TempDir())
+	for _, e := range outSym {
+		if strings.HasPrefix(e, "NSS_WRAPPER_PASSWD=") {
+			t.Fatalf("expected symlinked NSS parent directory to be rejected, got %q", e)
+		}
 	}
 }

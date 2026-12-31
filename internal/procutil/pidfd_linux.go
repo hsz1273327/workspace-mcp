@@ -110,6 +110,7 @@ type ProcessGroupPin struct {
 	once   sync.Once
 	closed atomic.Bool
 	fd     int
+	pid    int
 }
 
 // PinProcessGroup opens a pidfd for cmd.Process on Linux (returning nil if cmd
@@ -124,7 +125,12 @@ func PinProcessGroup(cmd *exec.Cmd) *ProcessGroupPin {
 	if err != nil {
 		return nil
 	}
-	return &ProcessGroupPin{fd: fd}
+	return &ProcessGroupPin{fd: fd, pid: cmd.Process.Pid}
+}
+
+// MatchesCmd reports whether p is pinned to cmd's current leader PID.
+func (p *ProcessGroupPin) MatchesCmd(cmd *exec.Cmd) bool {
+	return p.Pinned() && cmd != nil && cmd.Process != nil && cmd.Process.Pid > 0 && p.pid == cmd.Process.Pid
 }
 
 // Pinned reports whether this handle holds an open pidfd for the started leader

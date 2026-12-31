@@ -4,8 +4,9 @@ on:
   release:
     types: [published]
 
-# Why: Key concurrency by release tag instead of a single global group so a third
-# rapid release never cancels a queued release build and silently skips its tag.
+# Why: Key workflow-level concurrency by release tag so concurrent releases never
+# cancel queued immutable version builds, while :latest promotion is serialized in
+# a dedicated job that verifies the current latest non-prerelease GitHub release.
 concurrency:
   group: docker-release-${{ github.event.release.tag_name || github.ref }}
   cancel-in-progress: false
@@ -35,26 +36,19 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Compute Image Tags
+      - name: Compute Immutable Version Tags
         id: meta
         env:
           TAG: ${{ github.event.release.tag_name }}
-          IS_PRERELEASE: ${{ github.event.release.prerelease }}
           REPO: ${{ github.repository }}
           DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOK: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           REPO_LOWER="$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
           TAGS="ghcr.io/${REPO_LOWER}:${TAG}"
-          if [ "$IS_PRERELEASE" != "true" ]; then
-            TAGS="${TAGS},ghcr.io/${REPO_LOWER}:latest"
-          fi
           if [ -n "$DOCKERHUB_USER" ] && [ -n "$DOCKERHUB_TOK" ]; then
             USER_LOWER="$(echo "$DOCKERHUB_USER" | tr '[:upper:]' '[:lower:]')"
             TAGS="${TAGS},docker.io/${USER_LOWER}/workspace-mcp:${TAG}"
-            if [ "$IS_PRERELEASE" != "true" ]; then
-              TAGS="${TAGS},docker.io/${USER_LOWER}/workspace-mcp:latest"
-            fi
             echo "has_dockerhub=true" >> "$GITHUB_OUTPUT"
           else
             echo "has_dockerhub=false" >> "$GITHUB_OUTPUT"
@@ -79,3 +73,73 @@ jobs:
             VERSION=${{ github.event.release.tag_name }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  promote-latest:
+    name: Promote :latest Tag
+    needs: docker
+    if: ${{ github.event.release.prerelease != true }}
+    runs-on: ubuntu-latest
+    # Why: Serialize :latest tag updates and verify against the GitHub Releases API
+    # that this tag is still the newest stable release before promoting :latest,
+    # preventing out-of-order concurrent builds from regressing :latest.
+    concurrency:
+      group: docker-release-latest
+      cancel-in-progress: false
+    steps:
+      - name: Check Current Latest Stable Release
+        id: latest_check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.event.release.tag_name }}
+          REPO: ${{ github.repository }}
+          DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
+          DOCKERHUB_TOK: ${{ secrets.DOCKERHUB_TOKEN }}
+        run: |
+          LATEST_TAG="$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name')"
+          echo "Current latest stable release: ${LATEST_TAG}, this release: ${TAG}"
+          if [ "$LATEST_TAG" = "$TAG" ]; then
+            echo "should_promote=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_promote=false" >> "$GITHUB_OUTPUT"
+          fi
+          REPO_LOWER="$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
+          echo "ghcr_repo=ghcr.io/${REPO_LOWER}" >> "$GITHUB_OUTPUT"
+          if [ -n "$DOCKERHUB_USER" ] && [ -n "$DOCKERHUB_TOK" ]; then
+            USER_LOWER="$(echo "$DOCKERHUB_USER" | tr '[:upper:]' '[:lower:]')"
+            echo "has_dockerhub=true" >> "$GITHUB_OUTPUT"
+            echo "dockerhub_repo=docker.io/${USER_LOWER}/workspace-mcp" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_dockerhub=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Set up Docker Buildx
+        if: steps.latest_check.outputs.should_promote == 'true'
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+
+      - name: Log in to GHCR
+        if: steps.latest_check.outputs.should_promote == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Log in to Docker Hub (optional)
+        if: steps.latest_check.outputs.should_promote == 'true' && steps.latest_check.outputs.has_dockerhub == 'true'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Retag Multi-Arch Manifest as :latest
+        if: steps.latest_check.outputs.should_promote == 'true'
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+          GHCR_REPO: ${{ steps.latest_check.outputs.ghcr_repo }}
+          HAS_DOCKERHUB: ${{ steps.latest_check.outputs.has_dockerhub }}
+          DOCKERHUB_REPO: ${{ steps.latest_check.outputs.dockerhub_repo }}
+        run: |
+          docker buildx imagetools create -t "${GHCR_REPO}:latest" "${GHCR_REPO}:${TAG}"
+          if [ "$HAS_DOCKERHUB" = "true" ]; then
+            docker buildx imagetools create -t "${DOCKERHUB_REPO}:latest" "${DOCKERHUB_REPO}:${TAG}"
+          fi

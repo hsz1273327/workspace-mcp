@@ -78,9 +78,34 @@ func openLeafRegularNoFollow(root *os.Root, base, origPath string) (*os.File, os
 }
 
 // OpenRegularNoFollowOwnedByCurrentUID opens a regular non-symlink file beneath
-// baseDir and verifies via kernel fstat that it is owned by the current UID.
-func OpenRegularNoFollowOwnedByCurrentUID(baseDir, filePath string) (*os.File, os.FileInfo, error) {
-	f, stat, err := OpenRegularNoFollowUnderBase(baseDir, filePath)
+// anchorDir, walking every intermediate directory without following symlinks,
+// and verifies via kernel fstat that both the immediate parent directory (owned
+// by current UID and non-group/world-writable) and the opened file are owned by
+// the current UID.
+func OpenRegularNoFollowOwnedByCurrentUID(anchorDir, filePath string) (*os.File, os.FileInfo, error) {
+	root, base, err := openParentPinnedUnderBase(anchorDir, filePath)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = root.Close() }()
+	dirFile, err := root.Open(".")
+	if err != nil {
+		return nil, nil, fmt.Errorf("safefs: open pinned parent for %q: %w", filePath, err)
+	}
+	var dirSt unix.Stat_t
+	dirErr := unix.Fstat(int(dirFile.Fd()), &dirSt)
+	runtime.KeepAlive(dirFile)
+	_ = dirFile.Close()
+	if dirErr != nil {
+		return nil, nil, fmt.Errorf("safefs: fstat parent dir for %q: %w", filePath, dirErr)
+	}
+	if int(dirSt.Uid) != os.Getuid() {
+		return nil, nil, fmt.Errorf("safefs: parent dir of %q is owned by uid %d, want %d", filePath, dirSt.Uid, os.Getuid())
+	}
+	if dirSt.Mode&0o022 != 0 {
+		return nil, nil, fmt.Errorf("safefs: parent dir of %q has unsafe permissions %#o", filePath, dirSt.Mode&0o777)
+	}
+	f, stat, err := openLeafRegularNoFollow(root, base, filePath)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -140,6 +140,22 @@ func (g *ReapGuard) ClosePin() {
 	pin.Close()
 }
 
+// closePinIfSame detaches owned from g only if g.pin still points to owned,
+// and always closes owned.
+func (g *ReapGuard) closePinIfSame(owned *ProcessGroupPin) {
+	if owned == nil {
+		return
+	}
+	if g != nil {
+		g.mu.Lock()
+		if g.pin == owned {
+			g.pin = nil
+		}
+		g.mu.Unlock()
+	}
+	owned.Close()
+}
+
 // MarkReaped records that the associated process has been reaped.
 // Blocks until any in-flight DoIfNotReaped callback completes.
 func (g *ReapGuard) MarkReaped() {
@@ -229,8 +245,12 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 	existingSafe := reaped.safePostReapKill.Load()
 	reaped.mu.Unlock()
 	var safePostReapKill bool
-	if existingPin.Pinned() {
+	var ownedPin *ProcessGroupPin
+	//Why: Only reuse an existing pin when it matches cmd's current leader PID so
+	// reusing a ReapGuard across commands never inherits a stale command's pin or flag.
+	if existingPin.MatchesCmd(cmd) {
 		safePostReapKill = existingSafe
+		ownedPin = existingPin
 	} else {
 		//Why: Evaluate ProcessKillSafeAfterReap BEFORE PinProcessGroup opens our own
 		// pidfd so /proc/self/fd inspection only observes Go's internal os.Process pidfd.
@@ -243,6 +263,7 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 			reaped.pin = pin
 			reaped.mu.Unlock()
 			old.Close()
+			ownedPin = pin
 		} else {
 			pin.Close()
 		}
@@ -279,10 +300,10 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 		// terminate a live process instead of hanging indefinitely on <-waitDone.
 		err := cmd.Wait()
 		reaped.MarkReaped()
-		//Why: Close the pidfd pin synchronously BEFORE signaling waitDone so callers
-		// reusing the same ReapGuard immediately after WaitWithContext returns cannot
-		// race with a stale post-send defer closing the newly installed pin.
-		reaped.ClosePin()
+		//Why: Detach and close only this waiter's ownedPin BEFORE signaling waitDone
+		// so neither a normal return nor a late bounded-fallback waiter can ever
+		// detach or close a newer command's pin if the caller reused ReapGuard.
+		reaped.closePinIfSame(ownedPin)
 		waitDone <- err
 	}()
 

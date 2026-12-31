@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"syscall"
+	"unicode"
 
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/safefs"
@@ -145,13 +146,24 @@ func sanitizeDirectEntrypointEnv(upperName, val string) (string, bool) {
 	}
 	switch upperName {
 	case "LD_PRELOAD":
-		parts := strings.Split(trimmed, ":")
+		//Why: glibc ld.so splits LD_PRELOAD on both ':' and ASCII whitespace
+		// (space/tab). Reject any embedded control/whitespace trick by splitting
+		// on ':' and unicode.IsSpace, validating every token, and rejoining with ':'.
+		if strings.ContainsAny(trimmed, " \t\r\n") {
+			return "", false
+		}
+		parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+			return r == ':' || unicode.IsSpace(r)
+		})
+		if len(parts) == 0 {
+			return "", false
+		}
 		for _, p := range parts {
 			if !isTrustedNSSWrapperLibraryPath(p) {
 				return "", false
 			}
 		}
-		return trimmed, true
+		return strings.Join(parts, ":"), true
 	case "NODE_OPTIONS":
 		tokens := strings.Fields(trimmed)
 		if len(tokens) == 0 {
@@ -190,8 +202,17 @@ func isTrustedNSSWrapperLibraryPath(p string) bool {
 	if p == "" || !strings.HasPrefix(p, "/") || filepath.Clean(p) != p {
 		return false
 	}
+	for _, r := range p {
+		if unicode.IsSpace(r) || unicode.IsControl(r) {
+			return false
+		}
+	}
+	//Why: Match all trusted system library prefixes probed by docker-entrypoint.sh
+	// (including /usr/lib64 and /lib64 on RPM-family images).
 	trustedPrefix := strings.HasPrefix(p, "/usr/lib/") ||
+		strings.HasPrefix(p, "/usr/lib64/") ||
 		strings.HasPrefix(p, "/lib/") ||
+		strings.HasPrefix(p, "/lib64/") ||
 		strings.HasPrefix(p, "/usr/local/lib/")
 	if !trustedPrefix {
 		return false
@@ -241,7 +262,10 @@ func copyNSSWrapperFile(srcPath, tempDir, dstName string) (string, bool) {
 	if srcPath == "" {
 		return "", false
 	}
-	f, info, err := safefs.OpenRegularNoFollowOwnedByCurrentUID(filepath.Dir(srcPath), srcPath)
+	//Why: Anchor at the parent of the workspace-mcp-nss-<uid>.* dir (/tmp or
+	// os.TempDir()) so OpenRegularNoFollowOwnedByCurrentUID rejects a symlinked
+	// workspace-mcp-nss-* directory and verifies its UID/0700 ownership.
+	f, info, err := safefs.OpenRegularNoFollowOwnedByCurrentUID(filepath.Dir(filepath.Dir(srcPath)), srcPath)
 	if err != nil {
 		return "", false
 	}
