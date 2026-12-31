@@ -2,6 +2,7 @@ package mcpbridge
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -400,4 +401,126 @@ func TestBridgeConcurrentCallAndCloseRace(t *testing.T) {
 		t.Fatalf("second Close failed: %v", err)
 	}
 	wg.Wait()
+}
+
+func TestBoundedReadCloserExactAndOverflow(t *testing.T) {
+	// Exact limit succeeds cleanly.
+	rExact := &boundedReadCloser{rc: io.NopCloser(strings.NewReader("12345")), limit: 5}
+	got, err := io.ReadAll(rExact)
+	if err != nil {
+		t.Fatalf("expected exact-limit read to succeed, got: %v", err)
+	}
+	if string(got) != "12345" {
+		t.Fatalf("expected %q, got %q", "12345", string(got))
+	}
+
+	// Limit+1 returns ResponseTooLarge without delivering the overflow byte.
+	rOver := &boundedReadCloser{rc: io.NopCloser(strings.NewReader("123456")), limit: 5}
+	buf := make([]byte, 16)
+	var delivered []byte
+	var gotErr error
+	for {
+		n, err := rOver.Read(buf)
+		delivered = append(delivered, buf[:n]...)
+		if err != nil {
+			gotErr = err
+			break
+		}
+	}
+	if code, ok := errcode.CodeOf(gotErr); !ok || code != errcode.ResponseTooLarge {
+		t.Fatalf("expected ResponseTooLarge, got %v", gotErr)
+	}
+	if len(delivered) != 5 {
+		t.Fatalf("expected at most 5 bytes delivered before error, got %d (%q)", len(delivered), string(delivered))
+	}
+}
+
+func TestBridgeCloseTimeoutOnStalledDelete(t *testing.T) {
+	srv := mcp.NewServer(&mcp.Implementation{Name: "stall-del", Version: "1.0.0"}, nil)
+	srv.AddTool(&mcp.Tool{Name: "ping", InputSchema: map[string]any{"type": "object"}},
+		func(context.Context, *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			return &mcp.CallToolResult{}, nil
+		})
+	mcpHandler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil)
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			select {
+			case <-time.After(3 * time.Second):
+			case <-r.Context().Done():
+			}
+			return
+		}
+		mcpHandler.ServeHTTP(w, r)
+	}))
+	defer ts.Close()
+
+	b, _, err := Start(context.Background(), []ServerConfig{{
+		Name:    "stall",
+		Enabled: true,
+		URL:     ts.URL,
+		Timeout: 200 * time.Millisecond,
+	}})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	start := time.Now()
+	_ = b.Close()
+	if elapsed := time.Since(start); elapsed > 1500*time.Millisecond {
+		t.Fatalf("Close hung for %s despite 200ms client timeout", elapsed)
+	}
+}
+
+func TestBridgeConcurrentCloseWaitsForCompletion(t *testing.T) {
+	started := make(chan struct{})
+	release := make(chan struct{})
+	srv := mcp.NewServer(&mcp.Implementation{Name: "slow-call", Version: "1.0.0"}, nil)
+	srv.AddTool(&mcp.Tool{Name: "slow", InputSchema: map[string]any{"type": "object"}},
+		func(ctx context.Context, _ *mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+			close(started)
+			select {
+			case <-release:
+			case <-ctx.Done():
+			}
+			return &mcp.CallToolResult{}, nil
+		})
+	ts := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return srv }, nil))
+	defer ts.Close()
+
+	b, _, err := Start(context.Background(), []ServerConfig{{
+		Name:    "cclose",
+		Enabled: true,
+		URL:     ts.URL,
+		Timeout: 5 * time.Second,
+	}})
+	if err != nil {
+		t.Fatalf("Start failed: %v", err)
+	}
+
+	callDone := make(chan struct{})
+	go func() {
+		defer close(callDone)
+		_, _ = b.CallTool(context.Background(), "cclose", "slow", map[string]any{})
+	}()
+	<-started
+
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	errs := make([]error, 0, 2)
+	for i := 0; i < 2; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			e := b.Close()
+			mu.Lock()
+			errs = append(errs, e)
+			mu.Unlock()
+		}()
+	}
+	close(release)
+	wg.Wait()
+	<-callDone
+	if len(errs) != 2 || errs[0] != errs[1] {
+		t.Fatalf("expected identical close errors across concurrent callers, got %v", errs)
+	}
 }

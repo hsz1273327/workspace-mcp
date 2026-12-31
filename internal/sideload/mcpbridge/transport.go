@@ -1,7 +1,6 @@
 package mcpbridge
 
 import (
-	"errors"
 	"io"
 	"net/http"
 	"net/url"
@@ -106,21 +105,25 @@ type boundedReadCloser struct {
 }
 
 func (b *boundedReadCloser) Read(p []byte) (int, error) {
-	if b.read > b.limit {
-		return 0, errcode.Newf(errcode.ResponseTooLarge, "upstream MCP response exceeds limit of %d bytes", b.limit)
+	if len(p) == 0 {
+		return 0, nil
 	}
-	remaining := b.limit - b.read + 1
+	if b.read >= b.limit {
+		//Why: Probe one byte into a scratch buffer so callers never receive bytes
+		// beyond max_response_bytes before observing ResponseTooLarge.
+		var probe [1]byte
+		n, err := b.rc.Read(probe[:])
+		if n > 0 {
+			return 0, errcode.Newf(errcode.ResponseTooLarge, "upstream MCP response exceeds limit of %d bytes", b.limit)
+		}
+		return 0, err
+	}
+	remaining := b.limit - b.read
 	if int64(len(p)) > remaining {
 		p = p[:remaining]
 	}
 	n, err := b.rc.Read(p)
 	b.read += int64(n)
-	if b.read > b.limit {
-		return n, errcode.Newf(errcode.ResponseTooLarge, "upstream MCP response exceeds limit of %d bytes", b.limit)
-	}
-	if err != nil && !errors.Is(err, io.EOF) {
-		return n, err
-	}
 	return n, err
 }
 

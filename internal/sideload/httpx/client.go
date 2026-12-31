@@ -225,6 +225,7 @@ func (c *Client) HTTPClient() *http.Client {
 	return &http.Client{
 		Transport:     c.httpClient.Transport,
 		CheckRedirect: c.httpClient.CheckRedirect,
+		Timeout:       c.timeout,
 	}
 }
 

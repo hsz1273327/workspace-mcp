@@ -101,10 +101,11 @@ type Bridge struct {
 	moduleCtx    context.Context
 	cancelModule context.CancelFunc
 
-	mu       sync.Mutex
-	stopping bool
-	closed   bool
-	inFlight sync.WaitGroup
+	mu        sync.Mutex
+	stopping  bool
+	closeOnce sync.Once
+	closeErr  error
+	inFlight  sync.WaitGroup
 
 	servers  map[string]*serverConn
 	tools    []DiscoveredTool
@@ -449,25 +450,22 @@ func (b *Bridge) Close() error {
 	if b == nil {
 		return nil
 	}
-	b.mu.Lock()
-	if b.closed {
-		b.mu.Unlock()
-		return nil
-	}
-	b.stopping = true
-	b.closed = true
-	b.mu.Unlock()
+	//Why: sync.Once ensures concurrent Close callers all block until shutdown and
+	// session cleanup finish, and observe the identical scrubbed error result.
+	b.closeOnce.Do(func() {
+		b.StopAccepting()
+		b.CancelActive()
+		b.inFlight.Wait()
 
-	b.CancelActive()
-	b.inFlight.Wait()
-
-	var errs []error
-	for _, sc := range b.servers {
-		if sc.session != nil {
-			if err := sc.session.Close(); err != nil {
-				errs = append(errs, errors.New(sc.redactor.ScrubString(err.Error())))
+		var errs []error
+		for _, sc := range b.servers {
+			if sc.session != nil {
+				if err := sc.session.Close(); err != nil {
+					errs = append(errs, errors.New(sc.redactor.ScrubString(err.Error())))
+				}
 			}
 		}
-	}
-	return errors.Join(errs...)
+		b.closeErr = errors.Join(errs...)
+	})
+	return b.closeErr
 }
