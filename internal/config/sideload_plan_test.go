@@ -298,3 +298,20 @@ func TestLoadRejectsRemovedBlenderAndComfyUISideloadKeys(t *testing.T) {
 		})
 	}
 }
+
+func TestApplyEnvRejectsRemovedBlenderAndComfyUIEnvVars(t *testing.T) {
+	for _, key := range []string{"WORKSPACE_MCP_BLENDER_ENDPOINT", "WORKSPACE_MCP_COMFYUI_URL"} {
+		t.Run(key, func(t *testing.T) {
+			cfg := Default()
+			err := ApplyEnv(cfg, func(k string) (string, bool) {
+				if k == key {
+					return "http://127.0.0.1:8765", true
+				}
+				return "", false
+			})
+			if err == nil || !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "sideload.mcp_servers") {
+				t.Fatalf("expected migration error for %s pointing to sideload.mcp_servers, got %v", key, err)
+			}
+		})
+	}
+}

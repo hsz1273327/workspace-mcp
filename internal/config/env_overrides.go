@@ -19,10 +19,12 @@ func ApplyEnv(cfg *Config, lookup EnvLookup) error {
 	if cfg == nil {
 		return fmt.Errorf("config cannot be nil")
 	}
+	useProcessEnv := lookup == nil
 	if lookup == nil {
 		lookup = os.LookupEnv
 	}
 	steps := []func(*Config, EnvLookup) error{
+		func(_ *Config, l EnvLookup) error { return rejectRemovedSideloadEnvOverrides(l, useProcessEnv) },
 		applyServerWorkspaceEnvOverrides,
 		applyAssetsPreviewEnvOverrides,
 		applyAuthEnvOverrides,
@@ -33,6 +35,53 @@ func ApplyEnv(cfg *Config, lookup EnvLookup) error {
 	for _, step := range steps {
 		if err := step(cfg, lookup); err != nil {
 			return err
+		}
+	}
+	return nil
+}
+
+var removedSideloadEnvKeys = []string{
+	"WORKSPACE_MCP_BLENDER_ENDPOINT",
+	"WORKSPACE_MCP_BLENDER_BINARY",
+	"WORKSPACE_MCP_BLENDER_AUTH_HEADER",
+	"WORKSPACE_MCP_BLENDER_AUTH_TOKEN_ENV",
+	"WORKSPACE_MCP_BLENDER_TIMEOUT",
+	"WORKSPACE_MCP_BLENDER_QUEUE_WAIT_TIMEOUT",
+	"WORKSPACE_MCP_BLENDER_MAX_QUEUE_DEPTH",
+	"WORKSPACE_MCP_BLENDER_MAX_INPUT_BYTES",
+	"WORKSPACE_MCP_BLENDER_MAX_OUTPUT_BYTES",
+	"WORKSPACE_MCP_BLENDER_MAX_ARTIFACTS",
+	"WORKSPACE_MCP_BLENDER_MAX_TOTAL_OUTPUT_BYTES",
+	"WORKSPACE_MCP_BLENDER_ALLOW_REDIRECTS",
+	"WORKSPACE_MCP_BLENDER_ALLOW_PRIVATE_DNS",
+	"WORKSPACE_MCP_BLENDER_ALLOWED_ENV",
+	"WORKSPACE_MCP_COMFYUI_URL",
+	"WORKSPACE_MCP_COMFYUI_WORKFLOWS_DIR",
+	"WORKSPACE_MCP_COMFYUI_TIMEOUT",
+	"WORKSPACE_MCP_COMFYUI_POLL_INTERVAL",
+	"WORKSPACE_MCP_COMFYUI_MAX_CONCURRENT",
+	"WORKSPACE_MCP_COMFYUI_MAX_ARTIFACT_BYTES",
+	"WORKSPACE_MCP_COMFYUI_MAX_ARTIFACTS",
+	"WORKSPACE_MCP_COMFYUI_MAX_TOTAL_ARTIFACT_BYTES",
+	"WORKSPACE_MCP_COMFYUI_ALLOW_REDIRECTS",
+	"WORKSPACE_MCP_COMFYUI_ALLOW_PRIVATE_DNS",
+}
+
+func rejectRemovedSideloadEnvOverrides(lookup EnvLookup, scanProcessEnv bool) error {
+	for _, key := range removedSideloadEnvKeys {
+		if envTrimmed(lookup, key) != "" {
+			return fmt.Errorf(`environment variable %q is not supported; configure Blender/ComfyUI as external Streamable HTTP MCP servers under "sideload.mcp_servers" (see docs/deployment-and-resources.md)`, key)
+		}
+	}
+	if scanProcessEnv {
+		for _, entry := range os.Environ() {
+			key, val, ok := strings.Cut(entry, "=")
+			if !ok || strings.TrimSpace(val) == "" {
+				continue
+			}
+			if strings.HasPrefix(key, "WORKSPACE_MCP_BLENDER_") || strings.HasPrefix(key, "WORKSPACE_MCP_COMFYUI_") {
+				return fmt.Errorf(`environment variable %q is not supported; configure Blender/ComfyUI as external Streamable HTTP MCP servers under "sideload.mcp_servers" (see docs/deployment-and-resources.md)`, key)
+			}
 		}
 	}
 	return nil
