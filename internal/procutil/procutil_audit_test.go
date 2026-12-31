@@ -7,6 +7,8 @@ import (
 	"errors"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -275,6 +277,34 @@ func TestWaitWithContextTransfersSameCmdPinFromReapedGuardWithoutAliasing(t *tes
 	}
 }
 
+func countProcSelfPidfdsForPID(t *testing.T, pid int) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("ReadDir /proc/self/fd: %v", err)
+	}
+	wantLine := "Pid:\t" + strconv.Itoa(pid)
+	count := 0
+	for _, entry := range entries {
+		name := entry.Name()
+		target, err := os.Readlink("/proc/self/fd/" + name)
+		if err != nil || target != "anon_inode:[pidfd]" {
+			continue
+		}
+		info, err := os.ReadFile("/proc/self/fdinfo/" + name)
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(string(info), "\n") {
+			if strings.TrimSpace(line) == wantLine {
+				count++
+				break
+			}
+		}
+	}
+	return count
+}
+
 func TestReapGuardConcurrentSameCmdPinNoLeakOrFalseSafePostReapKill(t *testing.T) {
 	if !probeLinuxPidfdUsable() {
 		t.Skip("pidfd not supported in this environment")
@@ -288,17 +318,17 @@ func TestReapGuardConcurrentSameCmdPinNoLeakOrFalseSafePostReapKill(t *testing.T
 		_ = cmd.Wait()
 	}()
 
-	// Hook processHasKernelHandleFn to verify no sibling pidfd is ever open while probing.
+	// Snapshot baseline /proc/self/fd pidfd count (Go's internal os.Process pidfd, if any).
+	baseline := countProcSelfPidfdsForPID(t, cmd.Process.Pid)
+
 	origHandle := processHasKernelHandleFn
 	var aliasDetected atomic.Bool
 	guard := &ReapGuard{}
 	processHasKernelHandleFn = func(c *exec.Cmd) bool {
-		guard.mu.Lock()
-		if guard.pin != nil && guard.pin.Pinned() {
+		// Any extra open pidfd for cmd.Process.Pid beyond baseline proves a sibling Pin leaked/aliased.
+		if countProcSelfPidfdsForPID(t, c.Process.Pid) > baseline {
 			aliasDetected.Store(true)
 		}
-		guard.mu.Unlock()
-		// Simulate Go lacking CLONE_PIDFD so SafePostReapKill must remain false.
 		return false
 	}
 	defer func() { processHasKernelHandleFn = origHandle }()
@@ -315,15 +345,80 @@ func TestReapGuardConcurrentSameCmdPinNoLeakOrFalseSafePostReapKill(t *testing.T
 		}()
 	}
 	wg.Wait()
-	defer guard.ClosePin()
 
 	if aliasDetected.Load() {
-		t.Fatalf("concurrent Pin probed ProcessKillSafeAfterReap while a sibling pin was still attached")
+		t.Fatalf("concurrent Pin observed an extra sibling pidfd in /proc/self/fd during probe")
 	}
 	if guard.SafePostReapKill() {
 		t.Fatalf("expected SafePostReapKill() == false when processHasKernelHandleFn returns false")
 	}
-	if !guard.Pinned() {
-		t.Fatalf("expected guard to hold a valid pin after concurrent Pin calls")
+	if got := countProcSelfPidfdsForPID(t, cmd.Process.Pid); got != baseline+1 {
+		t.Fatalf("expected exactly baseline+1 (%d) pidfds while pinned, got %d (possible fd leak)", baseline+1, got)
+	}
+	guard.ClosePin()
+	if got := countProcSelfPidfdsForPID(t, cmd.Process.Pid); got != baseline {
+		t.Fatalf("expected baseline (%d) pidfds after ClosePin, got %d (leaked pidfd)", baseline, got)
+	}
+}
+
+func TestWaitWithContextConcurrentWithPinNoAliasingOrLeak(t *testing.T) {
+	if !probeLinuxPidfdUsable() {
+		t.Skip("pidfd not supported in this environment")
+	}
+	cmd := exec.Command("sleep", "5")
+	ConfigureManagedProcessGroup(cmd)
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("cmd.Start: %v", err)
+	}
+	baseline := countProcSelfPidfdsForPID(t, cmd.Process.Pid)
+
+	origHandle := processHasKernelHandleFn
+	var aliasDetected atomic.Bool
+	processHasKernelHandleFn = func(c *exec.Cmd) bool {
+		if countProcSelfPidfdsForPID(t, c.Process.Pid) > baseline {
+			aliasDetected.Store(true)
+		}
+		return false
+	}
+	defer func() { processHasKernelHandleFn = origHandle }()
+
+	// Hold cmd.Wait() behind waitBeforeReapInWaitFn until the concurrent Pin
+	// goroutine exits so os/exec.(*Cmd).Wait writing cmd.ProcessState does not
+	// race with Pin reading cmd.ProcessState after acquirePinForWait completes.
+	origWait := waitBeforeReapInWaitFn
+	allowWait := make(chan struct{})
+	var allowWaitOnce sync.Once
+	closeAllowWait := func() { allowWaitOnce.Do(func() { close(allowWait) }) }
+	waitBeforeReapInWaitFn = func(c *exec.Cmd) bool {
+		<-allowWait
+		return origWait(c)
+	}
+	defer func() {
+		closeAllowWait()
+		waitBeforeReapInWaitFn = origWait
+	}()
+
+	guard := &ReapGuard{}
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 20; i++ {
+			_ = guard.Pin(cmd)
+		}
+		closeAllowWait()
+	}()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	_, _ = WaitWithContext(ctx, cmd, guard, nil)
+	wg.Wait()
+	guard.ClosePin()
+
+	if aliasDetected.Load() {
+		t.Fatalf("concurrent Pin + WaitWithContext observed a sibling pidfd in /proc/self/fd during probe")
+	}
+	if got := countProcSelfPidfdsForPID(t, cmd.Process.Pid); got > baseline {
+		t.Fatalf("expected <= baseline (%d) pidfds after WaitWithContext + ClosePin, got %d (leaked pidfd)", baseline, got)
 	}
 }
