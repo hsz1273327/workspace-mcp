@@ -360,6 +360,9 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	nonceRe := regexp.MustCompile(`'nonce-([^']+)'`)
 	rec1 := httptest.NewRecorder()
 	handler.ServeHTTP(rec1, httptest.NewRequest(http.MethodGet, "http://localhost/tasks/login", nil))
+	if gotRP := rec1.Header().Get("Referrer-Policy"); gotRP != "same-origin" {
+		t.Fatalf("GET /tasks/login Referrer-Policy = %q, want %q", gotRP, "same-origin")
+	}
 	csp1 := rec1.Header().Get("Content-Security-Policy")
 	if strings.Contains(csp1, "unsafe-inline") {
 		t.Fatalf("login CSP must not allow unsafe-inline: %q", csp1)
@@ -391,7 +394,22 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	csrfRe := regexp.MustCompile(`name="csrf_token" value="([^"]+)"`)
 	loginCSRF := csrfRe.FindStringSubmatch(rec2.Body.String())[1]
 	loginForm := url.Values{"csrf_token": {loginCSRF}, "client_id": {"dev-client"}, "password": {"super-secret-admin-pass"}}
+	// Verify Origin: null is still strictly rejected by CSRFGuardMiddleware (no CSRF weakening).
+	nullOriginReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(loginForm.Encode()))
+	nullOriginReq.Header.Set("Origin", "null")
+	nullOriginReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	nullOriginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	for _, c := range rec2.Result().Cookies() {
+		nullOriginReq.AddCookie(c)
+	}
+	recNullOrigin := httptest.NewRecorder()
+	handler.ServeHTTP(recNullOrigin, nullOriginReq)
+	if recNullOrigin.Code != http.StatusForbidden {
+		t.Fatalf("POST /tasks/login with Origin: null expected 403, got %d", recNullOrigin.Code)
+	}
+
 	loginReq := httptest.NewRequest(http.MethodPost, "http://localhost/tasks/login", strings.NewReader(loginForm.Encode()))
+	loginReq.Header.Set("Origin", "https://mcp.example.com")
 	loginReq.Header.Set("Sec-Fetch-Site", "same-origin")
 	loginReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for _, c := range rec2.Result().Cookies() {
@@ -412,6 +430,9 @@ func TestTasksUISecurityHardeningNonceBodyLimitAndLogoutCSRF(t *testing.T) {
 	handler.ServeHTTP(recPage, pageReq)
 	if recPage.Code != http.StatusOK {
 		t.Fatalf("GET /tasks expected 200, got %d", recPage.Code)
+	}
+	if gotRP := recPage.Header().Get("Referrer-Policy"); gotRP != "same-origin" {
+		t.Fatalf("GET /tasks Referrer-Policy = %q, want %q", gotRP, "same-origin")
 	}
 	pageCSP := recPage.Header().Get("Content-Security-Policy")
 	if strings.Contains(pageCSP, "unsafe-inline") {
