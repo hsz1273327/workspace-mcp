@@ -368,7 +368,11 @@ func setDashboardSecurityHeaders(w http.ResponseWriter, nonce string, allowScrip
 	w.Header().Set("Cache-Control", "no-store")
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("X-Frame-Options", "DENY")
-	w.Header().Set("Referrer-Policy", "no-referrer")
+	//Why: Referrer-Policy: no-referrer causes Safari/WebKit to send Origin: null on
+	// same-origin <form method="POST"> submissions (/tasks/login, /tasks/logout), which
+	// CSRFGuardMiddleware strictly rejects. same-origin preserves zero cross-origin Referer
+	// leakage while keeping the real Origin header on same-origin form POSTs.
+	w.Header().Set("Referrer-Policy", "same-origin")
 	if allowScript {
 		w.Header().Set("Content-Security-Policy", fmt.Sprintf("default-src 'none'; style-src 'nonce-%s'; script-src 'nonce-%s'; connect-src 'self'; img-src 'self'; frame-ancestors 'none'", nonce, nonce))
 	} else {
