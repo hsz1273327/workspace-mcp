@@ -503,10 +503,10 @@ func (e *Engine) Run(ctx context.Context, req RunRequest) (*RunResult, error) {
 	errMsg := parsed.ErrorMessage
 	//Why: Some subagent CLIs (e.g. pi on UND_ERR_SOCKET / UND_ERR_CONNECT_TIMEOUT)
 	// log upstream transport errors to stderr and exit 0 with empty or abnormal output;
-	// preserve redacted stderr whenever exit != 0, StopReason is non-stop, or FinalText is empty.
+	// preserve redacted stderr whenever exit != 0, StopReason is abnormal, or FinalText is empty.
 	if errMsg == "" && len(cleanStderr) > 0 &&
 		(exitCode != 0 ||
-			(parsed.EventCount > 0 && !strings.EqualFold(strings.TrimSpace(parsed.StopReason), "stop")) ||
+			(parsed.EventCount > 0 && IsAbnormalReviewStopReason(parsed.StopReason)) ||
 			strings.TrimSpace(parsed.FinalText) == "") {
 		errMsg = strings.TrimSpace(string(cleanStderr))
 	}

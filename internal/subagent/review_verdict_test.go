@@ -237,4 +237,36 @@ func TestEngineRun_ExitZeroStderrPreservedAndRedacted(t *testing.T) {
 	if resOK.ErrorMessage != "" {
 		t.Fatalf("expected benign stderr ignored on clean stop, got %q", resOK.ErrorMessage)
 	}
+
+	// Benign stderr on a clean exit-0 with StopReason=end_turn and FinalText must also NOT pollute ErrorMessage.
+	endTurnPi := filepath.Join(tmp, "fake-pi-endturn.sh")
+	endTurnScript := "#!/bin/sh\ncat >/dev/null\necho \"ExperimentalWarning: harmless node notice\" >&2\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"### Verdict\\\\nAPPROVE\"}],\"stopReason\":\"end_turn\"}}\\n'\n"
+	if err := os.WriteFile(endTurnPi, []byte(endTurnScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	engEndTurn, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         endTurnPi,
+		DefaultTimeout: config.Duration{Duration: 15 * time.Second},
+		MaxTimeout:     config.Duration{Duration: 30 * time.Second},
+	}, tmp, outProc)
+	if err != nil {
+		t.Fatalf("NewEngine(end_turn): %v", err)
+	}
+	resEndTurn, err := engEndTurn.Run(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: tmp,
+		Prompt:  "review",
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("engEndTurn.Run: %v", err)
+	}
+	if resEndTurn.ErrorMessage != "" {
+		t.Fatalf("expected benign stderr ignored on clean end_turn, got %q", resEndTurn.ErrorMessage)
+	}
+	if got := ParseReviewVerdict(resEndTurn.FinalText); got != "APPROVE" {
+		t.Fatalf("ParseReviewVerdict(end_turn) = %q, want APPROVE", got)
+	}
 }

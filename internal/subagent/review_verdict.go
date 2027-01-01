@@ -8,6 +8,18 @@ import (
 	"strings"
 )
 
+// IsAbnormalReviewStopReason reports whether a non-empty subagent stop reason
+// indicates abnormal termination rather than a normal completion ("stop" or "end_turn").
+// Why: Shared single source of truth between Engine.Run stderr preservation and
+// serial_modules shard status classification so drivers emitting "end_turn" behave identically.
+func IsAbnormalReviewStopReason(stopReason string) bool {
+	s := strings.TrimSpace(stopReason)
+	if s == "" {
+		return false
+	}
+	return !strings.EqualFold(s, "stop") && !strings.EqualFold(s, "end_turn")
+}
+
 func isVerdictTokenByte(b byte) bool {
 	return (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
 }
@@ -35,6 +47,9 @@ func trimVerdictSeparator(s string) (string, bool) {
 	return s, false
 }
 
+// Why: Hand-rolled minimal fenced-code-block toggle (backtick/tilde >= 3) avoids pulling
+// a full Markdown AST parser dependency solely to ignore quoted verdict examples inside
+// code fences during line-anchored ParseReviewVerdict scanning.
 func updateMarkdownFence(trimmedRaw string, inFence bool, fenceChar byte, fenceLen int) (bool, byte, int, bool) {
 	if len(trimmedRaw) < 3 || (trimmedRaw[0] != '`' && trimmedRaw[0] != '~') {
 		return inFence, fenceChar, fenceLen, false

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -248,6 +249,67 @@ exit 0
 		}
 		if strings.Contains(res.Output, "| completed | `UNKNOWN` |") || !strings.Contains(res.Output, "| failed | `UNKNOWN` |") {
 			t.Fatalf("expected failed/UNKNOWN row instead of completed/UNKNOWN, got:\n%s", res.Output)
+		}
+	})
+
+	t.Run("per_shard_budget_caps_retry_and_accumulates_duration", func(t *testing.T) {
+		origRun := serialShardRunReview
+		t.Cleanup(func() { serialShardRunReview = origRun })
+		serialShardRetryBackoff = 10 * time.Millisecond
+		serialShardMinRetryBudget = 120 * time.Millisecond
+		defer func() { serialShardMinRetryBudget = 50 * time.Millisecond }()
+
+		var calls atomic.Int32
+		var observedTimeouts []time.Duration
+		serialShardRunReview = func(_ context.Context, _ *subagent.Engine, _ *subagent.PreparedReview, _, _ string, to time.Duration) (*subagent.ReviewResult, error) {
+			observedTimeouts = append(observedTimeouts, to)
+			if calls.Add(1) == 1 {
+				// Consume 100ms of a 200ms per-shard budget -> only ~100ms left < 130ms minNeeded,
+				// so retry must be skipped even though outer serialCtx has 400ms total.
+				time.Sleep(100 * time.Millisecond)
+				return &subagent.ReviewResult{
+					ExitCode:     0,
+					ErrorMessage: "SocketError: other side closed (UND_ERR_SOCKET)",
+					DurationMs:   100,
+				}, nil
+			}
+			return &subagent.ReviewResult{
+				ExitCode:   0,
+				StopReason: "stop",
+				FinalText:  "**Verdict**: `APPROVE`",
+				DurationMs: 20,
+			}, nil
+		}
+		noopScript := "#!/bin/sh\nexit 0\n"
+		deps, _, base, prepOpts := setupSerialTestMultiModuleRepo(t, noopScript, []string{"alpha", "beta"})
+		info, err := startSerialShardedReview(deps, base, prepOpts, nil, "per-shard budget", "", "", 200*time.Millisecond)
+		if err != nil {
+			base.Cleanup()
+			t.Fatalf("startSerialShardedReview: %v", err)
+		}
+		res, err := deps.Tasks.WaitBG(context.Background(), info.ID, 0, 32768, 15*time.Second)
+		if err != nil {
+			t.Fatalf("WaitBG: %v", err)
+		}
+		if !strings.Contains(res.Output, "skipping retry due to remaining timeout budget") {
+			t.Fatalf("expected per-shard budget gate to skip retry, got:\n%s", res.Output)
+		}
+		if calls.Load() != 2 {
+			t.Fatalf("expected 2 total calls (1 per shard, no retry), got %d", calls.Load())
+		}
+		if len(observedTimeouts) != 2 || observedTimeouts[0] > 200*time.Millisecond || observedTimeouts[1] > 200*time.Millisecond {
+			t.Fatalf("expected per-shard timeouts capped at 200ms, got %v", observedTimeouts)
+		}
+	})
+
+	t.Run("single_shard_fallback_fails_on_abnormal_stop_reason", func(t *testing.T) {
+		script := "#!/bin/sh\ncat >/dev/null\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"partial\"}],\"stopReason\":\"aborted\"}}\\n'\n"
+		deps, _, base, _ := setupSerialTestMultiModuleRepo(t, script, []string{"alpha"})
+		defer base.Cleanup()
+		var summary atomic.Value
+		code, err := runSingleShardFallback(context.Background(), io.Discard, deps, base, "", "", 5*time.Second, &summary)
+		if code == 0 || err == nil || !strings.Contains(err.Error(), "abnormal stop_reason") {
+			t.Fatalf("expected non-zero failure on abnormal stop_reason, got code=%d err=%v", code, err)
 		}
 	})
 }

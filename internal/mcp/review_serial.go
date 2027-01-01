@@ -41,14 +41,6 @@ func serialShardedTotalTimeout(perShard time.Duration, shardCount int) time.Dura
 	return perShard * time.Duration(shardCount)
 }
 
-func isAbnormalReviewStopReason(stopReason string) bool {
-	s := strings.TrimSpace(stopReason)
-	if s == "" {
-		return false
-	}
-	return !strings.EqualFold(s, "stop") && !strings.EqualFold(s, "end_turn")
-}
-
 func startSerialShardedReview(
 	deps Dependencies,
 	base *subagent.PreparedReview,
@@ -140,14 +132,14 @@ func runSingleShardFallback(
 	if res.TimedOut {
 		return 1, context.DeadlineExceeded
 	}
-	if res.ExitCode != 0 || strings.TrimSpace(res.ErrorMessage) != "" || isAbnormalReviewStopReason(res.StopReason) {
+	if res.ExitCode != 0 || strings.TrimSpace(res.ErrorMessage) != "" || subagent.IsAbnormalReviewStopReason(res.StopReason) {
 		code := res.ExitCode
 		if code == 0 {
 			code = 1
 		}
 		msg := strings.TrimSpace(res.ErrorMessage)
 		if msg == "" {
-			if isAbnormalReviewStopReason(res.StopReason) {
+			if subagent.IsAbnormalReviewStopReason(res.StopReason) {
 				msg = fmt.Sprintf("review exited %d with abnormal stop_reason=%q", res.ExitCode, strings.TrimSpace(res.StopReason))
 			} else {
 				msg = "review failed"
@@ -251,45 +243,73 @@ func executeSerialReviewShard(
 	shardPrep := deps.Subagent.PrepareShardReview(serialCtx, base, shard, prepOpts)
 	safeMod := subagent.SanitizeModuleDisplay(shard.Module)
 	var (
-		outcome     subagent.ReviewShardOutcome
-		isTransient bool
+		outcome         subagent.ReviewShardOutcome
+		isTransient     bool
+		totalReportedMs int64
 	)
+	shardStart := time.Now()
+	//Why: Bound all attempts plus backoff for one shard strictly within its per-shard
+	// timeout budget (and the outer serialCtx deadline) so a retried shard can never
+	// steal timeout budget from downstream shards.
+	var shardDeadline time.Time
+	if timeout > 0 {
+		shardDeadline = shardStart.Add(timeout)
+	}
+	if ctxDeadline, ok := serialCtx.Deadline(); ok && (shardDeadline.IsZero() || ctxDeadline.Before(shardDeadline)) {
+		shardDeadline = ctxDeadline
+	}
 	for attempt := 0; attempt <= maxTransientShardRetries; attempt++ {
 		if attempt == 0 {
 			_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d starting: %s (%d files)\n", shard.Index, shard.Total, safeMod, len(shard.Files))
 		}
-		shardTimeout := timeout
-		if deadline, ok := serialCtx.Deadline(); ok {
-			if rem := time.Until(deadline); rem > 0 && (shardTimeout <= 0 || rem < shardTimeout) {
-				shardTimeout = rem
+		attemptTimeout := timeout
+		if !shardDeadline.IsZero() {
+			rem := time.Until(shardDeadline)
+			if rem <= 0 {
+				rem = time.Nanosecond
+			}
+			if attemptTimeout <= 0 || rem < attemptTimeout {
+				attemptTimeout = rem
 			}
 		}
-		shardStart := time.Now()
-		res, runErr := serialShardRunReview(serialCtx, deps.Subagent, shardPrep, model, provider, shardTimeout)
+		attemptStart := time.Now()
+		res, runErr := serialShardRunReview(serialCtx, deps.Subagent, shardPrep, model, provider, attemptTimeout)
 		var transientCat string
-		outcome, transientCat, isTransient = buildShardOutcome(shard, res, runErr, time.Since(shardStart).Milliseconds())
+		outcome, transientCat, isTransient = buildShardOutcome(shard, res, runErr, time.Since(attemptStart).Milliseconds())
+		totalReportedMs += outcome.DurationMs
 		if !isTransient || attempt >= maxTransientShardRetries {
 			break
 		}
-		if !hasRetryBudget(serialCtx) {
+		if !hasRetryBudget(serialCtx, shardDeadline) {
 			_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d transient upstream error (%s); skipping retry due to remaining timeout budget\n", shard.Index, shard.Total, transientCat)
 			break
 		}
 		_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d transient upstream error (%s); retrying (%d/%d) after %s\n", shard.Index, shard.Total, transientCat, attempt+1, maxTransientShardRetries, serialShardRetryBackoff)
+		backoffStart := time.Now()
 		if !waitRetryBackoff(serialCtx, serialShardRetryBackoff) {
+			totalReportedMs += time.Since(backoffStart).Milliseconds()
 			break
 		}
+		totalReportedMs += time.Since(backoffStart).Milliseconds()
+	}
+	if wallMs := time.Since(shardStart).Milliseconds(); wallMs > totalReportedMs {
+		outcome.DurationMs = wallMs
+	} else {
+		outcome.DurationMs = totalReportedMs
 	}
 	commitShardOutcomeBudget(&outcome, remainingTextBudget)
 	return outcome, isTransient
 }
 
-func hasRetryBudget(ctx context.Context) bool {
-	deadline, ok := ctx.Deadline()
-	if !ok {
-		return true
+func hasRetryBudget(ctx context.Context, shardDeadline time.Time) bool {
+	minNeeded := serialShardRetryBackoff + serialShardMinRetryBudget
+	if !shardDeadline.IsZero() && time.Until(shardDeadline) < minNeeded {
+		return false
 	}
-	return time.Until(deadline) >= serialShardRetryBackoff+serialShardMinRetryBudget
+	if ctxDeadline, ok := ctx.Deadline(); ok && time.Until(ctxDeadline) < minNeeded {
+		return false
+	}
+	return ctx.Err() == nil
 }
 
 func waitRetryBackoff(ctx context.Context, d time.Duration) bool {
@@ -348,7 +368,7 @@ func buildShardOutcome(shard subagent.ReviewShard, res *subagent.ReviewResult, r
 	switch {
 	case res.TimedOut:
 		outcome.Status = "timed_out"
-	case res.ExitCode != 0 || outcome.ErrorMessage != "" || isAbnormalReviewStopReason(res.StopReason) || outcome.Verdict == "UNKNOWN":
+	case res.ExitCode != 0 || outcome.ErrorMessage != "" || subagent.IsAbnormalReviewStopReason(res.StopReason) || outcome.Verdict == "UNKNOWN":
 		outcome.Status = "failed"
 		if outcome.ErrorMessage == "" {
 			outcome.ErrorMessage = synthesizeShardFailureDiagnostic(res, outcome.Verdict)
@@ -364,7 +384,7 @@ func buildShardOutcome(shard subagent.ReviewShard, res *subagent.ReviewResult, r
 }
 
 func synthesizeShardFailureDiagnostic(res *subagent.ReviewResult, verdict string) string {
-	if isAbnormalReviewStopReason(res.StopReason) {
+	if subagent.IsAbnormalReviewStopReason(res.StopReason) {
 		return fmt.Sprintf("subagent exited %d with abnormal stop_reason=%q and verdict=%s", res.ExitCode, strings.TrimSpace(res.StopReason), verdict)
 	}
 	if res.ExitCode != 0 {
