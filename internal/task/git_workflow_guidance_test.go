@@ -129,7 +129,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	repoDir := filepath.Join(mgr.guard.Root(), filepath.FromSlash(proj))
 	initGitRepoForGuidanceTest(t, repoDir)
 
-	// 3. branch_create on design/ surfaces docs/design/v0.6.0.md.
+	// 3. branch_create on design/ surfaces OnCreate + OnSwitch and docs/design/v0.6.0.md (once).
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "branch_create",
 		Project: proj,
@@ -139,14 +139,12 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create (enabled): %v", err)
 	}
-	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, workflow.DesignBranchCreateGuidance) || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
-		t.Fatalf("expected design create guidance + doc hint, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
-	}
-	if strings.Contains(res.WorkflowGuidance, workflow.DesignBranchSwitchGuidance) {
-		t.Fatalf("design/ branch_create should not emit switch rules: %q", res.WorkflowGuidance)
+	wantDesignCreate := workflow.DesignBranchCreateGuidance + " " + workflow.DesignBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	if res.ExitCode != 0 || res.WorkflowGuidance != wantDesignCreate {
+		t.Fatalf("expected design create+switch guidance + single doc hint, got exit=%d guidance=%q want=%q", res.ExitCode, res.WorkflowGuidance, wantDesignCreate)
 	}
 
-	// 4. branch_create + switch on feature/ surfaces dual-action feature guidance and docs/design/v0.6.0.md.
+	// 4. branch_create + switch on feature/ surfaces OnCreate+OnSwitch on create and OnSwitch-only on switch.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "branch_create",
 		Project: proj,
@@ -156,11 +154,9 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create feature/on-check: %v", err)
 	}
-	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, workflow.FeatureBranchCreateGuidance) || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
-		t.Fatalf("expected feature create guidance + doc hint, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
-	}
-	if strings.Contains(res.WorkflowGuidance, workflow.FeatureBranchSwitchGuidance) {
-		t.Fatalf("feature/ branch_create should not emit switch rules: %q", res.WorkflowGuidance)
+	wantFeatureCreate := workflow.FeatureBranchCreateGuidance + " " + workflow.FeatureBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	if res.ExitCode != 0 || res.WorkflowGuidance != wantFeatureCreate {
+		t.Fatalf("expected feature create+switch guidance + single doc hint, got exit=%d guidance=%q want=%q", res.ExitCode, res.WorkflowGuidance, wantFeatureCreate)
 	}
 
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
@@ -195,7 +191,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 		t.Fatalf("feature/ switch should not emit branch_create init guidance: %q", res.WorkflowGuidance)
 	}
 
-	// 4a. branch_create + switch on fix/ emit their distinct approved guidance.
+	// 4a. branch_create + switch on fix/ emit OnCreate+OnSwitch on create and OnSwitch-only on switch.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "branch_create",
 		Project: proj,
@@ -205,11 +201,9 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create fix/on-check: %v", err)
 	}
-	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, workflow.FixBranchCreateGuidance) || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
-		t.Fatalf("expected fix branch_create guidance + doc hint, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
-	}
-	if strings.Contains(res.WorkflowGuidance, workflow.FixBranchSwitchGuidance) {
-		t.Fatalf("fix/ branch_create should not emit switch rules: %q", res.WorkflowGuidance)
+	wantFixCreate := workflow.FixBranchCreateGuidance + " " + workflow.FixBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	if res.ExitCode != 0 || res.WorkflowGuidance != wantFixCreate {
+		t.Fatalf("expected fix create+switch guidance + single doc hint, got exit=%d guidance=%q want=%q", res.ExitCode, res.WorkflowGuidance, wantFixCreate)
 	}
 
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
@@ -228,7 +222,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 		t.Fatalf("fix/ switch should not emit branch_create init guidance: %q", res.WorkflowGuidance)
 	}
 
-	// 4a-review. review/* branch emits distinct branch_create vs switch guidance.
+	// 4a-review. review/* branch emits OnCreate+OnSwitch on create and OnSwitch-only on switch.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "branch_create",
 		Project: proj,
@@ -238,11 +232,9 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create review/: %v", err)
 	}
-	if res.ExitCode != 0 || !strings.Contains(res.WorkflowGuidance, workflow.ReviewBranchCreateGuidance) || !strings.Contains(res.WorkflowGuidance, "Design docs: v0.6.0.md.") {
-		t.Fatalf("expected review branch_create guidance + doc hint, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
-	}
-	if strings.Contains(res.WorkflowGuidance, workflow.ReviewBranchSwitchGuidance) {
-		t.Fatalf("review/ branch_create should not emit switch rules: %q", res.WorkflowGuidance)
+	wantReviewCreate := workflow.ReviewBranchCreateGuidance + " " + workflow.ReviewBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	if res.ExitCode != 0 || res.WorkflowGuidance != wantReviewCreate {
+		t.Fatalf("expected review create+switch guidance + single doc hint, got exit=%d guidance=%q want=%q", res.ExitCode, res.WorkflowGuidance, wantReviewCreate)
 	}
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "switch",
@@ -260,7 +252,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 		t.Fatalf("review/ switch should not emit branch_create init guidance: %q", res.WorkflowGuidance)
 	}
 
-	// 4a-assets. assets/* branch emits distinct branch_create vs switch guidance without design-doc list.
+	// 4a-assets. assets/* branch emits OnCreate+OnSwitch on create and OnSwitch-only on switch without design-doc list.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "branch_create",
 		Project: proj,
@@ -270,8 +262,9 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create assets/: %v", err)
 	}
-	if res.ExitCode != 0 || res.WorkflowGuidance != workflow.AssetsBranchCreateGuidance {
-		t.Fatalf("expected exact assets branch_create guidance, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	wantAssetsCreate := workflow.AssetsBranchCreateGuidance + " " + workflow.AssetsBranchSwitchGuidance
+	if res.ExitCode != 0 || res.WorkflowGuidance != wantAssetsCreate {
+		t.Fatalf("expected exact assets create+switch guidance, got exit=%d guidance=%q want=%q", res.ExitCode, res.WorkflowGuidance, wantAssetsCreate)
 	}
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "switch",
@@ -286,7 +279,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 		t.Fatalf("expected exact assets switch guidance, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
 	}
 
-	// 4b. doc/* branch emits distinct branch_create vs switch guidance without design-doc list.
+	// 4b. doc/* branch emits OnCreate+OnSwitch on create and OnSwitch-only on switch without design-doc list.
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "branch_create",
 		Project: proj,
@@ -296,8 +289,9 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create doc/: %v", err)
 	}
-	if res.ExitCode != 0 || res.WorkflowGuidance != workflow.DocBranchCreateGuidance {
-		t.Fatalf("expected exact doc branch_create guidance, got exit=%d guidance=%q", res.ExitCode, res.WorkflowGuidance)
+	wantDocCreate := workflow.DocBranchCreateGuidance + " " + workflow.DocBranchSwitchGuidance
+	if res.ExitCode != 0 || res.WorkflowGuidance != wantDocCreate {
+		t.Fatalf("expected exact doc create+switch guidance, got exit=%d guidance=%q want=%q", res.ExitCode, res.WorkflowGuidance, wantDocCreate)
 	}
 	res, err = mgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "switch",
