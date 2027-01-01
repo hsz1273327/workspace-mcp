@@ -58,9 +58,6 @@ func validateStageA(c *Config) (*toolmeta.Catalog, toolmeta.FeatureFlags, toolme
 	if err != nil {
 		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
-	if err := validateMCPServers(c.Sideload.MCPServers, c.Server); err != nil {
-		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
-	}
 	if err := validateLoggingConfig(c.Logging, c.Workspace.Root); err != nil {
 		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
@@ -79,6 +76,9 @@ func validateStageA(c *Config) (*toolmeta.Catalog, toolmeta.FeatureFlags, toolme
 	allSpecs = append(allSpecs, customSpecs...)
 	cat, err := toolmeta.BuildCatalog(allSpecs)
 	if err != nil {
+		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
+	}
+	if err := validateMCPServers(c.Sideload.MCPServers, c.Server, cat); err != nil {
 		return nil, toolmeta.FeatureFlags{}, toolmeta.EnabledSet{}, nil, err
 	}
 

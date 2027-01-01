@@ -435,7 +435,7 @@ For production or multi-project self-hosted deployments, you can further tighten
 
 ## 6. Connecting External Blender / ComfyUI MCP Servers (`sideload.mcp_servers`)
 
-`workspace-mcp` does **not** hardcode Blender or ComfyUI runtimes. Run them as separate, operator-managed Streamable HTTP MCP servers and bridge their tools via `sideload.mcp_servers` (using Scheme A `<tool_prefix>_<tool>` naming).
+`workspace-mcp` does **not** hardcode Blender or ComfyUI runtimes. Run them as separate, operator-managed Streamable HTTP MCP servers and bridge their tools via `sideload.mcp_servers` in either `"direct"` mode (`<tool_prefix>_<tool>`) or `"action"` aggregate mode (single `<tool_prefix>` tool with built-in `action="describe"` introspection and optional `compact_descriptions: true`).
 
 1. Start each external MCP server listening only on loopback or a private network interface (for example, Blender MCP on `http://127.0.0.1:8765/mcp` and ComfyUI MCP on `http://127.0.0.1:8766/mcp`). Protect them with bearer tokens injected from environment variables.
 2. Add sanitized `sideload.mcp_servers` entries in `config.yaml` (never commit literal tokens; reference env vars via `headers_env`):
@@ -447,6 +447,8 @@ sideload:
       enabled: true
       url: "http://127.0.0.1:8765/mcp"
       tool_prefix: "blender"
+      expose_mode: "direct"        # "direct" (default) | "action"
+      compact_descriptions: false  # true trims descriptions / renders compact 1-line signatures
       required: false
       headers_env:
         Authorization: "BLENDER_MCP_AUTH_HEADER"
@@ -458,6 +460,8 @@ sideload:
       enabled: true
       url: "http://127.0.0.1:8766/mcp"
       tool_prefix: "comfyui"
+      expose_mode: "action"        # Recommended for tool-heavy servers to reduce prompt footprint
+      compact_descriptions: true
       required: false
       headers_env:
         Authorization: "COMFYUI_MCP_AUTH_HEADER"
@@ -467,6 +471,6 @@ sideload:
       max_concurrent: 2
 ```
 
-3. Grant explicit per-client access under `auth.oauth.builtin.clients.<id>.sideload_allowed_tools` (for example, `["blender_get_scene_info", "comfyui_list_models"]`). Because `trust_readonly_hint` defaults to `false`, any tool omitted from `read_only_tools` is classified as a **write** tool and requires a `developer` client plus `AuthorizeSideloadWrite`.
+3. Grant explicit per-client access under `auth.oauth.builtin.clients.<id>.sideload_allowed_tools` using canonical `<prefix>_<action>` keys (for example, `["blender_get_scene_info", "comfyui_list_models"]`)—switching `expose_mode` between `"direct"` and `"action"` requires zero RBAC config changes. Because `trust_readonly_hint` defaults to `false`, any tool omitted from `read_only_tools` is classified as a **write** tool and requires a `developer` client plus `AuthorizeSideloadWrite`. In `"action"` mode, audit logs keep `tool_name="<prefix>"` and add a low-cardinality `action_key` (`<prefix>_<action>` or `<prefix>/describe`).
 4. Ensure `server.write_timeout` satisfies `timeout + 1s <= server.write_timeout`, and export `BLENDER_MCP_AUTH_HEADER` / `COMFYUI_MCP_AUTH_HEADER` in the service environment (for example, `.env` or systemd `EnvironmentFile`).
-5. Restart `workspace-mcp` after adding or updating downstream tools because discovery is strictly one-shot at startup; name collisions with built-in tools, fixed sideload specs, `custom_api_tools`, or other MCP servers fail fast during startup.
+5. Restart `workspace-mcp` after adding or updating downstream tools because discovery is strictly one-shot at startup; exposed tool name and canonical RBAC key collisions with built-in tools, fixed sideload specs, `custom_api_tools`, or other MCP servers fail fast during startup. In `"action"` mode, remote tools literally named `"describe"`, servers with 0 allowed tools, or schemas outside the `internal/schema` safe subset fail discovery for that server (`required: true` aborts startup; `required: false` skips with a warning).

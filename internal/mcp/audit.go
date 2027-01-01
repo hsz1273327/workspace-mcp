@@ -28,10 +28,11 @@ var errAccessDenied = errors.New("access denied")
 type toolAuditContextKey struct{}
 
 type toolAuditState struct {
-	mu      sync.Mutex
-	project string
-	denied  bool
-	err     error
+	mu        sync.Mutex
+	project   string
+	actionKey string
+	denied    bool
+	err       error
 }
 
 func withToolAuditState(ctx context.Context) (context.Context, *toolAuditState) {
@@ -47,6 +48,18 @@ func setAuditProject(ctx context.Context, project string) {
 	if state, ok := ctx.Value(toolAuditContextKey{}).(*toolAuditState); ok && state != nil {
 		state.mu.Lock()
 		state.project = p
+		state.mu.Unlock()
+	}
+}
+
+func setAuditActionKey(ctx context.Context, actionKey string) {
+	k := strings.TrimSpace(actionKey)
+	if k == "" || ctx == nil {
+		return
+	}
+	if state, ok := ctx.Value(toolAuditContextKey{}).(*toolAuditState); ok && state != nil {
+		state.mu.Lock()
+		state.actionKey = k
 		state.mu.Unlock()
 	}
 }
@@ -93,13 +106,13 @@ func addAuditedTool[In, Out any](srv *sdkmcp.Server, tool *sdkmcp.Tool, handler 
 	})
 }
 
-func (s *toolAuditState) snapshot() (project string, denied bool, err error) {
+func (s *toolAuditState) snapshot() (project, actionKey string, denied bool, err error) {
 	if s == nil {
-		return "", false, nil
+		return "", "", false, nil
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.project, s.denied, s.err
+	return s.project, s.actionKey, s.denied, s.err
 }
 
 // auditReceivingMiddleware emits a structured slog.Info record for every MCP tools/call
@@ -126,7 +139,7 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 
 			res, err := next(auditCtx, method, req)
 
-			project, denied, recordedErr := state.snapshot()
+			project, actionKey, denied, recordedErr := state.snapshot()
 			if project == "" && len(rawArgs) > 0 {
 				project = resolveAuditProjectFromRawArgs(toolName, rawArgs, ws, tasks, cfg)
 			}
@@ -147,11 +160,14 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 			if log == nil {
 				log = slog.Default()
 			}
-			attrs := make([]any, 0, 14)
+			attrs := make([]any, 0, 16)
 			attrs = append(attrs,
 				"client_id", security.OAuthClientIDFromContext(ctx),
 				"tool_name", toolName,
 			)
+			if actionKey != "" {
+				attrs = append(attrs, "action_key", actionKey)
+			}
 			if project != "" {
 				attrs = append(attrs, "project", project)
 			}
@@ -182,19 +198,20 @@ func auditReceivingMiddleware(logger *slog.Logger, ws *workspace.Service, tasks 
 // when rejected by RBAC middleware). It never returns raw paths, URLs, or payloads.
 func resolveAuditProjectFromRawArgs(toolName string, rawArgs json.RawMessage, ws *workspace.Service, tasks *task.Manager, cfg *config.Config) string {
 	var fields struct {
-		Action   string `json:"action"`
-		Project  string `json:"project"`
-		WorkDir  string `json:"work_dir"`
-		Dir      string `json:"dir"`
-		Path     string `json:"path"`
-		Dest     string `json:"dest"`
-		Source   string `json:"source"`
-		ID       string `json:"id"`
-		Provider string `json:"provider"`
-		Host     string `json:"host"`
-		Owner    string `json:"owner"`
-		Repo     string `json:"repo"`
-		URL      string `json:"url"`
+		Action    string          `json:"action"`
+		Arguments json.RawMessage `json:"arguments"`
+		Project   string          `json:"project"`
+		WorkDir   string          `json:"work_dir"`
+		Dir       string          `json:"dir"`
+		Path      string          `json:"path"`
+		Dest      string          `json:"dest"`
+		Source    string          `json:"source"`
+		ID        string          `json:"id"`
+		Provider  string          `json:"provider"`
+		Host      string          `json:"host"`
+		Owner     string          `json:"owner"`
+		Repo      string          `json:"repo"`
+		URL       string          `json:"url"`
 	}
 	if err := json.Unmarshal(rawArgs, &fields); err != nil {
 		return ""
@@ -219,13 +236,42 @@ func resolveAuditProjectFromRawArgs(toolName string, rawArgs json.RawMessage, ws
 		}
 	}
 
-	if ws != nil {
-		if fields.Project != "" {
-			if proj, err := ws.ResolveProject(fields.Project); err == nil && isCanonicalProjectID(proj) {
+	if proj := resolveAuditProjectFields(fields.Project, fields.WorkDir, fields.Dir, fields.Path, fields.Dest, fields.Source, ws); proj != "" {
+		return proj
+	}
+
+	if len(fields.Arguments) > 0 {
+		var nested struct {
+			Project string `json:"project"`
+			WorkDir string `json:"work_dir"`
+			Dir     string `json:"dir"`
+			Path    string `json:"path"`
+			Dest    string `json:"dest"`
+			Source  string `json:"source"`
+			ID      string `json:"id"`
+		}
+		if err := json.Unmarshal(fields.Arguments, &nested); err == nil {
+			if nested.ID != "" && tasks != nil {
+				if proj, ok := tasks.TaskProject(nested.ID); ok && isCanonicalProjectID(proj) {
+					return proj
+				}
+			}
+			if proj := resolveAuditProjectFields(nested.Project, nested.WorkDir, nested.Dir, nested.Path, nested.Dest, nested.Source, ws); proj != "" {
 				return proj
 			}
 		}
-		for _, candidate := range []string{fields.WorkDir, fields.Dir, fields.Path, fields.Dest, fields.Source} {
+	}
+	return ""
+}
+
+func resolveAuditProjectFields(project, workDir, dir, path, dest, source string, ws *workspace.Service) string {
+	if ws != nil {
+		if project != "" {
+			if proj, err := ws.ResolveProject(project); err == nil && isCanonicalProjectID(proj) {
+				return proj
+			}
+		}
+		for _, candidate := range []string{workDir, dir, path, dest, source} {
 			if strings.TrimSpace(candidate) == "" {
 				continue
 			}

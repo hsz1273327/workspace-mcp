@@ -182,7 +182,7 @@ func validateEndpointSchemas(ep CustomAPIEndpointConfig, epPrefix string) error 
 	return nil
 }
 
-func validateMCPServers(servers []MCPServerConfig, srv ServerConfig) error {
+func validateMCPServers(servers []MCPServerConfig, srv ServerConfig, staticCatalog *toolmeta.Catalog) error {
 	seenNames := make(map[string]struct{}, len(servers))
 	seenPrefixes := make(map[string]struct{}, len(servers))
 	for idx, s := range servers {
@@ -196,6 +196,12 @@ func validateMCPServers(servers []MCPServerConfig, srv ServerConfig) error {
 		seenNames[s.Name] = struct{}{}
 		prefix = fmt.Sprintf("sideload.mcp_servers[%q]", s.Name)
 
+		switch s.ExposeMode {
+		case "", MCPExposeModeDirect, MCPExposeModeAction:
+		default:
+			return fmt.Errorf("%s.expose_mode %q must be %q or %q", prefix, s.ExposeMode, MCPExposeModeDirect, MCPExposeModeAction)
+		}
+
 		effPrefix := s.ToolPrefix
 		if effPrefix == "" {
 			effPrefix = s.Name
@@ -207,6 +213,15 @@ func validateMCPServers(servers []MCPServerConfig, srv ServerConfig) error {
 			return fmt.Errorf("%s effective tool_prefix %q collides with another server", prefix, effPrefix)
 		}
 		seenPrefixes[effPrefix] = struct{}{}
+
+		if s.EffectiveExposeMode() == MCPExposeModeAction {
+			if err := toolmeta.ValidateToolName(effPrefix); err != nil {
+				return fmt.Errorf("%s effective tool_prefix %q in action mode: %w", prefix, effPrefix, err)
+			}
+			if staticCatalog != nil && staticCatalog.Contains(effPrefix) {
+				return fmt.Errorf("%s effective tool_prefix %q in action mode collides with an existing built-in or custom_api_tools name", prefix, effPrefix)
+			}
+		}
 
 		//Why: Validate raw untrimmed URL so whitespace/CR/LF cannot bypass netguard checks.
 		if err := validateSingleLineNoNull(s.URL, prefix+".url"); err != nil {

@@ -678,9 +678,10 @@ sideload:
 
   # --- 可选：下游 Streamable HTTP MCP 服务桥接列表（MCP->Tools） ---
   # 说明：
-  # - 仅支持 Streamable HTTP 传输（不支持 stdio）；启动期一次性分页发现工具，按 <tool_prefix>_<tool> 暴露（Scheme A）
-  # - 重名冲突（与内置工具、custom_api_tools 或其他 mcp_servers 工具冲突）在启动期 fail-fast 报错
-  # - Fail-Closed RBAC：代理工具须显式加入 sideload_allowed_tools；除 read_only_tools 或（trust_readonly_hint: true 且下游声明 readOnlyHint: true）外一律视为写工具（AuthorizeSideloadWrite）
+  # - 仅支持 Streamable HTTP 传输（不支持 stdio）；启动期一次性分页发现工具
+  # - expose_mode: "direct"（默认，逐个暴露为 <tool_prefix>_<tool>）| "action"（聚合为单个 <tool_prefix> 工具 + 内置只读 action="describe" + 本地 JSON Schema 校验自愈）
+  # - compact_descriptions: false（direct 默认保留完整描述；action 模式默认展示动作首段摘要并受 4 KiB 总长上限约束，完整单动作文档与 Schema 请通过 action="describe" 获取）| true（direct 裁剪首段 200 字符；action 切换为 160 字符单行参数签名速查）
+  # - 双命名空间（暴露名与规范 RBAC 键 <tool_prefix>_<action>）冲突在启动期 fail-fast 报错；切换 expose_mode 无需修改客户端 sideload_allowed_tools / denied_tools
   # - 共享全局 execution.max_sync_tasks 预算与每服务 max_concurrent，且 timeout + 1s <= server.write_timeout
   # - Blender / ComfyUI 仅作为外部独立部署的 Streamable HTTP MCP 服务接入，不硬编码进 workspace-mcp 运行时
   mcp_servers: []
@@ -688,6 +689,8 @@ sideload:
   #   enabled: true
   #   url: "http://127.0.0.1:8765/mcp"
   #   tool_prefix: "blender"          # 可选，默认等于 name；暴露名形如 blender_<remote_tool>
+  #   expose_mode: "direct"           # 可选: "direct"（默认）| "action"（单工具聚合 + 内置 describe）
+  #   compact_descriptions: false     # 可选: true 启用紧凑描述（direct 首段 200 字 / action 单行签名速查）
   #   required: false                 # true 时启动期不可达直接 fail-fast；false 时记警告并跳过
   #   headers:
   #     Accept: "application/json, text/event-stream"
@@ -704,6 +707,8 @@ sideload:
   #   enabled: true
   #   url: "http://127.0.0.1:8766/mcp"
   #   tool_prefix: "comfyui"
+  #   expose_mode: "action"           # 推荐对工具较多的服务启用 action 聚合模式，降低上下文占用
+  #   compact_descriptions: true
   #   required: false
   #   headers_env:
   #     Authorization: "COMFYUI_MCP_AUTH_HEADER"

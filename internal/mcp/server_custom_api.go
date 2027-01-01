@@ -246,6 +246,16 @@ func buildCustomAPIToolSpec(meta customapi.ToolMeta) (*sdkmcp.Tool, error) {
 // errcodeToolResult encodes a structured *errcode.Error into a canonical MCP
 // CallToolResult{IsError: true} JSON payload per the v0.6.0 wire contract.
 func errcodeToolResult(ec *errcode.Error) (*sdkmcp.CallToolResult, error) {
+	return encodeErrcodeToolResult(ec, "", nil)
+}
+
+// errcodeToolResultWithSchemaHint encodes a structured *errcode.Error using the
+// canonical MCP error envelope, attaching optional action and input_schema hints.
+func errcodeToolResultWithSchemaHint(ec *errcode.Error, action string, inputSchema json.RawMessage) (*sdkmcp.CallToolResult, error) {
+	return encodeErrcodeToolResult(ec, action, inputSchema)
+}
+
+func encodeErrcodeToolResult(ec *errcode.Error, action string, inputSchema json.RawMessage) (*sdkmcp.CallToolResult, error) {
 	msg := ""
 	code := errcode.ExecFailed
 	if ec != nil {
@@ -260,11 +270,15 @@ func errcodeToolResult(ec *errcode.Error) (*sdkmcp.CallToolResult, error) {
 		}
 	}
 	payload := struct {
-		ErrorCode errcode.Code `json:"error_code"`
-		Message   string       `json:"message"`
+		ErrorCode   errcode.Code    `json:"error_code"`
+		Message     string          `json:"message"`
+		Action      string          `json:"action,omitempty"`
+		InputSchema json.RawMessage `json:"input_schema,omitempty"`
 	}{
-		ErrorCode: code,
-		Message:   msg,
+		ErrorCode:   code,
+		Message:     msg,
+		Action:      action,
+		InputSchema: inputSchema,
 	}
 	b, err := json.Marshal(payload)
 	if err != nil {
