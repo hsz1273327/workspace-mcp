@@ -18,46 +18,6 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
-const slowSyncAdvisoryCap = 25 * time.Second
-
-// slowSyncAdvisoryThreshold returns the duration threshold at which a synchronous
-// run_bash/run_python call emits a read-only start_bg advisory hint.
-// Why: Capping at min(25s, 60% of max_sync_timeout) fires at >=25s under the default
-// 45s cap (matching production RPC warning headroom) while scaling proportionally when
-// operators configure a lower max_sync_timeout.
-func slowSyncAdvisoryThreshold(maxSyncTimeout time.Duration) time.Duration {
-	if maxSyncTimeout <= 0 {
-		return slowSyncAdvisoryCap
-	}
-	proportional := (maxSyncTimeout * 3) / 5
-	if proportional > 0 && proportional < slowSyncAdvisoryCap {
-		return proportional
-	}
-	return slowSyncAdvisoryCap
-}
-
-func buildSlowSyncAdvisoryHint(duration, effTimeout, maxSyncTimeout time.Duration, timedOut bool) string {
-	if timedOut {
-		return fmt.Sprintf(
-			"Command timed out at the synchronous limit (%s). For long-running builds, tests, or installs, use start_bg + bg_task(action=\"wait\") instead of retrying synchronously.",
-			effTimeout.Round(time.Millisecond),
-		)
-	}
-	threshold := slowSyncAdvisoryThreshold(maxSyncTimeout)
-	if duration < threshold {
-		return ""
-	}
-	capDesc := maxSyncTimeout
-	if capDesc <= 0 {
-		capDesc = effTimeout
-	}
-	return fmt.Sprintf(
-		"Slow synchronous command (%s; sync cap %s). Prefer start_bg + bg_task(action=\"wait\") for long-running tests, builds, or installs to avoid hitting the RPC timeout.",
-		duration.Round(100*time.Millisecond),
-		capDesc.Round(time.Millisecond),
-	)
-}
-
 // waitForCommandContext waits for cmd.Wait() while honoring ctx cancellation without
 // racing killProcessGroup(cmd) against a leader PID that cmd.Wait() has already reaped.
 // Why: Callers configure cmd with ConfigureManagedProcessGroup (cmd.Cancel = nil)
@@ -371,11 +331,52 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		"command", command,
 	)
 
-	cmd, cleanupTempDir, err := m.buildSyncCommand(execCtx, executor, project, repoRoot, resolvedDir, execID, command, args, exemptBGTaskID)
+	filteredEnv := m.output.FilterEnv(os.Environ())
+	var cmd *exec.Cmd
+	if executor.Mode() == runtime.ModeDirect {
+		tempDir, tmpErr := os.MkdirTemp("", "ws-direct-tmp-*")
+		if tmpErr != nil {
+			return nil, fmt.Errorf("create ephemeral sandbox temp dir: %w", tmpErr)
+		}
+		defer func() { _ = os.RemoveAll(tempDir) }()
+
+		cmd, err = security.PrepareLandlockCommand(execCtx, security.LandlockCommandRequest{
+			Config:   m.limits.Sandbox,
+			RepoRoot: repoRoot,
+			WorkDir:  resolvedDir,
+			TempDir:  tempDir,
+			Command:  command,
+			Args:     args,
+			Env:      filteredEnv,
+		})
+	} else {
+		cmd, err = m.prepareDevContainerCommand(execCtx, executor, repoRoot, 1, 0, exemptBGTaskID, runtime.CommandSpec{
+			ProjectName: project,
+			RepoRoot:    repoRoot,
+			WorkDir:     resolvedDir,
+			ExecID:      execID,
+			Command:     command,
+			Args:        args,
+			Env:         filteredEnv,
+		})
+	}
 	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			m.NotifyMissingTool("sync", resolvedDir, missingToolName(err, command), err)
+		}
 		return nil, err
 	}
-	defer cleanupTempDir()
+
+	//Why: Invoke the test hook before process-group, run-tag, and stdio setup so any
+	// replacement *exec.Cmd flows through the exact same configuration path.
+	if m.prepareSyncCmdHook != nil {
+		cmd = m.prepareSyncCmdHook(cmd)
+	}
+
+	procutil.ConfigureManagedProcessGroup(cmd)
+	if executor.Mode() == runtime.ModeDirect {
+		attachDirectTaskRunTag(cmd, execID)
+	}
 	buf := m.newSyncOutputBuffer(taskID, nil)
 	cmd.Stdout = buf
 	cmd.Stderr = buf
@@ -396,7 +397,25 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		return nil, fmt.Errorf("start command: %w", err)
 	}
 
-	waitErr, timedOut := m.waitAndCleanupSyncCommand(execCtx, cmd, executor.Mode(), repoRoot, execID)
+	cleanedUp := false
+	waitErr, timedOut := waitForCommandContext(execCtx, cmd, func() {
+		if executor.Mode() == runtime.ModeDevContainer {
+			m.cleanupDevContainerExec(repoRoot, execID)
+			cleanedUp = true
+		} else if executor.Mode() == runtime.ModeDirect {
+			procutil.KillTaggedProcesses(taskRunIDEnv, execID, syscall.SIGKILL)
+		}
+	})
+	// Always clean up tagged in-container processes on completion (including normal exit)
+	// so detached background processes cannot survive past command return and bypass
+	// post-run role write-policy enforcement.
+	if !cleanedUp && executor.Mode() == runtime.ModeDevContainer {
+		m.cleanupDevContainerExec(repoRoot, execID)
+	} else if executor.Mode() == runtime.ModeDirect {
+		//Why: Terminate any setsid/setpgid-detached descendants spawned by direct-mode
+		// sync commands on cancel, timeout, or normal exit.
+		procutil.KillTaggedProcesses(taskRunIDEnv, execID, syscall.SIGKILL)
+	}
 
 	duration := time.Since(start)
 	exitCode := procutil.ExtractExitCode(cmd, waitErr)
@@ -430,12 +449,6 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		"duration_ms", duration.Milliseconds(),
 	)
 
-	var hint string
-	//Why: Skip MCP start_bg hints for internal subagent bridge calls (allowDuringScopedDispatch)
-	// since sideloaded subagents invoke dc-exec rather than MCP start_bg/bg_task.
-	if !allowDuringScopedDispatch {
-		hint = buildSlowSyncAdvisoryHint(duration, effTimeout, m.limits.MaxSyncTimeout, timedOut)
-	}
 	return &SyncResult{
 		ExitCode:    exitCode,
 		Output:      inline,
@@ -445,94 +458,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 		DurationMs:  duration.Milliseconds(),
 		TimedOut:    timedOut,
 		RuntimeMode: executor.Mode(),
-		Hint:        hint,
 	}, nil
-}
-
-func (m *Manager) buildSyncCommand(
-	execCtx context.Context,
-	executor runtime.Executor,
-	project, repoRoot, resolvedDir, execID, command string,
-	args []string,
-	exemptBGTaskID string,
-) (*exec.Cmd, func(), error) {
-	filteredEnv := m.output.FilterEnv(os.Environ())
-	cleanupTempDir := func() {}
-	var (
-		cmd *exec.Cmd
-		err error
-	)
-	if executor.Mode() == runtime.ModeDirect {
-		tempDir, tmpErr := os.MkdirTemp("", "ws-direct-tmp-*")
-		if tmpErr != nil {
-			return nil, nil, fmt.Errorf("create ephemeral sandbox temp dir: %w", tmpErr)
-		}
-		cleanupTempDir = func() { _ = os.RemoveAll(tempDir) }
-
-		cmd, err = security.PrepareLandlockCommand(execCtx, security.LandlockCommandRequest{
-			Config:   m.limits.Sandbox,
-			RepoRoot: repoRoot,
-			WorkDir:  resolvedDir,
-			TempDir:  tempDir,
-			Command:  command,
-			Args:     args,
-			Env:      filteredEnv,
-		})
-	} else {
-		cmd, err = m.prepareDevContainerCommand(execCtx, executor, repoRoot, 1, 0, exemptBGTaskID, runtime.CommandSpec{
-			ProjectName: project,
-			RepoRoot:    repoRoot,
-			WorkDir:     resolvedDir,
-			ExecID:      execID,
-			Command:     command,
-			Args:        args,
-			Env:         filteredEnv,
-		})
-	}
-	if err != nil {
-		cleanupTempDir()
-		if errors.Is(err, exec.ErrNotFound) {
-			m.NotifyMissingTool("sync", resolvedDir, missingToolName(err, command), err)
-		}
-		return nil, nil, err
-	}
-
-	//Why: Invoke the test hook before process-group, run-tag, and stdio setup so any
-	// replacement *exec.Cmd flows through the exact same configuration path.
-	if m.prepareSyncCmdHook != nil {
-		cmd = m.prepareSyncCmdHook(cmd)
-	}
-
-	procutil.ConfigureManagedProcessGroup(cmd)
-	if executor.Mode() == runtime.ModeDirect {
-		attachDirectTaskRunTag(cmd, execID)
-	}
-	return cmd, cleanupTempDir, nil
-}
-
-func (m *Manager) waitAndCleanupSyncCommand(execCtx context.Context, cmd *exec.Cmd, mode runtime.Mode, repoRoot, execID string) (error, bool) {
-	cleanedUp := false
-	waitErr, timedOut := waitForCommandContext(execCtx, cmd, func() {
-		switch mode {
-		case runtime.ModeDevContainer:
-			m.cleanupDevContainerExec(repoRoot, execID)
-			cleanedUp = true
-		case runtime.ModeDirect:
-			procutil.KillTaggedProcesses(taskRunIDEnv, execID, syscall.SIGKILL)
-		}
-	})
-	// Always clean up tagged in-container processes on completion (including normal exit)
-	// so detached background processes cannot survive past command return and bypass
-	// post-run role write-policy enforcement.
-	switch {
-	case !cleanedUp && mode == runtime.ModeDevContainer:
-		m.cleanupDevContainerExec(repoRoot, execID)
-	case mode == runtime.ModeDirect:
-		//Why: Terminate any setsid/setpgid-detached descendants spawned by direct-mode
-		// sync commands on cancel, timeout, or normal exit.
-		procutil.KillTaggedProcesses(taskRunIDEnv, execID, syscall.SIGKILL)
-	}
-	return waitErr, timedOut
 }
 
 // prepareDevContainerCommand runs executor.PrepareCommand and, whenever repoRoot does not

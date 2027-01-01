@@ -188,7 +188,7 @@ func registerRunBashTool(srv *sdkmcp.Server, deps Dependencies, authz *security.
 		if err != nil {
 			return nil, nil, err
 		}
-		return jsonToolResult(res)
+		return syncCommandToolResult(ctx, res, maxSyncTimeoutFromDeps(deps), authz)
 	})
 }
 
@@ -209,7 +209,7 @@ func registerRunPythonTool(srv *sdkmcp.Server, deps Dependencies, authz *securit
 		if err != nil {
 			return nil, nil, err
 		}
-		return jsonToolResult(res)
+		return syncCommandToolResult(ctx, res, maxSyncTimeoutFromDeps(deps), authz)
 	})
 }
 
