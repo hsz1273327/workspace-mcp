@@ -474,3 +474,63 @@ sideload:
 3. Grant explicit per-client access under `auth.oauth.builtin.clients.<id>.sideload_allowed_tools` using canonical `<prefix>_<action>` keys (for example, `["blender_get_scene_info", "comfyui_list_models"]`)—switching `expose_mode` between `"direct"` and `"action"` requires zero RBAC config changes. Because `trust_readonly_hint` defaults to `false`, any tool omitted from `read_only_tools` is classified as a **write** tool and requires a `developer` client plus `AuthorizeSideloadWrite`. In `"action"` mode, audit logs keep `tool_name="<prefix>"` and add a low-cardinality `action_key` (`<prefix>_<action>` or `<prefix>/describe`).
 4. Ensure `server.write_timeout` satisfies `timeout + 1s <= server.write_timeout`, and export `BLENDER_MCP_AUTH_HEADER` / `COMFYUI_MCP_AUTH_HEADER` in the service environment (for example, `.env` or systemd `EnvironmentFile`).
 5. Restart `workspace-mcp` after adding or updating downstream tools because discovery is strictly one-shot at startup; exposed tool name and canonical RBAC key collisions with built-in tools, fixed sideload specs, `custom_api_tools`, or other MCP servers fail fast during startup. In `"action"` mode, remote tools literally named `"describe"`, servers with 0 allowed tools, or schemas outside the `internal/schema` safe subset fail discovery for that server (`required: true` aborts startup; `required: false` skips with a warning).
+
+### Standard Artifact-Bridging & Preview Loop (via `/assets-inbox/<tool>:ro`, `shared_assets`, and `create_preview_link`)
+
+Externally deployed ComfyUI and Blender MCP servers typically write generated images, renders, or `.glb`/`.stl`/`.obj` exports to host directories. Meanwhile, `workspace-mcp` inside its container restricts `create_preview_link` (including the zero-CDN 3D viewer) and `read_media` strictly to `/workspaces/<host>/<owner>/<repo>/...` or DevContainer-internal paths, and should never expose raw host filesystem paths to remote models.
+
+#### Prerequisites
+
+- **Assets config**: Configure `sideload.assets.inbox_dir: "/assets-inbox"` in `config.yaml` (and if exporting via outbox, also set `sideload.assets.outbox_dir: "/assets-outbox"`, grant per-client `allow_shared_space_write: true`, and initialize outbox volume ownership as noted in item 2 below).
+- **Write-capable client**: `shared_assets(action="import")` writes into the target repository workspace and is gated by `AuthorizeBuiltinWrite` (read-only/`reviewer` clients can `list`, but cannot `import`).
+- **Preview links (optional)**: `create_preview_link` is registered whenever `preview.redis_url` is non-empty (start `--profile preview` when using the bundled Valkey sidecar; if `preview.redis_url` is set while Redis/Valkey is unreachable, startup fails fast; when unset, use the always-available read-only `read_media` tool for 2D images/audio).
+
+The recommended production pattern merges the following additional-mounts excerpt into the existing `workspace-mcp` service in `docker-compose.example.yml` (keeping existing `config.yaml`, `/workspaces`, and `dind_certs_client` mounts), bind-mounting each external tool's output directory as a **read-only subdirectory** into `workspace-mcp` only (**never into `rclone-sync`**):
+
+```yaml
+# Additional-mounts excerpt — merge into the workspace-mcp service in docker-compose.example.yml
+services:
+  workspace-mcp:
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # Required only when external MCP servers run on the host
+    volumes:
+      - workspace_mcp_inbox:/assets-inbox:ro
+      - /path/to/comfyui/output:/assets-inbox/comfyui:ro
+      - /path/to/blender-output:/assets-inbox/blender:ro
+      - workspace_mcp_outbox:/assets-outbox:rw # Optional: required only when outbox_dir is enabled
+```
+
+#### Standard Agent Loop
+
+1. The external ComfyUI or Blender MCP server writes images, render frames, or `.glb`/`.stl`/`.obj` artifacts to its host output directory.
+2. The model calls `shared_assets(action="list")` to discover `comfyui/<file>` or `blender/<file>` (`list` defaults to `max_depth=2`; for deeper subdirectories such as `comfyui/batch1/frame.png`, pass `sub_dir="comfyui"` or increase `max_depth` up to `5`), then `shared_assets(action="import")` to copy the artifact into the target repository workspace.
+3. The model calls `create_preview_link` (2D image/comparison gallery or zero-CDN 3D model viewer) or `read_media` for visual inspection and user review.
+
+#### Production Gotchas & Security Boundaries
+
+1. **Bridged artifacts stay isolated from cloud sync**: When `sync_payload` is configured as a cloud-to-inbox pull (for example, rclone `/sync/copy`) and the host output directories are bind-mounted `:ro` exclusively on `workspace-mcp`, bridged host output contents stay outside `rclone-sync`'s visible volume (`rclone-sync` only sees the pre-created empty mountpoint directories in the shared volume), preventing accidental upload or deletion of bridged tool outputs.
+   - **Namespace shadowing note**: Subdirectory bind mounts shadow any same-named top-level folders inside `workspace_mcp_inbox`. If cloud-synced content may contain `comfyui/` or `blender/`, mount under a dedicated reserved prefix (for example, `/assets-inbox/host-tools/comfyui`).
+2. **Pre-creating mountpoints on a read-only parent volume (Docker / `runc` gotcha)**: When the parent volume `workspace_mcp_inbox:/assets-inbox:ro` is mounted read-only, `runc` cannot automatically `mkdir` nested mountpoints at container startup and fails with:
+   `create mountpoint for /assets-inbox/blender mount: read-only file system`.
+   Note that `docker-compose.example.yml` declares `workspace_mcp_inbox` without a top-level `name:`, so Docker Compose creates `<compose_project>_workspace_mcp_inbox`. Pre-create the empty mountpoint directories on the **actual Compose volume's writable side** before starting `workspace-mcp`:
+   ```bash
+   # Option A: run after --profile assets-sync is up and before (re)starting workspace-mcp (use Option B if rclone-sync runs non-root)
+   docker exec <rclone-sync-container> mkdir -p /assets-inbox/comfyui /assets-inbox/blender
+
+   # Option B (recommended): derive the exact volume name from your active Compose project (-p / COMPOSE_PROJECT_NAME, or create the volume via Compose first), verify it, then initialize via a one-shot container
+   docker volume ls --filter name=workspace_mcp_inbox
+   docker run --rm -v <compose_project>_workspace_mcp_inbox:/assets-inbox:rw alpine:3.20 \
+     mkdir -p /assets-inbox/comfyui /assets-inbox/blender
+   ```
+   - **Optional `workspace_mcp_outbox` ownership initialization**: Fresh Compose named volumes default to `root:root` (`0755`), whereas `workspace-mcp` runs as UID/GID `1000:1000`. If enabling `outbox_dir: "/assets-outbox"`, initialize volume ownership first (or align Compose `user:`), otherwise `shared_assets(action="export")` fails with `EACCES`:
+     ```bash
+     docker run --rm -v <compose_project>_workspace_mcp_outbox:/assets-outbox:rw alpine:3.20 \
+       chown -R 1000:1000 /assets-outbox
+     ```
+3. **Host output directory UID/GID readability**: `workspace-mcp` runs as non-root user `workspace` (UID/GID `1000:1000` by default). Ensure `/path/to/comfyui/output`, `/path/to/blender-output`, and generated files are readable by that UID/GID (or align `user:` in Compose); otherwise a root `shared_assets(action="list")` may silently hide unreadable subdirectories while `shared_assets(action="import")` (or an explicit `sub_dir`) fails with `EACCES`.
+4. **Reaching host-side MCP servers from inside Docker (`host.docker.internal` + authenticated proxy)**:
+   - When `blender-mcp` or `comfyui-mcp` runs on the Docker host, add `extra_hosts: ["host.docker.internal:host-gateway"]` to `workspace-mcp` as shown above and point `sideload.mcp_servers[].url` to `http://host.docker.internal:<port>/mcp`. `workspace-mcp` already recognizes `host.docker.internal` as a built-in local/private host—do **not** enable `allow_private_dns: true` for it (only enable `allow_private_dns: true` when using custom internal DNS hostnames).
+   - When exposing the host Streamable HTTP MCP endpoint, enforce three security requirements:
+     1. **Bind only to the Docker bridge gateway IP (matching `host.docker.internal`) or to the exact host private IP configured in `sideload.mcp_servers[].url`** (never expose directly on public interfaces);
+     2. **Allow `Host: host.docker.internal:<port>`** (when using `mcp-proxy`, configure its allowed-host option for `host.docker.internal:<port>` per your proxy version);
+     3. **Enforce Bearer token / API key authentication** at the proxy or fronting reverse proxy (e.g., Caddy/Nginx or the proxy's native auth flag) matching `workspace-mcp`'s `headers_env.Authorization` secret injected via environment variables (never commit tokens to Git or leave an unauthenticated MCP port open on the Docker bridge).

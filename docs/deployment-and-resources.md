@@ -554,3 +554,63 @@ sideload:
 3. 在 `auth.oauth.builtin.clients.<id>.sideload_allowed_tools` 中按规范键 `<prefix>_<action>` 显式授权（例如 `["blender_get_scene_info", "comfyui_list_models"]`）——在 `"direct"` 与 `"action"` 之间切换 `expose_mode` 无需修改客户端权限表。`trust_readonly_hint` 默认为 `false`，未列入 `read_only_tools` 的工具一律按**写工具**处理，仅允许 `developer` 客户端经 `AuthorizeSideloadWrite` 调用。在 `"action"` 模式下，审计日志保持 `tool_name="<prefix>"` 并额外记录低基数 `action_key`（`<prefix>_<action>` 或 `<prefix>/describe`）。
 4. 确认满足 `timeout + 1s <= server.write_timeout`，并在运行环境（如 `.env` 或 systemd `EnvironmentFile`）中导出 `BLENDER_MCP_AUTH_HEADER` / `COMFYUI_MCP_AUTH_HEADER`。
 5. 由于工具发现严格在启动期执行一次，下游增删工具后需重启 `workspace-mcp`；暴露名与规范 RBAC 键任一命名空间与内置工具、固定侧载工具、`custom_api_tools` 或其他 MCP 服务冲突时，均在启动期直接 fail-fast 报错。在 `"action"` 模式下，远端存在字面名为 `"describe"` 的工具、过滤后剩余 0 个可用工具、或上游 `inputSchema` 超出 `internal/schema` 安全子集时，该服务发现失败（`required: true` 阻断启动，`required: false` 跳过并告警）。
+
+### 产物回流与预览闭环（经 `/assets-inbox/<tool>:ro` 对接 `shared_assets` 与 `create_preview_link`）
+
+外部独立部署的 ComfyUI / Blender MCP 通常将图片、渲染帧或 `.glb`/`.stl`/`.obj` 导出文件写入宿主机输出目录；而容器内的 `workspace-mcp`（含 `create_preview_link` 的零 CDN 3D 模型查看器与 `read_media`）仅允许访问 `/workspaces/<host>/<owner>/<repo>/...` 或 DevContainer 内部文件，且不应把宿主机绝对路径暴露给远端模型。
+
+#### 前提条件
+
+- **配置开启**：在 `config.yaml` 中配置 `sideload.assets.inbox_dir: "/assets-inbox"`（如需使用 outbox 导出，同时配置 `sideload.assets.outbox_dir: "/assets-outbox"`、为目标客户端开启 `allow_shared_space_write: true`，并按下方第 2 条初始化 outbox 卷属主）；
+- **写权限客户端**：`shared_assets(action="import")` 会写入目标仓库工作区，受 `AuthorizeBuiltinWrite` 门控（`reviewer` 等只读客户端仅可 `list`、无法 `import`）；
+- **短期预览（可选）**：只要配置非空 `preview.redis_url` 即会注册 `create_preview_link`（使用内置 Sidecar 时需启动 `--profile preview`；若已配置 `preview.redis_url` 但 Redis/Valkey 不可达，服务启动会直接 fail-fast；未配置时仍可使用常驻只读的 `read_media` 检视 2D 图片/音频）。
+
+推荐的标准桥接方式是在既有 `docker-compose.example.yml` 的 `workspace-mcp` 服务定义中追加以下片段（保留原有 `config.yaml`、`/workspaces`、`dind_certs_client` 等挂载），将外部工具输出目录以 **只读子目录绑定挂载** 进 `workspace-mcp` 容器（**严禁挂载进 `rclone-sync` 容器**）：
+
+```yaml
+# 以下为追加挂载片段，请合并进 docker-compose.example.yml 的 workspace-mcp 服务定义
+services:
+  workspace-mcp:
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # 仅当外部 MCP 服务运行在宿主机时需要
+    volumes:
+      - workspace_mcp_inbox:/assets-inbox:ro
+      - /path/to/comfyui/output:/assets-inbox/comfyui:ro
+      - /path/to/blender-output:/assets-inbox/blender:ro
+      - workspace_mcp_outbox:/assets-outbox:rw # 可选：仅启用 outbox_dir 时需要
+```
+
+#### 标准调用闭环
+
+1. 外部 ComfyUI / Blender MCP 将生成图、渲染帧或 `.glb`/`.stl`/`.obj` 产物写入各自宿主机输出目录；
+2. 模型调用 `shared_assets(action="list")` 发现 `comfyui/<file>` 或 `blender/<file>`（`list` 默认 `max_depth=2`；若产物位于更深子目录如 `comfyui/batch1/frame.png`，需显式传入 `sub_dir="comfyui"` 或增大 `max_depth`，最高支持 `5`），再调用 `shared_assets(action="import")` 将产物导入目标仓库工作区；
+3. 模型调用 `create_preview_link`（2D 图片/多图对比画廊或零 CDN 3D 查看器）或 `read_media` 完成预览与视觉验收。
+
+#### 生产部署注意事项与安全边界
+
+1. **桥接产物不进入网盘同步**：当 `sync_payload` 配置为云端到收件箱的单向拉取（如 rclone `/sync/copy`）且宿主机输出目录仅以 `:ro` 绑定挂载在 `workspace-mcp` 容器中时，宿主机桥接出来的产物内容不会进入 `rclone-sync` 可见的共享卷（`rclone-sync` 仅能看到卷内预建的空挂载点目录），不会将桥接工具产物误传网盘或误删。
+   - **命名空间遮蔽提醒**：子目录挂载会遮蔽 `workspace_mcp_inbox` 卷内同名的顶层目录；若云盘同步内容中可能出现 `comfyui/` 或 `blender/`，请改用专用保留前缀（如 `/assets-inbox/host-tools/comfyui`）。
+2. **只读父卷子挂载点预建（Docker / `runc` 踩坑）**：当父卷 `workspace_mcp_inbox:/assets-inbox:ro` 以只读方式挂载时，`runc` 在启动容器阶段无法自动 `mkdir` 嵌套子目录挂载点，会直接报错：
+   `create mountpoint for /assets-inbox/blender mount: read-only file system`。
+   注意 `docker-compose.example.yml` 中 `workspace_mcp_inbox` 未设置顶层 `name:`，Compose 实际创建的卷名为 `<compose_project>_workspace_mcp_inbox`。首次部署前须先在**实际 Compose 卷的可写侧**预建空挂载点目录，例如：
+   ```bash
+   # 方式 A：在 --profile assets-sync 启动后、启动/重启 workspace-mcp 前执行（若 rclone-sync 以非 root 运行请改用方式 B）
+   docker exec <rclone-sync-container> mkdir -p /assets-inbox/comfyui /assets-inbox/blender
+
+   # 方式 B（通用推荐）：按当前 Compose 项目名（-p / COMPOSE_PROJECT_NAME，默认目录名）确定卷名（或先由 Compose 建卷后核对），再用一次性临时容器初始化挂载点
+   docker volume ls --filter name=workspace_mcp_inbox
+   docker run --rm -v <compose_project>_workspace_mcp_inbox:/assets-inbox:rw alpine:3.20 \
+     mkdir -p /assets-inbox/comfyui /assets-inbox/blender
+   ```
+   - **可选 `workspace_mcp_outbox` 卷属主初始化**：首次部署创建的新命名卷默认属主为 `root:root`（`0755`），而 `workspace-mcp` 以 UID/GID `1000:1000` 运行；若启用 `outbox_dir: "/assets-outbox"`，请先初始化该卷属主（或对齐 Compose `user:`），否则 `shared_assets(action="export")` 会报 `EACCES`：
+     ```bash
+     docker run --rm -v <compose_project>_workspace_mcp_outbox:/assets-outbox:rw alpine:3.20 \
+       chown -R 1000:1000 /assets-outbox
+     ```
+3. **宿主机输出目录权限对齐**：`workspace-mcp` 默认以非 root 用户 `workspace`（UID/GID `1000:1000`）运行；请确保宿主机 `/path/to/comfyui/output` 与 `/path/to/blender-output` 目录及产物文件对该 UID/GID 具备读权限（或按需在 Compose 中对齐 `user:`），否则根目录 `shared_assets(action="list")` 可能静默隐藏不可读子目录，而 `shared_assets(action="import")`（或显式指定 `sub_dir`）会报 `EACCES`。
+4. **容器内访问宿主机 MCP 服务（`host.docker.internal` + 鉴权代理）**：
+   - 若 `blender-mcp` / `comfyui-mcp` 运行在宿主机，按上方 Compose 片段为 `workspace-mcp` 配置 `extra_hosts: ["host.docker.internal:host-gateway"]`，并在 `config.yaml` 中将 `sideload.mcp_servers[].url` 设为 `http://host.docker.internal:<port>/mcp`。`workspace-mcp` 已将 `host.docker.internal` 内置识别为本机/私网地址，**无需**为它开启 `allow_private_dns: true`（仅当使用自定义内网 DNS 域名时才需要开启 `allow_private_dns: true`）。
+   - 宿主机侧暴露 Streamable HTTP MCP 端点时，须满足三项安全要求：
+     1. **仅监听 Docker 网桥网关 IP（与 `host.docker.internal` 对应），或监听 `sideload.mcp_servers[].url` 中显式填写的宿主机私网 IP**（禁止直接暴露到公网网卡）；
+     2. **放行 `Host: host.docker.internal:<port>`**（若使用 `mcp-proxy`，按所用版本文档配置其允许 Host 白名单选项放行 `host.docker.internal:<port>`）；
+     3. **强制校验 Bearer Token / API Key**：在代理层或前置反代（如 Caddy / Nginx，或代理自身鉴权参数）校验 `Authorization` 请求头，与 `workspace-mcp` 的 `headers_env.Authorization`（经环境变量注入，严禁硬编码或提交到 Git）保持一致，切勿在网桥上裸奔无鉴权 MCP 端口。
