@@ -588,7 +588,7 @@ services:
 
 #### 生产部署注意事项与安全边界
 
-1. **桥接产物不进入网盘同步**：当 `sync_payload` 配置为云端到收件箱的单向拉取（如 rclone `/sync/copy`）且宿主机输出目录仅以 `:ro` 绑定挂载在 `workspace-mcp` 容器中时，`/assets-inbox/comfyui` 与 `/assets-inbox/blender` 对 `rclone-sync` 完全不可见，不会将桥接工具产物误传网盘或误删。
+1. **桥接产物不进入网盘同步**：当 `sync_payload` 配置为云端到收件箱的单向拉取（如 rclone `/sync/copy`）且宿主机输出目录仅以 `:ro` 绑定挂载在 `workspace-mcp` 容器中时，宿主机桥接出来的产物内容不会进入 `rclone-sync` 可见的共享卷（`rclone-sync` 仅能看到卷内预建的空挂载点目录），不会将桥接工具产物误传网盘或误删。
    - **命名空间遮蔽提醒**：子目录挂载会遮蔽 `workspace_mcp_inbox` 卷内同名的顶层目录；若云盘同步内容中可能出现 `comfyui/` 或 `blender/`，请改用专用保留前缀（如 `/assets-inbox/host-tools/comfyui`）。
 2. **只读父卷子挂载点预建（Docker / `runc` 踩坑）**：当父卷 `workspace_mcp_inbox:/assets-inbox:ro` 以只读方式挂载时，`runc` 在启动容器阶段无法自动 `mkdir` 嵌套子目录挂载点，会直接报错：
    `create mountpoint for /assets-inbox/blender mount: read-only file system`。
@@ -597,7 +597,7 @@ services:
    # 方式 A：在 --profile assets-sync 启动后、启动/重启 workspace-mcp 前执行（若 rclone-sync 以非 root 运行请改用方式 B）
    docker exec <rclone-sync-container> mkdir -p /assets-inbox/comfyui /assets-inbox/blender
 
-   # 方式 B（通用推荐）：先确认实际卷名，再用一次性临时容器初始化挂载点
+   # 方式 B（通用推荐）：按当前 Compose 项目名（-p / COMPOSE_PROJECT_NAME，默认目录名）确定卷名（或先由 Compose 建卷后核对），再用一次性临时容器初始化挂载点
    docker volume ls --filter name=workspace_mcp_inbox
    docker run --rm -v <compose_project>_workspace_mcp_inbox:/assets-inbox:rw alpine:3.20 \
      mkdir -p /assets-inbox/comfyui /assets-inbox/blender
@@ -607,7 +607,7 @@ services:
      docker run --rm -v <compose_project>_workspace_mcp_outbox:/assets-outbox:rw alpine:3.20 \
        chown -R 1000:1000 /assets-outbox
      ```
-3. **宿主机输出目录权限对齐**：`workspace-mcp` 默认以非 root 用户 `workspace`（UID/GID `1000:1000`）运行；请确保宿主机 `/path/to/comfyui/output` 与 `/path/to/blender-output` 目录及产物文件对该 UID/GID 具备读权限（或按需在 Compose 中对齐 `user:`），否则 `shared_assets(action="list"|"import")` 会因权限不足报错。
+3. **宿主机输出目录权限对齐**：`workspace-mcp` 默认以非 root 用户 `workspace`（UID/GID `1000:1000`）运行；请确保宿主机 `/path/to/comfyui/output` 与 `/path/to/blender-output` 目录及产物文件对该 UID/GID 具备读权限（或按需在 Compose 中对齐 `user:`），否则根目录 `shared_assets(action="list")` 可能静默隐藏不可读子目录，而 `shared_assets(action="import")`（或显式指定 `sub_dir`）会报 `EACCES`。
 4. **容器内访问宿主机 MCP 服务（`host.docker.internal` + 鉴权代理）**：
    - 若 `blender-mcp` / `comfyui-mcp` 运行在宿主机，按上方 Compose 片段为 `workspace-mcp` 配置 `extra_hosts: ["host.docker.internal:host-gateway"]`，并在 `config.yaml` 中将 `sideload.mcp_servers[].url` 设为 `http://host.docker.internal:<port>/mcp`。`workspace-mcp` 已将 `host.docker.internal` 内置识别为本机/私网地址，**无需**为它开启 `allow_private_dns: true`（仅当使用自定义内网 DNS 域名时才需要开启 `allow_private_dns: true`）。
    - 宿主机侧暴露 Streamable HTTP MCP 端点时，须满足三项安全要求：

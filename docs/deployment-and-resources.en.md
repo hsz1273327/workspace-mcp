@@ -508,7 +508,7 @@ services:
 
 #### Production Gotchas & Security Boundaries
 
-1. **Bridged artifacts stay isolated from cloud sync**: When `sync_payload` is configured as a cloud-to-inbox pull (for example, rclone `/sync/copy`) and the host output directories are bind-mounted `:ro` exclusively on `workspace-mcp`, `/assets-inbox/comfyui` and `/assets-inbox/blender` are completely invisible to `rclone-sync`, preventing accidental upload or deletion of bridged tool outputs.
+1. **Bridged artifacts stay isolated from cloud sync**: When `sync_payload` is configured as a cloud-to-inbox pull (for example, rclone `/sync/copy`) and the host output directories are bind-mounted `:ro` exclusively on `workspace-mcp`, bridged host output contents stay outside `rclone-sync`'s visible volume (`rclone-sync` only sees the pre-created empty mountpoint directories in the shared volume), preventing accidental upload or deletion of bridged tool outputs.
    - **Namespace shadowing note**: Subdirectory bind mounts shadow any same-named top-level folders inside `workspace_mcp_inbox`. If cloud-synced content may contain `comfyui/` or `blender/`, mount under a dedicated reserved prefix (for example, `/assets-inbox/host-tools/comfyui`).
 2. **Pre-creating mountpoints on a read-only parent volume (Docker / `runc` gotcha)**: When the parent volume `workspace_mcp_inbox:/assets-inbox:ro` is mounted read-only, `runc` cannot automatically `mkdir` nested mountpoints at container startup and fails with:
    `create mountpoint for /assets-inbox/blender mount: read-only file system`.
@@ -517,7 +517,7 @@ services:
    # Option A: run after --profile assets-sync is up and before (re)starting workspace-mcp (use Option B if rclone-sync runs non-root)
    docker exec <rclone-sync-container> mkdir -p /assets-inbox/comfyui /assets-inbox/blender
 
-   # Option B (recommended): inspect the actual Compose volume name first, then initialize via a one-shot container
+   # Option B (recommended): derive the exact volume name from your active Compose project (-p / COMPOSE_PROJECT_NAME, or create the volume via Compose first), verify it, then initialize via a one-shot container
    docker volume ls --filter name=workspace_mcp_inbox
    docker run --rm -v <compose_project>_workspace_mcp_inbox:/assets-inbox:rw alpine:3.20 \
      mkdir -p /assets-inbox/comfyui /assets-inbox/blender
@@ -527,7 +527,7 @@ services:
      docker run --rm -v <compose_project>_workspace_mcp_outbox:/assets-outbox:rw alpine:3.20 \
        chown -R 1000:1000 /assets-outbox
      ```
-3. **Host output directory UID/GID readability**: `workspace-mcp` runs as non-root user `workspace` (UID/GID `1000:1000` by default). Ensure `/path/to/comfyui/output`, `/path/to/blender-output`, and generated files are readable by that UID/GID (or align `user:` in Compose); otherwise `shared_assets(action="list"|"import")` will fail with permission errors.
+3. **Host output directory UID/GID readability**: `workspace-mcp` runs as non-root user `workspace` (UID/GID `1000:1000` by default). Ensure `/path/to/comfyui/output`, `/path/to/blender-output`, and generated files are readable by that UID/GID (or align `user:` in Compose); otherwise a root `shared_assets(action="list")` may silently hide unreadable subdirectories while `shared_assets(action="import")` (or an explicit `sub_dir`) fails with `EACCES`.
 4. **Reaching host-side MCP servers from inside Docker (`host.docker.internal` + authenticated proxy)**:
    - When `blender-mcp` or `comfyui-mcp` runs on the Docker host, add `extra_hosts: ["host.docker.internal:host-gateway"]` to `workspace-mcp` as shown above and point `sideload.mcp_servers[].url` to `http://host.docker.internal:<port>/mcp`. `workspace-mcp` already recognizes `host.docker.internal` as a built-in local/private host—do **not** enable `allow_private_dns: true` for it (only enable `allow_private_dns: true` when using custom internal DNS hostnames).
    - When exposing the host Streamable HTTP MCP endpoint, enforce three security requirements:
