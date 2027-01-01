@@ -479,9 +479,16 @@ sideload:
 
 Externally deployed ComfyUI and Blender MCP servers typically write generated images, renders, or `.glb`/`.stl`/`.obj` exports to host directories. Meanwhile, `workspace-mcp` inside its container restricts `create_preview_link` (including the zero-CDN 3D viewer) and `read_media` strictly to `/workspaces/<host>/<owner>/<repo>/...` or DevContainer-internal paths, and should never expose raw host filesystem paths to remote models.
 
-The recommended production pattern reuses the existing read-only inbox `sideload.assets.inbox_dir` (`/assets-inbox`) by bind-mounting each external tool's output directory as a **read-only subdirectory** into the `workspace-mcp` container only (**never into `rclone-sync`**):
+#### Prerequisites
+
+- **Assets config**: Configure `sideload.assets.inbox_dir: "/assets-inbox"` in `config.yaml` (and if exporting via outbox, also set `sideload.assets.outbox_dir: "/assets-outbox"` plus per-client `allow_shared_space_write: true`).
+- **Write-capable client**: `shared_assets(action="import")` writes into the target repository workspace and is gated by `AuthorizeBuiltinWrite` (read-only/`reviewer` clients can `list`, but cannot `import`).
+- **Preview sidecar (optional)**: `create_preview_link` is only registered when `preview.redis_url` is configured and `--profile preview` is running (otherwise use the always-available read-only `read_media` tool for 2D images/audio).
+
+The recommended production pattern merges the following additional-mounts excerpt into the existing `workspace-mcp` service in `docker-compose.example.yml` (keeping existing `config.yaml`, `/workspaces`, and `dind_certs_client` mounts), bind-mounting each external tool's output directory as a **read-only subdirectory** into `workspace-mcp` only (**never into `rclone-sync`**):
 
 ```yaml
+# Additional-mounts excerpt — merge into the workspace-mcp service in docker-compose.example.yml
 services:
   workspace-mcp:
     extra_hosts:
@@ -490,7 +497,7 @@ services:
       - workspace_mcp_inbox:/assets-inbox:ro
       - /path/to/comfyui/output:/assets-inbox/comfyui:ro
       - /path/to/blender-output:/assets-inbox/blender:ro
-      - workspace_mcp_outbox:/assets-outbox:rw
+      - workspace_mcp_outbox:/assets-outbox:rw # Optional: required only when outbox_dir is enabled
 ```
 
 #### Standard Agent Loop
@@ -501,15 +508,16 @@ services:
 
 #### Production Gotchas & Security Boundaries
 
-1. **Zero risk of accidental cloud upload**: `/assets-inbox` is a one-way read-only inbox (`rclone` only pulls downward), and the `/assets-inbox/comfyui` and `/assets-inbox/blender` bind mounts exist exclusively on the `workspace-mcp` container with `:ro`—they are completely invisible to `rclone-sync`, eliminating reverse-sync or accidental deletion risks.
+1. **Bridged artifacts stay isolated from cloud sync**: Under the default pull-only `sync_payload`, `/assets-inbox` is a read-only inbox, and the `/assets-inbox/comfyui` and `/assets-inbox/blender` bind mounts exist exclusively on the `workspace-mcp` container with `:ro`—they are completely invisible to `rclone-sync`, preventing accidental upload or deletion of bridged tool outputs.
+   - **Namespace shadowing note**: Subdirectory bind mounts shadow any same-named top-level folders inside `workspace_mcp_inbox`. If cloud-synced content may contain `comfyui/` or `blender/`, mount under a dedicated reserved prefix (for example, `/assets-inbox/host-tools/comfyui`).
 2. **Pre-creating mountpoints on a read-only parent volume (Docker / `runc` gotcha)**: When the parent volume `workspace_mcp_inbox:/assets-inbox:ro` is mounted read-only, `runc` cannot automatically `mkdir` nested mountpoints at container startup and fails with:
    `create mountpoint for /assets-inbox/blender mount: read-only file system`.
    Note that `docker-compose.example.yml` declares `workspace_mcp_inbox` without a top-level `name:`, so Docker Compose creates `<compose_project>_workspace_mcp_inbox`. Pre-create the empty mountpoint directories on the **actual Compose volume's writable side** before starting `workspace-mcp`:
    ```bash
-   # Option A: when rclone-sync is enabled (writable mount on the actual Compose volume)
+   # Option A: run after --profile assets-sync is up and before (re)starting workspace-mcp (use Option B if rclone-sync runs non-root)
    docker exec <rclone-sync-container> mkdir -p /assets-inbox/comfyui /assets-inbox/blender
 
-   # Option B: inspect the actual Compose volume name first, then initialize via a one-shot container
+   # Option B (recommended): inspect the actual Compose volume name first, then initialize via a one-shot container
    docker volume ls --filter name=workspace_mcp_inbox
    docker run --rm -v <compose_project>_workspace_mcp_inbox:/assets-inbox:rw alpine:3.20 \
      mkdir -p /assets-inbox/comfyui /assets-inbox/blender
