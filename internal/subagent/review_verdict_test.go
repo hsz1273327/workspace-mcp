@@ -124,14 +124,18 @@ func TestParseReviewVerdict_MultilineAndAntiSpoofing(t *testing.T) {
 	}
 }
 
-func TestSanitizeMarkdownModuleName_EscapesBackslashBeforePipe(t *testing.T) {
+func TestSanitizeMarkdownModuleName_StrictAllowlist(t *testing.T) {
 	got := sanitizeMarkdownModuleName(`pkg/a\|b`)
-	want := `pkg/a\\\|b`
+	want := `pkg/a__b`
 	if got != want {
 		t.Fatalf("sanitizeMarkdownModuleName = %q, want %q", got, want)
 	}
-	if got2 := sanitizeMarkdownModuleName("pkg/`x`\n|y"); got2 != `pkg/'x' \|y` {
-		t.Fatalf("sanitizeMarkdownModuleName(control/backtick) = %q", got2)
+	if got2 := sanitizeMarkdownModuleName("pkg/`x`\n|y"); got2 != `pkg/_x_ _y` {
+		t.Fatalf("sanitizeMarkdownModuleName(control/backtick) = %q, want %q", got2, `pkg/_x_ _y`)
+	}
+	// Go receiver symbols remain readable while markdown syntax chars are neutralized.
+	if got3 := sanitizeMarkdownModuleName("(*Server).Handle"); got3 != "(*Server).Handle" {
+		t.Fatalf("sanitizeMarkdownModuleName(symbol) = %q", got3)
 	}
 }
 
@@ -172,6 +176,18 @@ func TestClassifyTransientReviewError(t *testing.T) {
 			name:    "upstream_interrupted",
 			errMsg:  "upstream_interrupted while streaming response",
 			wantCat: "upstream_interrupted",
+			wantOK:  true,
+		},
+		{
+			name:    "structured_json_rate_limit_error",
+			errMsg:  `provider error: {"type":"error","error":{"type":"rate_limit_error","message":"slow down"}}`,
+			wantCat: "rate_limit",
+			wantOK:  true,
+		},
+		{
+			name:    "structured_json_http_503",
+			errMsg:  `{"status":503,"error":{"type":"server_error"}}`,
+			wantCat: "upstream_unavailable",
 			wantOK:  true,
 		},
 		{

@@ -2,10 +2,17 @@ package subagent
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strings"
+	"unicode"
+
+	"github.com/yuin/goldmark"
+	"github.com/yuin/goldmark/ast"
+	"github.com/yuin/goldmark/text"
 )
 
 // IsAbnormalReviewStopReason reports whether a non-empty subagent stop reason
@@ -42,36 +49,11 @@ func trimVerdictSeparator(s string) (string, bool) {
 	return s, false
 }
 
-// Why: Hand-rolled minimal fenced-code-block toggle (backtick/tilde >= 3) avoids pulling
-// a full Markdown AST parser dependency solely to ignore quoted verdict examples inside
-// code fences during line-anchored ParseReviewVerdict scanning.
-func updateMarkdownFence(trimmedRaw string, inFence bool, fenceChar byte, fenceLen int) (bool, byte, int, bool) {
-	if len(trimmedRaw) < 3 || (trimmedRaw[0] != '`' && trimmedRaw[0] != '~') {
-		return inFence, fenceChar, fenceLen, false
-	}
-	ch := trimmedRaw[0]
-	n := 0
-	for n < len(trimmedRaw) && trimmedRaw[n] == ch {
-		n++
-	}
-	if !inFence && n >= 3 {
-		return true, ch, n, true
-	}
-	if inFence && ch == fenceChar && n >= fenceLen && strings.TrimSpace(trimmedRaw[n:]) == "" {
-		return false, 0, 0, true
-	}
-	return inFence, fenceChar, fenceLen, false
-}
-
-func isIndentedMarkdownCodeLine(line string) bool {
-	return strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "    ")
-}
-
 // isImmediateVerdictOptionsList reports whether the text immediately following a
 // verdict token enumerates another bare verdict option (e.g. "APPROVE | REQUEST_CHANGES",
 // "APPROVE / COMMENT", "APPROVE, REQUEST_CHANGES, or COMMENT") rather than explanatory prose.
 func isImmediateVerdictOptionsList(rest string) bool {
-	rest = strings.TrimLeft(rest, "*_`\"'~")
+	rest = strings.TrimLeft(rest, "\"'")
 	rest = strings.TrimLeft(rest, " \t")
 	if rest == "" {
 		return false
@@ -79,9 +61,9 @@ func isImmediateVerdictOptionsList(rest string) bool {
 	if rest[0] != '|' && rest[0] != '/' && rest[0] != ',' {
 		return false
 	}
-	next := strings.TrimLeft(rest[1:], "*_`\"'~ \t")
+	next := strings.TrimLeft(rest[1:], "\"' \t")
 	if strings.HasPrefix(next, "OR") && (len(next) == 2 || !isVerdictTokenByte(next[2])) {
-		next = strings.TrimLeft(next[2:], "*_`\"'~ \t")
+		next = strings.TrimLeft(next[2:], "\"' \t")
 	}
 	if next == "" || !isVerdictTokenByte(next[0]) {
 		return false
@@ -94,10 +76,10 @@ func isImmediateVerdictOptionsList(rest string) bool {
 }
 
 // hasValidVerdictBoundary requires that a verdict token is followed only by
-// optional closing inline formatting and either end-of-line or explicit
-// separator/punctuation (never trailing prose words like "APPROVE is premature").
+// end-of-line or explicit separator/punctuation (never trailing prose words
+// like "APPROVE is premature").
 func hasValidVerdictBoundary(rest string) bool {
-	rest = strings.TrimLeft(rest, "*_`\"'~")
+	rest = strings.TrimLeft(rest, "\"'")
 	rest = strings.TrimLeft(rest, " \t")
 	if rest == "" {
 		return true
@@ -113,14 +95,12 @@ func hasValidVerdictBoundary(rest string) bool {
 	}
 }
 
-// parseLeadingVerdictToken extracts an anchored verdict token at the start of a
-// verdict value (either on the line immediately following a standalone Verdict
-// heading/label or immediately after a single-line Verdict separator).
+// parseAnchoredVerdictValue extracts an anchored verdict token at the start of a
+// plain-text verdict value (already stripped of Markdown syntax by goldmark).
 // Why: Enforce strict leading + trailing token boundaries so negated prose
-// (e.g. "APPROVE is not warranted") or echoed option lists cannot spoof a verdict,
-// while allowing valid verdicts with trailing rationale mentioning other words.
-func parseLeadingVerdictToken(upper string) (string, bool) {
-	candidate := strings.TrimLeft(upper, "-*+>_`\"' \t")
+// (e.g. "APPROVE is not warranted") or echoed option lists cannot spoof a verdict.
+func parseAnchoredVerdictValue(upper string) (string, bool) {
+	candidate := strings.TrimLeft(upper, "\"' \t")
 	if candidate == "" || !isVerdictTokenByte(candidate[0]) {
 		return "", false
 	}
@@ -136,85 +116,172 @@ func parseLeadingVerdictToken(upper string) (string, bool) {
 	return tok, true
 }
 
-// ParseReviewVerdict extracts APPROVE, REQUEST_CHANGES, COMMENT, or INCOMPLETE from review output.
-// Why: Support both single-line labels ("**Verdict**: `APPROVE`") and multiline
-// Markdown headings/labels ("## Verdict\n\n`REQUEST_CHANGES`", "### Verdict:\nREQUEST_CHANGES",
-// "**Verdict**\nAPPROVE"), anchoring strictly to the immediate verdict token so prose
-// mentioning "verdict" mid-sentence or trailing commentary cannot flip the verdict.
-func ParseReviewVerdict(text string) string {
-	var (
-		inFence               bool
-		fenceChar             byte
-		fenceLen              int
-		expectNextLineVerdict bool
-		found                 string
-	)
-	recordVerdict := func(tok string) bool {
-		//Why: Fail closed if conflicting verdicts appear outside fenced blocks so
+func writeInlinePlainText(n ast.Node, src []byte, b *strings.Builder) {
+	for child := n.FirstChild(); child != nil; child = child.NextSibling() {
+		switch v := child.(type) {
+		case *ast.Text:
+			b.Write(v.Segment.Value(src))
+			if v.SoftLineBreak() || v.HardLineBreak() {
+				b.WriteByte('\n')
+			}
+		case *ast.String:
+			b.Write(v.Value)
+		default:
+			writeInlinePlainText(child, src, b)
+		}
+	}
+}
+
+func extractBlockPlainLines(n ast.Node, src []byte) []string {
+	var b strings.Builder
+	writeInlinePlainText(n, src, &b)
+	return strings.Split(b.String(), "\n")
+}
+
+func parseVerdictLabelLine(upper string, allowStandalone bool) (tok string, hasTok bool, expectNext bool) {
+	if !strings.HasPrefix(upper, "VERDICT") {
+		return "", false, false
+	}
+	after := upper[len("VERDICT"):]
+	if len(after) > 0 && isVerdictTokenByte(after[0]) {
+		return "", false, false
+	}
+	after = strings.TrimLeft(after, " \t")
+	afterSep, hasSep := trimVerdictSeparator(after)
+	if strings.TrimSpace(afterSep) == "" {
+		if hasSep || allowStandalone {
+			return "", false, true
+		}
+		return "", false, false
+	}
+	if !hasSep {
+		return "", false, false
+	}
+	t, ok := parseAnchoredVerdictValue(afterSep)
+	return t, ok, false
+}
+
+func walkVerdictBlocks(parent ast.Node, src []byte, expectNext *bool, found *string) bool {
+	record := func(tok string) bool {
+		//Why: Fail closed if conflicting verdicts appear outside code blocks so
 		// an earlier quote or ambiguous output never silently reports APPROVE.
-		if found != "" && found != tok {
+		if *found != "" && *found != tok {
 			return false
 		}
-		found = tok
+		*found = tok
 		return true
 	}
-	for _, line := range strings.Split(text, "\n") {
-		trimmedRaw := strings.TrimSpace(line)
-		var toggled bool
-		inFence, fenceChar, fenceLen, toggled = updateMarkdownFence(trimmedRaw, inFence, fenceChar, fenceLen)
-		if toggled {
-			expectNextLineVerdict = false
-			continue
-		}
-		if inFence {
-			continue
-		}
-		if isIndentedMarkdownCodeLine(line) {
-			expectNextLineVerdict = false
-			continue
-		}
-		if trimmedRaw == "" {
-			continue
-		}
-		upper := strings.ToUpper(trimmedRaw)
-		if expectNextLineVerdict {
-			expectNextLineVerdict = false
-			if tok, ok := parseLeadingVerdictToken(upper); ok {
-				if !recordVerdict(tok) {
-					return "INCOMPLETE"
-				}
+	for n := parent.FirstChild(); n != nil; n = n.NextSibling() {
+		switch n.(type) {
+		case *ast.FencedCodeBlock, *ast.CodeBlock, *ast.HTMLBlock:
+			*expectNext = false
+		case *ast.Blockquote, *ast.List, *ast.ListItem:
+			if !walkVerdictBlocks(n, src, expectNext, found) {
+				return false
+			}
+		case *ast.Heading:
+			*expectNext = false
+			lines := extractBlockPlainLines(n, src)
+			if len(lines) == 0 {
 				continue
 			}
-		}
-		trimmed := strings.TrimLeft(upper, "#-*+>_` \t")
-		if !strings.HasPrefix(trimmed, "VERDICT") {
-			continue
-		}
-		after := trimmed[len("VERDICT"):]
-		if len(after) > 0 && isVerdictTokenByte(after[0]) {
-			continue
-		}
-		after = strings.TrimLeft(after, "*_` \t")
-		afterSep, hasSep := trimVerdictSeparator(after)
-		if strings.Trim(afterSep, "*_` \t") == "" {
-			isHeading := strings.HasPrefix(trimmedRaw, "#")
-			isBold := strings.HasPrefix(trimmedRaw, "**") || strings.HasPrefix(trimmedRaw, "__")
-			if hasSep || isHeading || isBold {
-				expectNextLineVerdict = true
+			upper := strings.ToUpper(strings.TrimSpace(strings.Join(lines, " ")))
+			tok, hasTok, next := parseVerdictLabelLine(upper, true)
+			if hasTok && !record(tok) {
+				return false
 			}
-			continue
+			*expectNext = next
+		case *ast.Paragraph, *ast.TextBlock:
+			_, startsWithEmphasis := n.FirstChild().(*ast.Emphasis)
+			for i, rawLine := range extractBlockPlainLines(n, src) {
+				upper := strings.ToUpper(strings.TrimSpace(rawLine))
+				if upper == "" {
+					continue
+				}
+				if *expectNext {
+					*expectNext = false
+					if tok, ok := parseAnchoredVerdictValue(upper); ok {
+						if !record(tok) {
+							return false
+						}
+						continue
+					}
+				}
+				tok, hasTok, next := parseVerdictLabelLine(upper, i == 0 && startsWithEmphasis)
+				if hasTok && !record(tok) {
+					return false
+				}
+				if next {
+					*expectNext = true
+				}
+			}
+		default:
+			*expectNext = false
 		}
-		if !hasSep {
-			continue
-		}
-		if tok, ok := parseLeadingVerdictToken(afterSep); ok && !recordVerdict(tok) {
-			return "INCOMPLETE"
-		}
+	}
+	return true
+}
+
+// ParseReviewVerdict extracts APPROVE, REQUEST_CHANGES, COMMENT, or INCOMPLETE from review output
+// using github.com/yuin/goldmark's CommonMark AST parser instead of hand-rolled Markdown scanning.
+func ParseReviewVerdict(raw string) string {
+	src := []byte(raw)
+	doc := goldmark.DefaultParser().Parse(text.NewReader(src))
+	var (
+		expectNext bool
+		found      string
+	)
+	if !walkVerdictBlocks(doc, src, &expectNext, &found) {
+		return "INCOMPLETE"
 	}
 	if found != "" {
 		return found
 	}
 	return "UNKNOWN"
+}
+
+func classifyStructuredJSONError(raw string) (string, bool) {
+	start := strings.IndexByte(raw, '{')
+	end := strings.LastIndexByte(raw, '}')
+	if start < 0 || end <= start {
+		return "", false
+	}
+	var payload struct {
+		Type       string `json:"type"`
+		Code       string `json:"code"`
+		Status     int    `json:"status"`
+		StatusCode int    `json:"statusCode"`
+		Error      struct {
+			Type       string `json:"type"`
+			Code       string `json:"code"`
+			Status     int    `json:"status"`
+			StatusCode int    `json:"statusCode"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(raw[start:end+1]), &payload); err != nil {
+		return "", false
+	}
+	for _, status := range []int{payload.Status, payload.StatusCode, payload.Error.Status, payload.Error.StatusCode} {
+		switch status {
+		case 429:
+			return "rate_limit", true
+		case 502, 503, 504:
+			return "upstream_unavailable", true
+		}
+	}
+	for _, kind := range []string{payload.Error.Type, payload.Error.Code, payload.Type, payload.Code} {
+		switch strings.ToLower(strings.TrimSpace(kind)) {
+		case "rate_limit_error", "overloaded_error", "too_many_requests":
+			return "rate_limit", true
+		case "und_err_socket", "econnreset", "epipe":
+			return "socket_closed", true
+		case "und_err_connect_timeout", "etimedout":
+			return "connect_timeout", true
+		case "upstream_interrupted", "eai_again", "enotfound":
+			return "upstream_interrupted", true
+		}
+	}
+	return "", false
 }
 
 // ClassifyTransientReviewError classifies retryable upstream transport/availability
@@ -225,10 +292,19 @@ func ClassifyTransientReviewError(runErr error, errorMessage, stopReason string)
 	if errors.Is(runErr, context.Canceled) || errors.Is(runErr, context.DeadlineExceeded) {
 		return "", false
 	}
+	if errors.Is(runErr, io.EOF) || errors.Is(runErr, io.ErrUnexpectedEOF) {
+		return "socket_closed", true
+	}
 	var netErr net.Error
 	if errors.As(runErr, &netErr) && netErr.Timeout() {
 		return "connect_timeout", true
 	}
+	if cat, ok := classifyStructuredJSONError(errorMessage); ok {
+		return cat, true
+	}
+	//Why: The pi subagent runs as an external Node.js subprocess whose undici/provider
+	// errors cross the process boundary via stderr/JSONL strings rather than Go errors;
+	// match only canonical transport/HTTP error codes on trusted error channels.
 	var parts []string
 	if runErr != nil {
 		parts = append(parts, runErr.Error())
@@ -258,7 +334,7 @@ func ClassifyTransientReviewError(runErr error, errorMessage, stopReason string)
 		return "connect_timeout", true
 	case matchAny("upstream_interrupted", "connection error", "fetch failed", "eai_again", "enotfound", "temporary failure in name resolution"):
 		return "upstream_interrupted", true
-	case matchAny("http 429", "status 429", "status code 429", "too many requests", "rate limit", "overloaded_error"):
+	case matchAny("http 429", "status 429", "status code 429", "too many requests", "rate_limit_error", "rate limit", "overloaded_error"):
 		return "rate_limit", true
 	case matchAny("http 502", "http 503", "http 504", "status 502", "status 503", "status 504", "status code 502", "status code 503", "status code 504", "bad gateway", "service unavailable", "gateway timeout"):
 		return "upstream_unavailable", true
@@ -484,9 +560,9 @@ func SanitizeModuleDisplay(name string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// Why: Repository-controlled directory names may contain control chars, backslashes,
-// pipes, or backticks; escape backslashes before pipes so sequences like `\|` cannot
-// break GFM table cells, and neutralize backticks and control characters.
+// sanitizeMarkdownModuleName applies a strict character allowlist to repository-controlled
+// module paths and symbol names before rendering them into Markdown tables and headings,
+// eliminating GFM table/code-span/backslash escaping edge cases by construction.
 func sanitizeMarkdownModuleName(module string) string {
 	var b strings.Builder
 	b.Grow(len(module))
@@ -494,14 +570,12 @@ func sanitizeMarkdownModuleName(module string) string {
 		switch {
 		case r == '\r' || r == '\n' || r == '\t' || r < 0x20 || r == 0x7f:
 			b.WriteByte(' ')
-		case r == '\\':
-			b.WriteString(`\\`)
-		case r == '|':
-			b.WriteString(`\|`)
-		case r == '`':
-			b.WriteByte('\'')
-		default:
+		case unicode.IsLetter(r) || unicode.IsDigit(r):
 			b.WriteRune(r)
+		case r == '/' || r == '.' || r == '-' || r == '_' || r == '+' || r == '@' || r == ':' || r == ' ' || r == '(' || r == ')' || r == '*':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('_')
 		}
 	}
 	return strings.TrimSpace(b.String())
