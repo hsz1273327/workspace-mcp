@@ -119,10 +119,11 @@ func recordSingleShardFailure(out io.Writer, capturedSummary *atomic.Value, prio
 	if priorBody == "" || len(line)+2 >= maxBytes {
 		combined = subagent.BoundShardFinalText(line, maxBytes)
 	} else {
-		//Why: Reserve space for the failure diagnostic before bounding priorBody so
-		// prefix-preserving truncation can never drop the diagnostic from capturedSummary.
+		// Place the failure diagnostic first so downstream prefix-preserving summary
+		// truncation (e.g. 4 KiB completion notifications or output_mode="summary")
+		// always retains the failure reason even when priorBody is large.
 		trimmedPrior := subagent.BoundShardFinalText(priorBody, maxBytes-len(line)-2)
-		combined = trimmedPrior + "\n\n" + line
+		combined = line + "\n\n" + trimmedPrior
 	}
 	capturedSummary.Store(combined)
 }

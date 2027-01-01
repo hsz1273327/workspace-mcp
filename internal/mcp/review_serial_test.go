@@ -363,14 +363,19 @@ exit 0
 			t.Fatalf("expected DeadlineExceeded when discovery exhausted budget, got code=%d err=%v", code3, err3)
 		}
 
-		// Case 4: priorBody already at DefaultMaxShardedReportBytes must NOT truncate the failure diagnostic out of capturedSummary.
+		// Case 4: priorBody already at DefaultMaxShardedReportBytes must keep the failure diagnostic
+		// in the leading 4 KiB prefix so prefix-truncating summary/notification consumers retain it.
 		hugeBody := strings.Repeat("x", subagent.DefaultMaxShardedReportBytes)
 		var summary4 atomic.Value
 		var out4 strings.Builder
 		recordSingleShardFailure(&out4, &summary4, hugeBody, `review returned incomplete verdict "UNKNOWN"`)
 		gotSummary4, _ := summary4.Load().(string)
-		if !strings.Contains(gotSummary4, `incomplete verdict "UNKNOWN"`) {
-			t.Fatalf("expected diagnostic preserved in capturedSummary even with huge priorBody, tail=%q", gotSummary4[max(0, len(gotSummary4)-120):])
+		prefix := gotSummary4
+		if len(prefix) > 4096 {
+			prefix = prefix[:4096]
+		}
+		if !strings.HasPrefix(prefix, "[review failed]") || !strings.Contains(prefix, `incomplete verdict "UNKNOWN"`) {
+			t.Fatalf("expected diagnostic at head of capturedSummary within 4 KiB prefix, head=%q", prefix[:min(160, len(prefix))])
 		}
 		if len(gotSummary4) > subagent.DefaultMaxShardedReportBytes {
 			t.Fatalf("expected capturedSummary bounded to %d bytes, got %d", subagent.DefaultMaxShardedReportBytes, len(gotSummary4))

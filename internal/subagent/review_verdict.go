@@ -302,7 +302,7 @@ func ClassifyTransientReviewError(runErr error, errorMessage, stopReason string)
 	if cat, ok := classifyStructuredJSONError(errorMessage); ok {
 		return cat, true
 	}
-	//Why: The pi subagent runs as an external Node.js subprocess whose undici/provider
+	// The pi subagent runs as an external Node.js subprocess whose undici/provider
 	// errors cross the process boundary via stderr/JSONL strings rather than Go errors;
 	// match only canonical transport/HTTP error codes on trusted error channels.
 	var parts []string
@@ -328,15 +328,15 @@ func ClassifyTransientReviewError(runErr error, errorMessage, stopReason string)
 		return false
 	}
 	switch {
-	case matchAny("und_err_socket", "other side closed", "econnreset", "connection reset by peer", "epipe", "broken pipe", "unexpected eof"):
+	case matchAny("und_err_socket", "econnreset", "epipe", "unexpected eof"):
 		return "socket_closed", true
-	case matchAny("und_err_connect_timeout", "connect timeout", "etimedout", "i/o timeout"):
+	case matchAny("und_err_connect_timeout", "etimedout", "i/o timeout"):
 		return "connect_timeout", true
-	case matchAny("upstream_interrupted", "connection error", "fetch failed", "eai_again", "enotfound", "temporary failure in name resolution"):
+	case matchAny("upstream_interrupted", "eai_again", "enotfound"):
 		return "upstream_interrupted", true
-	case matchAny("http 429", "status 429", "status code 429", "too many requests", "rate_limit_error", "rate limit", "overloaded_error"):
+	case matchAny("http 429", "status 429", "status code 429", "rate_limit_error", "overloaded_error"):
 		return "rate_limit", true
-	case matchAny("http 502", "http 503", "http 504", "status 502", "status 503", "status 504", "status code 502", "status code 503", "status code 504", "bad gateway", "service unavailable", "gateway timeout"):
+	case matchAny("http 502", "http 503", "http 504", "status 502", "status 503", "status 504", "status code 502", "status code 503", "status code 504"):
 		return "upstream_unavailable", true
 	default:
 		return "", false
@@ -544,14 +544,14 @@ func FormatShardedReviewReportBounded(verdict string, outcomes []ReviewShardOutc
 	return b.String()
 }
 
-// SanitizeModuleDisplay strips/replaces control characters (including newlines)
-// from repository-controlled module names before rendering them into progress logs
-// or review prompt metadata.
+// SanitizeModuleDisplay replaces Unicode control, format/bidi, and line/paragraph
+// separator characters from repository-controlled module names before rendering
+// them into progress logs or review prompt metadata.
 func SanitizeModuleDisplay(name string) string {
 	var b strings.Builder
 	b.Grow(len(name))
 	for _, r := range name {
-		if r < 0x20 || r == 0x7f {
+		if unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) {
 			b.WriteByte(' ')
 			continue
 		}

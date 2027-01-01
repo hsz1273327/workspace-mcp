@@ -139,6 +139,14 @@ func TestSanitizeMarkdownModuleName_StrictAllowlist(t *testing.T) {
 	}
 }
 
+func TestSanitizeModuleDisplay_StripsUnicodeControlAndBidi(t *testing.T) {
+	raw := "pkg/\u202eevil\u0085line\u2028sep\u2029para\nend"
+	got := SanitizeModuleDisplay(raw)
+	if got != "pkg/ evil line sep para end" {
+		t.Fatalf("SanitizeModuleDisplay = %q, want %q", got, "pkg/ evil line sep para end")
+	}
+}
+
 type fakeNetTimeoutError struct{}
 
 func (fakeNetTimeoutError) Error() string   { return "dial tcp: i/o timeout" }
@@ -226,6 +234,12 @@ func TestClassifyTransientReviewError(t *testing.T) {
 		{
 			name:    "non_transient_generic_run_err",
 			runErr:  errors.New("permission denied"),
+			wantCat: "",
+			wantOK:  false,
+		},
+		{
+			name:    "non_transient_broad_prose_substrings_ignored",
+			errMsg:  "failed to parse local rate limit / bad gateway / service unavailable config",
 			wantCat: "",
 			wantOK:  false,
 		},
