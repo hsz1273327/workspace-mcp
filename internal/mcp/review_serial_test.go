@@ -362,5 +362,45 @@ exit 0
 		if code3 == 0 || !errors.Is(err3, context.DeadlineExceeded) {
 			t.Fatalf("expected DeadlineExceeded when discovery exhausted budget, got code=%d err=%v", code3, err3)
 		}
+
+		// Case 4: priorBody already at DefaultMaxShardedReportBytes must NOT truncate the failure diagnostic out of capturedSummary.
+		hugeBody := strings.Repeat("x", subagent.DefaultMaxShardedReportBytes)
+		var summary4 atomic.Value
+		var out4 strings.Builder
+		recordSingleShardFailure(&out4, &summary4, hugeBody, `review returned incomplete verdict "UNKNOWN"`)
+		gotSummary4, _ := summary4.Load().(string)
+		if !strings.Contains(gotSummary4, `incomplete verdict "UNKNOWN"`) {
+			t.Fatalf("expected diagnostic preserved in capturedSummary even with huge priorBody, tail=%q", gotSummary4[max(0, len(gotSummary4)-120):])
+		}
+		if len(gotSummary4) > subagent.DefaultMaxShardedReportBytes {
+			t.Fatalf("expected capturedSummary bounded to %d bytes, got %d", subagent.DefaultMaxShardedReportBytes, len(gotSummary4))
+		}
+	})
+
+	t.Run("shard_prep_respects_per_shard_deadline", func(t *testing.T) {
+		origRun := serialShardRunReview
+		t.Cleanup(func() { serialShardRunReview = origRun })
+		var calls atomic.Int32
+		serialShardRunReview = func(_ context.Context, _ *subagent.Engine, _ *subagent.PreparedReview, _, _ string, _ time.Duration) (*subagent.ReviewResult, error) {
+			calls.Add(1)
+			return &subagent.ReviewResult{ExitCode: 0, StopReason: "stop", FinalText: "**Verdict**: `APPROVE`"}, nil
+		}
+		noopScript := "#!/bin/sh\nexit 0\n"
+		deps, _, base, prepOpts := setupSerialTestMultiModuleRepo(t, noopScript, []string{"alpha", "beta"})
+		defer base.Cleanup()
+		shard := subagent.ReviewShard{Index: 1, Total: 2, Module: "alpha", Files: []string{"alpha/a.go"}}
+		budget := subagent.DefaultMaxShardedReportBytes
+		var out strings.Builder
+		// Tiny per-shard timeout (1ns) expires during PrepareShardReview -> must return timed_out without launching pi.
+		outcome, isTransient := executeSerialReviewShard(context.Background(), &out, deps, base, prepOpts, shard, "", "", time.Nanosecond, &budget)
+		if outcome.Status != "timed_out" || !outcome.TimedOut || outcome.Verdict != "INCOMPLETE" {
+			t.Fatalf("expected timed_out/INCOMPLETE when prep exhausts shard budget, got %+v", outcome)
+		}
+		if isTransient {
+			t.Fatalf("expected isTransient=false on prep deadline expiry")
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 pi calls after prep exhausted shard budget, got %d", calls.Load())
+		}
 	})
 }

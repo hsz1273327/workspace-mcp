@@ -89,6 +89,31 @@ func TestParseReviewVerdict_MultilineAndAntiSpoofing(t *testing.T) {
 			text: "Example:\n\n\t**Verdict**: APPROVE\n",
 			want: "UNKNOWN",
 		},
+		{
+			name: "valid_verdict_with_trailing_rationale_mentioning_approve_and_comment",
+			text: "**Verdict**: `REQUEST_CHANGES` — would approve once the comment is fixed\n",
+			want: "REQUEST_CHANGES",
+		},
+		{
+			name: "valid_approve_with_trailing_rationale_mentioning_comment_and_or",
+			text: "**Verdict**: `APPROVE` — no comment or changes required\n",
+			want: "APPROVE",
+		},
+		{
+			name: "prompt_template_pipe_options_echo_rejected",
+			text: "**Verdict**: `APPROVE` | `REQUEST_CHANGES` | `COMMENT`\n",
+			want: "UNKNOWN",
+		},
+		{
+			name: "prompt_template_comma_or_options_echo_rejected",
+			text: "**Verdict**: APPROVE, REQUEST_CHANGES, or COMMENT\n",
+			want: "UNKNOWN",
+		},
+		{
+			name: "prompt_template_or_options_echo_rejected",
+			text: "## Verdict\n\nAPPROVE or REQUEST_CHANGES\n",
+			want: "UNKNOWN",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

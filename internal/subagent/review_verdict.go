@@ -33,11 +33,6 @@ func isKnownVerdictToken(tok string) bool {
 	}
 }
 
-func isPromptTemplateVerdictEcho(upper string) bool {
-	n := countVerdictTokens(upper)
-	return n >= 3 || (n >= 2 && strings.Contains(upper, " OR "))
-}
-
 func trimVerdictSeparator(s string) (string, bool) {
 	for _, sep := range []string{":", "-", "=", "—", "–"} {
 		if strings.HasPrefix(s, sep) {
@@ -72,6 +67,32 @@ func isIndentedMarkdownCodeLine(line string) bool {
 	return strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "    ")
 }
 
+// isImmediateVerdictOptionsList reports whether the text immediately following a
+// verdict token enumerates another bare verdict option (e.g. "APPROVE | REQUEST_CHANGES",
+// "APPROVE / COMMENT", "APPROVE, REQUEST_CHANGES, or COMMENT") rather than explanatory prose.
+func isImmediateVerdictOptionsList(rest string) bool {
+	rest = strings.TrimLeft(rest, "*_`\"'~")
+	rest = strings.TrimLeft(rest, " \t")
+	if rest == "" {
+		return false
+	}
+	if rest[0] != '|' && rest[0] != '/' && rest[0] != ',' {
+		return false
+	}
+	next := strings.TrimLeft(rest[1:], "*_`\"'~ \t")
+	if strings.HasPrefix(next, "OR") && (len(next) == 2 || !isVerdictTokenByte(next[2])) {
+		next = strings.TrimLeft(next[2:], "*_`\"'~ \t")
+	}
+	if next == "" || !isVerdictTokenByte(next[0]) {
+		return false
+	}
+	end := 0
+	for end < len(next) && isVerdictTokenByte(next[end]) {
+		end++
+	}
+	return isKnownVerdictToken(next[:end])
+}
+
 // hasValidVerdictBoundary requires that a verdict token is followed only by
 // optional closing inline formatting and either end-of-line or explicit
 // separator/punctuation (never trailing prose words like "APPROVE is premature").
@@ -96,11 +117,9 @@ func hasValidVerdictBoundary(rest string) bool {
 // verdict value (either on the line immediately following a standalone Verdict
 // heading/label or immediately after a single-line Verdict separator).
 // Why: Enforce strict leading + trailing token boundaries so negated prose
-// (e.g. "APPROVE is not warranted") cannot spoof a passing verdict.
+// (e.g. "APPROVE is not warranted") or echoed option lists cannot spoof a verdict,
+// while allowing valid verdicts with trailing rationale mentioning other words.
 func parseLeadingVerdictToken(upper string) (string, bool) {
-	if isPromptTemplateVerdictEcho(upper) {
-		return "", false
-	}
 	candidate := strings.TrimLeft(upper, "-*+>_`\"' \t")
 	if candidate == "" || !isVerdictTokenByte(candidate[0]) {
 		return "", false
@@ -110,7 +129,8 @@ func parseLeadingVerdictToken(upper string) (string, bool) {
 		end++
 	}
 	tok := candidate[:end]
-	if !isKnownVerdictToken(tok) || !hasValidVerdictBoundary(candidate[end:]) {
+	rest := candidate[end:]
+	if !isKnownVerdictToken(tok) || isImmediateVerdictOptionsList(rest) || !hasValidVerdictBoundary(rest) {
 		return "", false
 	}
 	return tok, true
@@ -184,7 +204,7 @@ func ParseReviewVerdict(text string) string {
 			}
 			continue
 		}
-		if !hasSep || isPromptTemplateVerdictEcho(after) {
+		if !hasSep {
 			continue
 		}
 		if tok, ok := parseLeadingVerdictToken(afterSep); ok && !recordVerdict(tok) {
@@ -195,25 +215,6 @@ func ParseReviewVerdict(text string) string {
 		return found
 	}
 	return "UNKNOWN"
-}
-
-func countVerdictTokens(s string) int {
-	seen := make(map[string]struct{}, 4)
-	for i := 0; i < len(s); {
-		if !isVerdictTokenByte(s[i]) {
-			i++
-			continue
-		}
-		j := i
-		for j < len(s) && isVerdictTokenByte(s[j]) {
-			j++
-		}
-		if isKnownVerdictToken(s[i:j]) {
-			seen[s[i:j]] = struct{}{}
-		}
-		i = j
-	}
-	return len(seen)
 }
 
 // ClassifyTransientReviewError classifies retryable upstream transport/availability

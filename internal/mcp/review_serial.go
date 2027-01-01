@@ -114,11 +114,17 @@ func recordSingleShardFailure(out io.Writer, capturedSummary *atomic.Value, prio
 	}
 	line := fmt.Sprintf("[review failed] %s", diag)
 	_, _ = io.WriteString(out, line+"\n")
-	combined := line
-	if priorBody != "" {
-		combined = priorBody + "\n\n" + line
+	maxBytes := subagent.DefaultMaxShardedReportBytes
+	var combined string
+	if priorBody == "" || len(line)+2 >= maxBytes {
+		combined = subagent.BoundShardFinalText(line, maxBytes)
+	} else {
+		//Why: Reserve space for the failure diagnostic before bounding priorBody so
+		// prefix-preserving truncation can never drop the diagnostic from capturedSummary.
+		trimmedPrior := subagent.BoundShardFinalText(priorBody, maxBytes-len(line)-2)
+		combined = trimmedPrior + "\n\n" + line
 	}
-	capturedSummary.Store(subagent.BoundShardFinalText(combined, subagent.DefaultMaxShardedReportBytes))
+	capturedSummary.Store(combined)
 }
 
 func runSingleShardFallback(
@@ -277,17 +283,11 @@ func executeSerialReviewShard(
 	timeout time.Duration,
 	remainingTextBudget *int,
 ) (subagent.ReviewShardOutcome, bool) {
-	shardPrep := deps.Subagent.PrepareShardReview(serialCtx, base, shard, prepOpts)
 	safeMod := subagent.SanitizeModuleDisplay(shard.Module)
-	var (
-		outcome         subagent.ReviewShardOutcome
-		isTransient     bool
-		totalReportedMs int64
-	)
 	shardStart := time.Now()
-	//Why: Bound all attempts plus backoff for one shard strictly within its per-shard
-	// timeout budget (and the outer serialCtx deadline) so a retried shard can never
-	// steal timeout budget from downstream shards.
+	//Why: Bound shard preparation, all attempts, and backoff strictly within the
+	// per-shard timeout budget (and outer serialCtx deadline) so diff-mode prep or
+	// retries can never overrun timeout_sec or steal budget from downstream shards.
 	var shardDeadline time.Time
 	if timeout > 0 {
 		shardDeadline = shardStart.Add(timeout)
@@ -295,6 +295,33 @@ func executeSerialReviewShard(
 	if ctxDeadline, ok := serialCtx.Deadline(); ok && (shardDeadline.IsZero() || ctxDeadline.Before(shardDeadline)) {
 		shardDeadline = ctxDeadline
 	}
+	prepCtx := serialCtx
+	var cancelPrep context.CancelFunc
+	if !shardDeadline.IsZero() {
+		prepCtx, cancelPrep = context.WithDeadline(serialCtx, shardDeadline)
+	}
+	shardPrep := deps.Subagent.PrepareShardReview(prepCtx, base, shard, prepOpts)
+	if cancelPrep != nil {
+		cancelPrep()
+	}
+	prepMs := time.Since(shardStart).Milliseconds()
+	if !shardDeadline.IsZero() && time.Until(shardDeadline) <= 0 {
+		outcome := subagent.ReviewShardOutcome{
+			Shard:        shard,
+			Status:       "timed_out",
+			Verdict:      "INCOMPLETE",
+			TimedOut:     true,
+			ErrorMessage: context.DeadlineExceeded.Error(),
+			DurationMs:   prepMs,
+		}
+		commitShardOutcomeBudget(&outcome, remainingTextBudget)
+		return outcome, false
+	}
+	var (
+		outcome         subagent.ReviewShardOutcome
+		isTransient     bool
+		totalReportedMs = prepMs
+	)
 	for attempt := 0; attempt <= maxTransientShardRetries; attempt++ {
 		if attempt == 0 {
 			_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d starting: %s (%d files)\n", shard.Index, shard.Total, safeMod, len(shard.Files))
