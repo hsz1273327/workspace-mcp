@@ -260,7 +260,7 @@ func TestWorkflowReadOnlyActionClassification(t *testing.T) {
 			t.Errorf("expected forge_workflow(%q) to be read-only", ro)
 		}
 	}
-	for _, rw := range []string{"create_milestone", "milestone_edit", "milestone_close", "create_issue", "check_item", "create_release", "pr_create", "pr_comment", "pr_edit", "pr_merge", "issue_comment", "issue_edit", "issue_close", "issue_reopen"} {
+	for _, rw := range []string{"create_milestone", "milestone_edit", "milestone_close", "create_issue", "check_item", "create_release", "pr_create", "pr_comment", "pr_edit", "pr_ready", "pr_merge", "issue_comment", "issue_edit", "issue_close", "issue_reopen"} {
 		if IsForgeWorkflowReadOnlyAction(rw) {
 			t.Errorf("expected forge_workflow(%q) NOT to be read-only", rw)
 		}

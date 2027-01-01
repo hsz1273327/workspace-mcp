@@ -179,7 +179,7 @@ type GitWorkflowInput struct {
 
 // ForgeWorkflowInput is the input schema for forge_workflow.
 type ForgeWorkflowInput struct {
-	Action          string                         `json:"action" jsonschema:"Workflow action. Read-only: list_milestones, list_issues, verify_gate, pr_list, pr_view, pr_checks, issue_view, run_list, run_view, release_list, release_view, auth_status. Write-gated: create_milestone, milestone_edit, milestone_close, create_issue, check_item, create_release, pr_create, pr_comment, pr_edit, pr_merge (merge/squash only, no rebase), issue_comment, issue_edit, issue_close, issue_reopen."`
+	Action          string                         `json:"action" jsonschema:"Workflow action. Read-only: list_milestones, list_issues, verify_gate, pr_list, pr_view, pr_checks, issue_view, run_list, run_view, release_list, release_view, auth_status. Write-gated: create_milestone, milestone_edit, milestone_close, create_issue, check_item, create_release, pr_create, pr_comment, pr_edit, pr_ready, pr_merge (merge/squash only, no rebase), issue_comment, issue_edit, issue_close, issue_reopen."`
 	Project         string                         `json:"project,omitempty" jsonschema:"Optional workspace alias (ws_...) or canonical project ID; auto-derived from work_dir if omitted"`
 	WorkDir         string                         `json:"work_dir" jsonschema:"Repository directory using dot-free workspace alias (ws_...) or canonical <host>/<owner>/<repo>"`
 	Platform        string                         `json:"platform,omitempty" jsonschema:"Optional forge platform override: github or gitea (auto-detected from repository host when omitted)"`
@@ -209,7 +209,7 @@ type ForgeWorkflowInput struct {
 	DryRun          bool                           `json:"dry_run,omitempty" jsonschema:"Render and validate template without publishing (for create_issue and create_release)"`
 	ZH              *task.ReleaseNotesLang         `json:"zh,omitempty" jsonschema:"Chinese release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
 	EN              *task.ReleaseNotesLang         `json:"en,omitempty" jsonschema:"English release notes sections {behavior_changes, new_features, bug_fixes, improvements} (required for create_release)"`
-	PRNumber        int                            `json:"pr_number,omitempty" jsonschema:"Target pull request number (for pr_view, pr_comment, pr_edit, pr_merge, pr_checks)"`
+	PRNumber        int                            `json:"pr_number,omitempty" jsonschema:"Target pull request number (for pr_view, pr_comment, pr_edit, pr_ready, pr_merge, pr_checks)"`
 	Body            string                         `json:"body,omitempty" jsonschema:"Body/comment text (for pr_create, pr_comment, pr_edit, issue_comment, issue_edit, issue_close, issue_reopen)"`
 	Base            string                         `json:"base,omitempty" jsonschema:"Target base branch (for pr_create, pr_edit)"`
 	Head            string                         `json:"head,omitempty" jsonschema:"Source head branch (for pr_create)"`

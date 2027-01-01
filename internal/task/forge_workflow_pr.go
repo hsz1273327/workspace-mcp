@@ -383,6 +383,37 @@ func (m *Manager) workflowPREdit(ctx context.Context, project, resolvedDir, plat
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_edit", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
+func (m *Manager) workflowPRReady(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
+	if req.PRNumber <= 0 {
+		return nil, errors.New("pr_ready requires positive pr_number")
+	}
+	slug, err := m.forgeRepoSlug(project)
+	if err != nil {
+		return nil, err
+	}
+	num := strconv.Itoa(req.PRNumber)
+	var cli string
+	var args []string
+	if platform == ForgePlatformGitHub {
+		cli = "gh"
+		args = []string{"pr", "ready", num, "--repo", slug}
+	} else {
+		// Upstream gitea/tea added --ready to `tea pulls edit` in PR #1008 (v0.14.2+,
+		// pinned at TEA_VERSION=v0.16.0 in Dockerfile); it marks a draft PR ready for
+		// review by stripping any leading "WIP: " or "[WIP]" prefix.
+		cli = "tea"
+		args = []string{"pulls", "edit", "--repo", slug, "--ready", num}
+	}
+	res, err := m.execControlCLI(ctx, project, resolvedDir, cli, args, 0, true, false)
+	if err != nil {
+		return nil, err
+	}
+	if res.ExitCode != 0 {
+		return nil, fmt.Errorf("%s pr_ready #%d failed (exit %d): %s", cli, req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
+	}
+	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_ready", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
+}
+
 func (m *Manager) workflowPRMerge(ctx context.Context, project, repoRoot, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.PRNumber <= 0 {
 		return nil, errors.New("pr_merge requires positive pr_number")

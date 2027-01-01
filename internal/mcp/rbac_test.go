@@ -273,6 +273,7 @@ func TestPerClientRBACToolsAndProjectsEndToEnd(t *testing.T) {
 	for _, writeAction := range []map[string]any{
 		{"work_dir": "github.com/org/repo-a", "action": "milestone_edit", "milestone_number": 1, "state": "closed"},
 		{"work_dir": "github.com/org/repo-a", "action": "milestone_close", "milestone_number": 1},
+		{"work_dir": "github.com/org/repo-a", "action": "pr_ready", "pr_number": 1},
 		{"work_dir": "github.com/org/repo-a", "action": "issue_reopen", "issue_number": 1},
 	} {
 		if res, err := readerSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
