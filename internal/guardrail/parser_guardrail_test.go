@@ -192,10 +192,6 @@ var reviewedByteStateMachineAllowlist = map[allowKey]stateMachineAllowEntry{
 		maxLines: 110,
 		reason:   "assistant content block compactor over decoded pi JSONL messages",
 	},
-	{File: "internal/subagent/review_shards.go", Func: "ParseReviewVerdict"}: {
-		maxLines: 85,
-		reason:   "review verdict marker extractor over subagent final summary",
-	},
 	{File: "internal/task/clone_repo_url.go", Func: "parseCanonicalCloneURLWithPolicy"}: {
 		maxLines: 100,
 		reason:   "canonical Git clone URL scheme/SCP-style policy validator",
@@ -444,9 +440,9 @@ func checkSubprocessImportBoundary(fset *token.FileSet, file *ast.File, slashPat
 	// even in files allowlisted at import level for syscall/unix, except for the
 	// explicitly reviewed Landlock re-exec helper.
 	restrictedSpawnSymbols := map[string]map[string]bool{
-		"os":                        {"StartProcess": true},
-		"syscall":                   {"Exec": true, "ForkExec": true, "StartProcess": true},
-		"golang.org/x/sys/unix":     {"Exec": true, "ForkExec": true, "StartProcess": true},
+		"os":                    {"StartProcess": true},
+		"syscall":               {"Exec": true, "ForkExec": true, "StartProcess": true},
+		"golang.org/x/sys/unix": {"Exec": true, "ForkExec": true, "StartProcess": true},
 	}
 	allowedSyscallSpawn := map[allowKey]bool{
 		{File: "internal/security/landlock_linux.go", Func: "MaybeRunLandlockHelper"}: true,

@@ -1,0 +1,410 @@
+package mcp
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"math"
+	"strings"
+	"sync/atomic"
+	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/subagent"
+	"github.com/hsz1273327/workspace-mcp/internal/task"
+)
+
+const (
+	maxTransientShardRetries       = 1
+	maxConsecutiveUpstreamFailures = 2
+)
+
+// Overridable in unit tests so retry backoff and budget gates run deterministically without sleeping.
+var (
+	serialShardRetryBackoff   = 5 * time.Second
+	serialShardMinRetryBudget = 30 * time.Second
+	serialShardRunReview      = func(ctx context.Context, eng *subagent.Engine, prep *subagent.PreparedReview, model, provider string, timeout time.Duration) (*subagent.ReviewResult, error) {
+		return eng.RunReview(ctx, prep, model, provider, timeout)
+	}
+)
+
+// Why: serial_modules runs one isolated pi process per shard; treat timeout as the
+// per-shard budget and scale the outer in-process task deadline by shard count
+// (StartInProcessBG clamps the total to execution.max_bg_timeout, default 4h).
+func serialShardedTotalTimeout(perShard time.Duration, shardCount int) time.Duration {
+	if perShard <= 0 || shardCount <= 1 {
+		return perShard
+	}
+	if perShard > time.Duration(math.MaxInt64)/time.Duration(shardCount) {
+		return time.Duration(math.MaxInt64)
+	}
+	return perShard * time.Duration(shardCount)
+}
+
+func isAbnormalReviewStopReason(stopReason string) bool {
+	s := strings.TrimSpace(stopReason)
+	if s == "" {
+		return false
+	}
+	return !strings.EqualFold(s, "stop") && !strings.EqualFold(s, "end_turn")
+}
+
+func startSerialShardedReview(
+	deps Dependencies,
+	base *subagent.PreparedReview,
+	prepOpts subagent.ReviewPrepareOptions,
+	onRelease func(),
+	title, model, provider string,
+	timeout time.Duration,
+) (*task.BGTaskInfo, error) {
+	//Why: Capture the server-generated final report directly instead of scanning
+	// raw output for a delimiter, so model output inside a shard cannot spoof a
+	// delimiter and hijack the cached summary or notification tail.
+	var capturedSummary atomic.Value
+	label := fmt.Sprintf("%s [serial_modules]", formatBackgroundReviewLabel(base, title))
+	return deps.Tasks.StartInProcessBG(task.InProcessBGOptions{
+		IDPrefix:             "rev",
+		Project:              base.Project,
+		RepoRoot:             base.RepoRoot,
+		WorkDir:              base.ReviewWorkDir,
+		CommandLabel:         label,
+		HeadSHA:              base.HeadSHA,
+		WorkflowGuidanceFn:   func() string { return reviewModeGuidance(deps, base) },
+		ReadOnly:             base.Isolated,
+		AllowDuringRepoWrite: !base.Isolated,
+		//Why: Shard count is discovered asynchronously inside Run; clamp outer task
+		// lifetime to execution.max_bg_timeout here and enforce per-shard and scaled
+		// serial deadlines inside Run once shards are known.
+		Timeout:      time.Duration(math.MaxInt64),
+		Redact:       deps.Subagent.RedactSecrets,
+		RedactMaxLen: deps.Subagent.RedactMaxLen(),
+		FormatSummary: func(raw []byte) string {
+			if v, ok := capturedSummary.Load().(string); ok && strings.TrimSpace(v) != "" {
+				return strings.TrimSpace(v)
+			}
+			return strings.TrimSpace(string(raw))
+		},
+		Run: func(taskCtx context.Context, out io.Writer) (int, error) {
+			runStart := time.Now()
+			collectCtx, cancelCollect := context.WithTimeout(taskCtx, 60*time.Second)
+			files, listErr := deps.Subagent.CollectReviewTargetFiles(collectCtx, base, prepOpts)
+			cancelCollect()
+			if listErr != nil {
+				_, _ = fmt.Fprintf(out, "Sharded review failed during target file discovery: %v\n", listErr)
+				return 1, listErr
+			}
+			shards := subagent.PlanReviewShards(files)
+			if len(shards) <= 1 {
+				return runSingleShardFallback(taskCtx, out, deps, base, model, provider, timeout, &capturedSummary)
+			}
+			return runSerialReviewShards(taskCtx, out, deps, base, prepOpts, shards, model, provider, timeout, runStart, &capturedSummary)
+		},
+		OnComplete: func(_ task.BGStatus) {
+			base.Cleanup()
+			if onRelease != nil {
+				onRelease()
+			}
+		},
+	})
+}
+
+func runSingleShardFallback(
+	taskCtx context.Context,
+	out io.Writer,
+	deps Dependencies,
+	base *subagent.PreparedReview,
+	model, provider string,
+	timeout time.Duration,
+	capturedSummary *atomic.Value,
+) (int, error) {
+	//Why: Single-module or empty shard plans run once with the prepared review
+	// directly under the single-review timeout budget.
+	res, runErr := deps.Subagent.RunReview(taskCtx, base, model, provider, timeout)
+	if runErr != nil {
+		_, _ = fmt.Fprintf(out, "Review failed: %v\n", runErr)
+		return 1, runErr
+	}
+	body := strings.TrimSpace(res.FinalText)
+	if body == "" && strings.TrimSpace(res.ErrorMessage) != "" {
+		body = strings.TrimSpace(res.ErrorMessage)
+	}
+	if body != "" {
+		//Why: Bound retained single-shard fallback summary to DefaultMaxShardedReportBytes
+		// so retained BG task summaries stay within the same memory ceiling as multi-shard runs.
+		bounded := subagent.BoundShardFinalText(body, subagent.DefaultMaxShardedReportBytes)
+		capturedSummary.Store(bounded)
+		if _, err := io.WriteString(out, bounded+"\n"); err != nil {
+			return 1, err
+		}
+	}
+	if res.TimedOut {
+		return 1, context.DeadlineExceeded
+	}
+	if res.ExitCode != 0 || strings.TrimSpace(res.ErrorMessage) != "" || isAbnormalReviewStopReason(res.StopReason) {
+		code := res.ExitCode
+		if code == 0 {
+			code = 1
+		}
+		msg := strings.TrimSpace(res.ErrorMessage)
+		if msg == "" {
+			if isAbnormalReviewStopReason(res.StopReason) {
+				msg = fmt.Sprintf("review exited %d with abnormal stop_reason=%q", res.ExitCode, strings.TrimSpace(res.StopReason))
+			} else {
+				msg = "review failed"
+			}
+		}
+		return code, errors.New(msg)
+	}
+	//Why: Match multi-shard verdict semantics so a single-shard fallback
+	// returning INCOMPLETE or an unparseable/empty verdict does not silently
+	// report BGStatusCompleted.
+	switch verdict := subagent.ParseReviewVerdict(res.FinalText); verdict {
+	case "APPROVE", "COMMENT", "REQUEST_CHANGES":
+	default:
+		return 1, fmt.Errorf("review returned incomplete verdict %q", verdict)
+	}
+	return 0, nil
+}
+
+func runSerialReviewShards(
+	taskCtx context.Context,
+	out io.Writer,
+	deps Dependencies,
+	base *subagent.PreparedReview,
+	prepOpts subagent.ReviewPrepareOptions,
+	shards []subagent.ReviewShard,
+	model, provider string,
+	timeout time.Duration,
+	runStart time.Time,
+	capturedSummary *atomic.Value,
+) (int, error) {
+	serialCtx := taskCtx
+	var cancelSerial context.CancelFunc
+	if totalBudget := serialShardedTotalTimeout(timeout, len(shards)); totalBudget > 0 {
+		//Why: Account for target discovery elapsed time so total discovery + shard
+		// execution stays bounded by timeout_sec * shard_count.
+		remaining := totalBudget - time.Since(runStart)
+		if remaining <= 0 {
+			remaining = time.Nanosecond
+		}
+		serialCtx, cancelSerial = context.WithTimeout(taskCtx, remaining)
+		defer cancelSerial()
+	}
+	outcomes := make([]subagent.ReviewShardOutcome, 0, len(shards))
+	remainingTextBudget := subagent.DefaultMaxShardedReportBytes
+	consecutiveUpstreamFailures := 0
+	for i, shard := range shards {
+		if err := serialCtx.Err(); err != nil {
+			outcomes = append(outcomes, makeTerminatedShardOutcome(shard, "cancelled", err.Error(), &remainingTextBudget))
+			continue
+		}
+		if consecutiveUpstreamFailures >= maxConsecutiveUpstreamFailures {
+			remShards := len(shards) - i
+			_, _ = fmt.Fprintf(out, "[serial_modules] aborting remaining %d shard(s) after %d consecutive upstream failures\n", remShards, consecutiveUpstreamFailures)
+			skipMsg := fmt.Sprintf("skipped: aborted after %d consecutive upstream failures", consecutiveUpstreamFailures)
+			for _, rem := range shards[i:] {
+				outcomes = append(outcomes, makeTerminatedShardOutcome(rem, "skipped", skipMsg, &remainingTextBudget))
+			}
+			break
+		}
+		outcome, isTransient := executeSerialReviewShard(serialCtx, out, deps, base, prepOpts, shard, model, provider, timeout, &remainingTextBudget)
+		if isTransient {
+			consecutiveUpstreamFailures++
+		} else {
+			consecutiveUpstreamFailures = 0
+		}
+		safeMod := subagent.SanitizeModuleDisplay(shard.Module)
+		_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d finished: %s status=%s verdict=%s (%.1fs)\n", shard.Index, shard.Total, safeMod, outcome.Status, outcome.Verdict, float64(outcome.DurationMs)/1000.0)
+		outcomes = append(outcomes, outcome)
+	}
+	verdict := subagent.AggregateReviewVerdict(outcomes)
+	report := subagent.FormatShardedReviewReport(verdict, outcomes)
+	capturedSummary.Store(report)
+	if _, err := io.WriteString(out, "\n"+report); err != nil {
+		return 1, err
+	}
+	if verdict == "INCOMPLETE" || subagent.HasIncompleteReviewShards(outcomes) {
+		if err := serialCtx.Err(); err != nil {
+			return 1, err
+		}
+		for _, o := range outcomes {
+			if o.TimedOut {
+				return 1, fmt.Errorf("sharded review timed out: %w", context.DeadlineExceeded)
+			}
+		}
+		return 1, errors.New("sharded review incomplete")
+	}
+	return 0, nil
+}
+
+func executeSerialReviewShard(
+	serialCtx context.Context,
+	out io.Writer,
+	deps Dependencies,
+	base *subagent.PreparedReview,
+	prepOpts subagent.ReviewPrepareOptions,
+	shard subagent.ReviewShard,
+	model, provider string,
+	timeout time.Duration,
+	remainingTextBudget *int,
+) (subagent.ReviewShardOutcome, bool) {
+	shardPrep := deps.Subagent.PrepareShardReview(serialCtx, base, shard, prepOpts)
+	safeMod := subagent.SanitizeModuleDisplay(shard.Module)
+	var (
+		outcome     subagent.ReviewShardOutcome
+		isTransient bool
+	)
+	for attempt := 0; attempt <= maxTransientShardRetries; attempt++ {
+		if attempt == 0 {
+			_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d starting: %s (%d files)\n", shard.Index, shard.Total, safeMod, len(shard.Files))
+		}
+		shardTimeout := timeout
+		if deadline, ok := serialCtx.Deadline(); ok {
+			if rem := time.Until(deadline); rem > 0 && (shardTimeout <= 0 || rem < shardTimeout) {
+				shardTimeout = rem
+			}
+		}
+		shardStart := time.Now()
+		res, runErr := serialShardRunReview(serialCtx, deps.Subagent, shardPrep, model, provider, shardTimeout)
+		var transientCat string
+		outcome, transientCat, isTransient = buildShardOutcome(shard, res, runErr, time.Since(shardStart).Milliseconds())
+		if !isTransient || attempt >= maxTransientShardRetries {
+			break
+		}
+		if !hasRetryBudget(serialCtx) {
+			_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d transient upstream error (%s); skipping retry due to remaining timeout budget\n", shard.Index, shard.Total, transientCat)
+			break
+		}
+		_, _ = fmt.Fprintf(out, "[serial_modules] shard %d/%d transient upstream error (%s); retrying (%d/%d) after %s\n", shard.Index, shard.Total, transientCat, attempt+1, maxTransientShardRetries, serialShardRetryBackoff)
+		if !waitRetryBackoff(serialCtx, serialShardRetryBackoff) {
+			break
+		}
+	}
+	commitShardOutcomeBudget(&outcome, remainingTextBudget)
+	return outcome, isTransient
+}
+
+func hasRetryBudget(ctx context.Context) bool {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return true
+	}
+	return time.Until(deadline) >= serialShardRetryBackoff+serialShardMinRetryBudget
+}
+
+func waitRetryBackoff(ctx context.Context, d time.Duration) bool {
+	if d <= 0 {
+		return ctx.Err() == nil
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func makeTerminatedShardOutcome(shard subagent.ReviewShard, status, msg string, remainingTextBudget *int) subagent.ReviewShardOutcome {
+	outcome := subagent.ReviewShardOutcome{
+		Shard:        shard,
+		Status:       status,
+		Verdict:      "UNKNOWN",
+		ExitCode:     -1,
+		ErrorMessage: msg,
+	}
+	commitShardOutcomeBudget(&outcome, remainingTextBudget)
+	return outcome
+}
+
+func buildShardOutcome(shard subagent.ReviewShard, res *subagent.ReviewResult, runErr error, elapsedMs int64) (subagent.ReviewShardOutcome, string, bool) {
+	outcome := subagent.ReviewShardOutcome{Shard: shard, Verdict: "UNKNOWN", DurationMs: elapsedMs}
+	if runErr != nil {
+		outcome.ExitCode = -1
+		outcome.ErrorMessage = runErr.Error()
+		if errors.Is(runErr, context.DeadlineExceeded) {
+			//Why: Engine.Run can surface a pre-start or PrepareCommand deadline
+			// via runErr instead of res.TimedOut; classify it as timed_out so
+			// the shard table and terminal BG status accurately report timeout.
+			outcome.TimedOut = true
+			outcome.Status = "timed_out"
+			return outcome, "", false
+		}
+		outcome.Status = "failed"
+		cat, ok := subagent.ClassifyTransientReviewError(runErr, outcome.ErrorMessage, "")
+		return outcome, cat, ok
+	}
+	outcome.ExitCode = res.ExitCode
+	if res.DurationMs > 0 {
+		outcome.DurationMs = res.DurationMs
+	}
+	outcome.TimedOut = res.TimedOut
+	outcome.ErrorMessage = strings.TrimSpace(res.ErrorMessage)
+	outcome.StopReason = res.StopReason
+	//Why: Parse the verdict from full shard text before bounding retained FinalText.
+	outcome.Verdict = subagent.ParseReviewVerdict(res.FinalText)
+	outcome.FinalText = res.FinalText
+	switch {
+	case res.TimedOut:
+		outcome.Status = "timed_out"
+	case res.ExitCode != 0 || outcome.ErrorMessage != "" || isAbnormalReviewStopReason(res.StopReason) || outcome.Verdict == "UNKNOWN":
+		outcome.Status = "failed"
+		if outcome.ErrorMessage == "" {
+			outcome.ErrorMessage = synthesizeShardFailureDiagnostic(res, outcome.Verdict)
+		}
+	default:
+		outcome.Status = "completed"
+	}
+	if outcome.Status != "failed" {
+		return outcome, "", false
+	}
+	cat, ok := subagent.ClassifyTransientReviewError(nil, res.ErrorMessage, res.StopReason)
+	return outcome, cat, ok
+}
+
+func synthesizeShardFailureDiagnostic(res *subagent.ReviewResult, verdict string) string {
+	if isAbnormalReviewStopReason(res.StopReason) {
+		return fmt.Sprintf("subagent exited %d with abnormal stop_reason=%q and verdict=%s", res.ExitCode, strings.TrimSpace(res.StopReason), verdict)
+	}
+	if res.ExitCode != 0 {
+		return fmt.Sprintf("subagent exited with code %d", res.ExitCode)
+	}
+	if strings.TrimSpace(res.FinalText) == "" {
+		return "subagent exited 0 with empty output and no verdict"
+	}
+	return "subagent exited 0 without emitting a recognized review verdict"
+}
+
+func commitShardOutcomeBudget(outcome *subagent.ReviewShardOutcome, remainingTextBudget *int) {
+	if outcome.ErrorMessage != "" {
+		errBudget := subagent.DefaultMaxShardErrorMessageBytes
+		if *remainingTextBudget < errBudget {
+			errBudget = *remainingTextBudget
+		}
+		if errBudget > 0 {
+			outcome.ErrorMessage = subagent.BoundShardErrorMessage(outcome.ErrorMessage, errBudget)
+			*remainingTextBudget -= len(outcome.ErrorMessage)
+			if *remainingTextBudget < 0 {
+				*remainingTextBudget = 0
+			}
+		} else {
+			outcome.ErrorMessage = ""
+		}
+	}
+	if strings.TrimSpace(outcome.FinalText) != "" {
+		if *remainingTextBudget > 0 {
+			shardBudget := subagent.DefaultMaxShardFinalTextBytes
+			if *remainingTextBudget < shardBudget {
+				shardBudget = *remainingTextBudget
+			}
+			outcome.FinalText = subagent.BoundShardFinalText(outcome.FinalText, shardBudget)
+			*remainingTextBudget -= len(outcome.FinalText)
+			if *remainingTextBudget < 0 {
+				*remainingTextBudget = 0
+			}
+		} else {
+			outcome.FinalText = "... [shard output omitted to stay within aggregated report budget]"
+		}
+	}
+}
