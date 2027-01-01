@@ -384,6 +384,9 @@ func BuildBranchGuidanceWithTemplates(branch, repoRoot string, templates map[Bra
 // BuildBranchGuidanceForActionWithTemplates renders action-specific branch guidance
 // using the supplied per-phase OnCreate/OnSwitch table plus bounded docs/design/*.md
 // filename discovery. Unknown actions fail closed to empty output.
+// On ActionBranchCreate, both OnCreate and OnSwitch are composed (deduplicated if
+// identical) because git_workflow(action="branch_create") checks out the new branch
+// immediately; ActionBranchSwitch emits OnSwitch only.
 func BuildBranchGuidanceForActionWithTemplates(branch string, action BranchAction, repoRoot string, templates map[BranchPhase]BranchGuidanceTemplates) string {
 	if action != ActionBranchCreate && action != ActionBranchSwitch {
 		return ""
@@ -392,17 +395,26 @@ func BuildBranchGuidanceForActionWithTemplates(branch string, action BranchActio
 	if phase == PhaseUnknown {
 		return ""
 	}
-	var rawBase string
+	var parts []string
 	if tpl, ok := templates[phase]; ok {
 		if action == ActionBranchCreate {
-			rawBase = tpl.OnCreate
+			// Why: git_workflow(action="branch_create") runs `git checkout -b`, creating and
+			// immediately switching into the new branch in one step, so agents do not issue a
+			// follow-up `switch` call and need both one-time OnCreate init copy and ongoing
+			// OnSwitch working rules in the same response (deduplicating when identical).
+			onCreate := strings.TrimSpace(tpl.OnCreate)
+			onSwitch := strings.TrimSpace(tpl.OnSwitch)
+			if onCreate != "" {
+				parts = append(parts, onCreate)
+			}
+			if onSwitch != "" && onSwitch != onCreate {
+				parts = append(parts, onSwitch)
+			}
 		} else {
-			rawBase = tpl.OnSwitch
+			if onSwitch := strings.TrimSpace(tpl.OnSwitch); onSwitch != "" {
+				parts = append(parts, onSwitch)
+			}
 		}
-	}
-	var parts []string
-	if base := strings.TrimSpace(rawBase); base != "" {
-		parts = append(parts, base)
 	}
 	if phaseIncludesDesignDocs(phase) {
 		docs, total, truncated := discoverDesignDocsBounded(repoRoot)

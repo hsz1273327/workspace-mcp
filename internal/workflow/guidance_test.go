@@ -322,12 +322,10 @@ func TestBuildBranchGuidanceForAction_DesignDualCopy(t *testing.T) {
 		t.Fatalf("write design doc: %v", err)
 	}
 
+	wantCreate := DesignBranchCreateGuidance + " " + DesignBranchSwitchGuidance + " Design docs: v0.6.0.md."
 	gotCreate := BuildBranchGuidanceForAction("design/v0.6.0-kickoff", ActionBranchCreate, repo)
-	if !strings.Contains(gotCreate, DesignBranchCreateGuidance) || !strings.Contains(gotCreate, "Design docs: v0.6.0.md.") {
-		t.Fatalf("design/ branch_create guidance mismatch: %q", gotCreate)
-	}
-	if strings.Contains(gotCreate, DesignBranchSwitchGuidance) {
-		t.Fatalf("design/ branch_create unexpectedly contained switch guidance: %q", gotCreate)
+	if gotCreate != wantCreate {
+		t.Fatalf("design/ branch_create guidance mismatch:\ngot:  %q\nwant: %q", gotCreate, wantCreate)
 	}
 
 	gotSwitch := BuildBranchGuidanceForAction("design/v0.6.0-kickoff", ActionBranchSwitch, repo)
@@ -343,8 +341,8 @@ func TestBuildBranchGuidanceForAction_DesignDualCopy(t *testing.T) {
 		t.Fatalf("expected empty guidance for unknown action, got %q", gotUnknown)
 	}
 
-	// review/ surfaces its registered branch_create init template plus design docs.
-	wantReviewCreate := ReviewBranchCreateGuidance + " Design docs: v0.6.0.md."
+	// review/ surfaces its registered branch_create init + switch rules templates plus design docs.
+	wantReviewCreate := ReviewBranchCreateGuidance + " " + ReviewBranchSwitchGuidance + " Design docs: v0.6.0.md."
 	if gotReview := BuildBranchGuidanceForAction("review/demo", ActionBranchCreate, repo); gotReview != wantReviewCreate {
 		t.Fatalf("review/ branch_create got %q, want %q", gotReview, wantReviewCreate)
 	}
@@ -360,12 +358,10 @@ func TestBuildBranchGuidanceForAction_FeatureDualCopy(t *testing.T) {
 		t.Fatalf("write design doc: %v", err)
 	}
 
+	wantCreate := FeatureBranchCreateGuidance + " " + FeatureBranchSwitchGuidance + " Design docs: v0.6.0.md."
 	gotCreate := BuildBranchGuidanceForAction("feature/v0.6.0-demo", ActionBranchCreate, repo)
-	if !strings.Contains(gotCreate, FeatureBranchCreateGuidance) || !strings.Contains(gotCreate, "Design docs: v0.6.0.md.") {
-		t.Fatalf("feature/ branch_create guidance mismatch: %q", gotCreate)
-	}
-	if strings.Contains(gotCreate, FeatureBranchSwitchGuidance) {
-		t.Fatalf("feature/ branch_create unexpectedly contained switch guidance: %q", gotCreate)
+	if gotCreate != wantCreate {
+		t.Fatalf("feature/ branch_create guidance mismatch:\ngot:  %q\nwant: %q", gotCreate, wantCreate)
 	}
 
 	gotSwitch := BuildBranchGuidanceForAction("feature/v0.6.0-demo", ActionBranchSwitch, repo)
@@ -384,9 +380,10 @@ func TestBuildBranchGuidanceForAction_FeatureDualCopy(t *testing.T) {
 func TestBuildBranchGuidanceForAction_FixDualCopy(t *testing.T) {
 	repo := t.TempDir()
 
-	// Without design docs, fix/ still emits its action-specific template cleanly.
-	if got := BuildBranchGuidanceForAction("fix/v0.6.0-demo", ActionBranchCreate, repo); got != FixBranchCreateGuidance {
-		t.Fatalf("fix/ branch_create without design docs = %q, want %q", got, FixBranchCreateGuidance)
+	// Without design docs, fix/ branch_create composes OnCreate + OnSwitch cleanly while switch emits OnSwitch only.
+	wantCreateNoDocs := FixBranchCreateGuidance + " " + FixBranchSwitchGuidance
+	if got := BuildBranchGuidanceForAction("fix/v0.6.0-demo", ActionBranchCreate, repo); got != wantCreateNoDocs {
+		t.Fatalf("fix/ branch_create without design docs = %q, want %q", got, wantCreateNoDocs)
 	}
 	if got := BuildBranchGuidanceForAction("fix/v0.6.0-demo", ActionBranchSwitch, repo); got != FixBranchSwitchGuidance {
 		t.Fatalf("fix/ switch without design docs = %q, want %q", got, FixBranchSwitchGuidance)
@@ -400,12 +397,10 @@ func TestBuildBranchGuidanceForAction_FixDualCopy(t *testing.T) {
 		t.Fatalf("write design doc: %v", err)
 	}
 
+	wantCreate := FixBranchCreateGuidance + " " + FixBranchSwitchGuidance + " Design docs: v0.6.0.md."
 	gotCreate := BuildBranchGuidanceForAction("fix/v0.6.0-demo", ActionBranchCreate, repo)
-	if !strings.Contains(gotCreate, FixBranchCreateGuidance) || !strings.Contains(gotCreate, "Design docs: v0.6.0.md.") {
-		t.Fatalf("fix/ branch_create guidance mismatch: %q", gotCreate)
-	}
-	if strings.Contains(gotCreate, FixBranchSwitchGuidance) {
-		t.Fatalf("fix/ branch_create unexpectedly contained switch guidance: %q", gotCreate)
+	if gotCreate != wantCreate {
+		t.Fatalf("fix/ branch_create guidance mismatch:\ngot:  %q\nwant: %q", gotCreate, wantCreate)
 	}
 
 	gotSwitch := BuildBranchGuidanceForAction("fix/v0.6.0-demo", ActionBranchSwitch, repo)
@@ -436,9 +431,10 @@ func TestBuildArchReviewGuidance(t *testing.T) {
 func TestBuildBranchGuidanceForAction_ReviewDualCopy(t *testing.T) {
 	repo := t.TempDir()
 
-	// Without design docs, review/ still emits its action-specific template cleanly.
-	if got := BuildBranchGuidanceForAction("review/v0.6.0-close", ActionBranchCreate, repo); got != ReviewBranchCreateGuidance {
-		t.Fatalf("review/ branch_create without design docs = %q, want %q", got, ReviewBranchCreateGuidance)
+	// Without design docs, review/ branch_create composes OnCreate + OnSwitch cleanly while switch emits OnSwitch only.
+	wantCreateNoDocs := ReviewBranchCreateGuidance + " " + ReviewBranchSwitchGuidance
+	if got := BuildBranchGuidanceForAction("review/v0.6.0-close", ActionBranchCreate, repo); got != wantCreateNoDocs {
+		t.Fatalf("review/ branch_create without design docs = %q, want %q", got, wantCreateNoDocs)
 	}
 	if got := BuildBranchGuidanceForAction("review/v0.6.0-close", ActionBranchSwitch, repo); got != ReviewBranchSwitchGuidance {
 		t.Fatalf("review/ switch without design docs = %q, want %q", got, ReviewBranchSwitchGuidance)
@@ -452,12 +448,10 @@ func TestBuildBranchGuidanceForAction_ReviewDualCopy(t *testing.T) {
 		t.Fatalf("write design doc: %v", err)
 	}
 
+	wantCreate := ReviewBranchCreateGuidance + " " + ReviewBranchSwitchGuidance + " Design docs: v0.6.0.md."
 	gotCreate := BuildBranchGuidanceForAction("review/v0.6.0-close", ActionBranchCreate, repo)
-	if !strings.Contains(gotCreate, ReviewBranchCreateGuidance) || !strings.Contains(gotCreate, "Design docs: v0.6.0.md.") {
-		t.Fatalf("review/ branch_create guidance mismatch: %q", gotCreate)
-	}
-	if strings.Contains(gotCreate, ReviewBranchSwitchGuidance) {
-		t.Fatalf("review/ branch_create unexpectedly contained switch guidance: %q", gotCreate)
+	if gotCreate != wantCreate {
+		t.Fatalf("review/ branch_create guidance mismatch:\ngot:  %q\nwant: %q", gotCreate, wantCreate)
 	}
 
 	gotSwitch := BuildBranchGuidanceForAction("review/v0.6.0-close", ActionBranchSwitch, repo)
@@ -483,9 +477,10 @@ func TestBuildBranchGuidanceForAction_AssetsDualCopy(t *testing.T) {
 		t.Fatalf("write design doc: %v", err)
 	}
 
+	wantCreate := AssetsBranchCreateGuidance + " " + AssetsBranchSwitchGuidance
 	gotCreate := BuildBranchGuidanceForAction("assets/card-portraits", ActionBranchCreate, repo)
-	if gotCreate != AssetsBranchCreateGuidance {
-		t.Fatalf("assets/ branch_create = %q, want %q", gotCreate, AssetsBranchCreateGuidance)
+	if gotCreate != wantCreate {
+		t.Fatalf("assets/ branch_create = %q, want %q", gotCreate, wantCreate)
 	}
 	gotSwitch := BuildBranchGuidanceForAction("assets/card-portraits", ActionBranchSwitch, repo)
 	if gotSwitch != AssetsBranchSwitchGuidance {
@@ -509,9 +504,10 @@ func TestBuildBranchGuidanceForAction_DocDualCopy(t *testing.T) {
 		t.Fatalf("write design doc: %v", err)
 	}
 
+	wantCreate := DocBranchCreateGuidance + " " + DocBranchSwitchGuidance
 	gotCreate := BuildBranchGuidanceForAction("doc/readme-sync", ActionBranchCreate, repo)
-	if gotCreate != DocBranchCreateGuidance {
-		t.Fatalf("doc/ branch_create = %q, want %q", gotCreate, DocBranchCreateGuidance)
+	if gotCreate != wantCreate {
+		t.Fatalf("doc/ branch_create = %q, want %q", gotCreate, wantCreate)
 	}
 	gotSwitch := BuildBranchGuidanceForAction("doc/readme-sync", ActionBranchSwitch, repo)
 	if gotSwitch != DocBranchSwitchGuidance {
@@ -522,6 +518,61 @@ func TestBuildBranchGuidanceForAction_DocDualCopy(t *testing.T) {
 	}
 	if gotUnknown := BuildBranchGuidanceForAction("doc/readme-sync", BranchAction("merge"), repo); gotUnknown != "" {
 		t.Fatalf("expected empty guidance for unknown action, got %q", gotUnknown)
+	}
+}
+
+func TestBuildBranchGuidanceForActionWithTemplates_CreateCompositionEdgeCases(t *testing.T) {
+	repo := t.TempDir()
+	cases := []struct {
+		name   string
+		tpl    BranchGuidanceTemplates
+		action BranchAction
+		want   string
+	}{
+		{
+			name:   "create composes both non-empty templates",
+			tpl:    BranchGuidanceTemplates{OnCreate: "  init copy.  ", OnSwitch: "  rules copy.  "},
+			action: ActionBranchCreate,
+			want:   "init copy. rules copy.",
+		},
+		{
+			name:   "create falls back when OnSwitch empty",
+			tpl:    BranchGuidanceTemplates{OnCreate: "init only.", OnSwitch: "   "},
+			action: ActionBranchCreate,
+			want:   "init only.",
+		},
+		{
+			name:   "create falls back when OnCreate empty",
+			tpl:    BranchGuidanceTemplates{OnCreate: "", OnSwitch: "rules only."},
+			action: ActionBranchCreate,
+			want:   "rules only.",
+		},
+		{
+			name:   "create deduplicates identical trimmed copy",
+			tpl:    BranchGuidanceTemplates{OnCreate: "same copy.", OnSwitch: "  same copy.  "},
+			action: ActionBranchCreate,
+			want:   "same copy.",
+		},
+		{
+			name:   "create returns empty when both empty",
+			tpl:    BranchGuidanceTemplates{},
+			action: ActionBranchCreate,
+			want:   "",
+		},
+		{
+			name:   "switch emits OnSwitch only",
+			tpl:    BranchGuidanceTemplates{OnCreate: "init copy.", OnSwitch: "rules copy."},
+			action: ActionBranchSwitch,
+			want:   "rules copy.",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := BuildBranchGuidanceForActionWithTemplates("fix/edge", tc.action, repo, map[BranchPhase]BranchGuidanceTemplates{PhaseFix: tc.tpl})
+			if got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 
