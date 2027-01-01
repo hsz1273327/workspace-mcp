@@ -69,6 +69,26 @@ func TestParseReviewVerdict_MultilineAndAntiSpoofing(t *testing.T) {
 			text: "I'll inspect the diff and check the files in this module.\n",
 			want: "UNKNOWN",
 		},
+		{
+			name: "multiline_negated_prose_after_verdict_heading_rejected",
+			text: "## Verdict\n\nAPPROVE is not warranted; see Findings.\n",
+			want: "UNKNOWN",
+		},
+		{
+			name: "single_line_negated_prose_after_verdict_rejected",
+			text: "**Verdict**: APPROVE is premature\n",
+			want: "UNKNOWN",
+		},
+		{
+			name: "indented_spaces_code_block_verdict_ignored",
+			text: "Example:\n\n    ## Verdict\n    APPROVE\n",
+			want: "UNKNOWN",
+		},
+		{
+			name: "indented_tab_code_block_verdict_ignored",
+			text: "Example:\n\n\t**Verdict**: APPROVE\n",
+			want: "UNKNOWN",
+		},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -76,6 +96,17 @@ func TestParseReviewVerdict_MultilineAndAntiSpoofing(t *testing.T) {
 				t.Fatalf("ParseReviewVerdict(%q) = %q, want %q", tc.text, got, tc.want)
 			}
 		})
+	}
+}
+
+func TestSanitizeMarkdownModuleName_EscapesBackslashBeforePipe(t *testing.T) {
+	got := sanitizeMarkdownModuleName(`pkg/a\|b`)
+	want := `pkg/a\\\|b`
+	if got != want {
+		t.Fatalf("sanitizeMarkdownModuleName = %q, want %q", got, want)
+	}
+	if got2 := sanitizeMarkdownModuleName("pkg/`x`\n|y"); got2 != `pkg/'x' \|y` {
+		t.Fatalf("sanitizeMarkdownModuleName(control/backtick) = %q", got2)
 	}
 }
 
@@ -268,5 +299,34 @@ func TestEngineRun_ExitZeroStderrPreservedAndRedacted(t *testing.T) {
 	}
 	if got := ParseReviewVerdict(resEndTurn.FinalText); got != "APPROVE" {
 		t.Fatalf("ParseReviewVerdict(end_turn) = %q, want APPROVE", got)
+	}
+
+	// Abnormal stop_reason (e.g. "aborted") with stderr must preserve redacted stderr.
+	abortedPi := filepath.Join(tmp, "fake-pi-aborted.sh")
+	abortedScript := "#!/bin/sh\ncat >/dev/null\necho \"stream aborted (UND_ERR_SOCKET)\" >&2\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"partial\"}],\"stopReason\":\"aborted\"}}\\n'\n"
+	if err := os.WriteFile(abortedPi, []byte(abortedScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	engAborted, err := NewEngine(config.SubagentConfig{
+		Enabled:        true,
+		Runtime:        "direct",
+		Binary:         abortedPi,
+		DefaultTimeout: config.Duration{Duration: 15 * time.Second},
+		MaxTimeout:     config.Duration{Duration: 30 * time.Second},
+	}, tmp, outProc)
+	if err != nil {
+		t.Fatalf("NewEngine(aborted): %v", err)
+	}
+	resAborted, err := engAborted.Run(context.Background(), RunRequest{
+		Mode:    ModeReview,
+		WorkDir: tmp,
+		Prompt:  "review",
+		Timeout: 10 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("engAborted.Run: %v", err)
+	}
+	if !strings.Contains(resAborted.ErrorMessage, "UND_ERR_SOCKET") {
+		t.Fatalf("expected stderr preserved on abnormal stop_reason=aborted, got %q", resAborted.ErrorMessage)
 	}
 }

@@ -78,7 +78,11 @@ func startSerialShardedReview(
 		},
 		Run: func(taskCtx context.Context, out io.Writer) (int, error) {
 			runStart := time.Now()
-			collectCtx, cancelCollect := context.WithTimeout(taskCtx, 60*time.Second)
+			collectTimeout := 60 * time.Second
+			if timeout > 0 && timeout < collectTimeout {
+				collectTimeout = timeout
+			}
+			collectCtx, cancelCollect := context.WithTimeout(taskCtx, collectTimeout)
 			files, listErr := deps.Subagent.CollectReviewTargetFiles(collectCtx, base, prepOpts)
 			cancelCollect()
 			if listErr != nil {
@@ -87,7 +91,7 @@ func startSerialShardedReview(
 			}
 			shards := subagent.PlanReviewShards(files)
 			if len(shards) <= 1 {
-				return runSingleShardFallback(taskCtx, out, deps, base, model, provider, timeout, &capturedSummary)
+				return runSingleShardFallback(taskCtx, out, deps, base, model, provider, timeout, runStart, &capturedSummary)
 			}
 			return runSerialReviewShards(taskCtx, out, deps, base, prepOpts, shards, model, provider, timeout, runStart, &capturedSummary)
 		},
@@ -100,6 +104,23 @@ func startSerialShardedReview(
 	})
 }
 
+// recordSingleShardFailure ensures every single-shard failure path writes a bounded
+// diagnostic to both the task output stream and capturedSummary even when FinalText
+// was already emitted (since watchInProcessBGTask does not persist runErr separately).
+func recordSingleShardFailure(out io.Writer, capturedSummary *atomic.Value, priorBody, diag string) {
+	diag = strings.TrimSpace(diag)
+	if diag == "" {
+		diag = "review failed"
+	}
+	line := fmt.Sprintf("[review failed] %s", diag)
+	_, _ = io.WriteString(out, line+"\n")
+	combined := line
+	if priorBody != "" {
+		combined = priorBody + "\n\n" + line
+	}
+	capturedSummary.Store(subagent.BoundShardFinalText(combined, subagent.DefaultMaxShardedReportBytes))
+}
+
 func runSingleShardFallback(
 	taskCtx context.Context,
 	out io.Writer,
@@ -107,29 +128,40 @@ func runSingleShardFallback(
 	base *subagent.PreparedReview,
 	model, provider string,
 	timeout time.Duration,
+	runStart time.Time,
 	capturedSummary *atomic.Value,
 ) (int, error) {
-	//Why: Single-module or empty shard plans run once with the prepared review
-	// directly under the single-review timeout budget.
-	res, runErr := deps.Subagent.RunReview(taskCtx, base, model, provider, timeout)
+	//Why: Account for target discovery elapsed time so single-shard fallback stays
+	// strictly bounded by the same timeout_sec budget as sharded execution.
+	effectiveTimeout := timeout
+	if timeout > 0 {
+		effectiveTimeout = timeout - time.Since(runStart)
+		if effectiveTimeout <= 0 {
+			recordSingleShardFailure(out, capturedSummary, "", context.DeadlineExceeded.Error())
+			return 1, context.DeadlineExceeded
+		}
+	}
+	res, runErr := deps.Subagent.RunReview(taskCtx, base, model, provider, effectiveTimeout)
 	if runErr != nil {
-		_, _ = fmt.Fprintf(out, "Review failed: %v\n", runErr)
+		recordSingleShardFailure(out, capturedSummary, "", runErr.Error())
 		return 1, runErr
 	}
 	body := strings.TrimSpace(res.FinalText)
 	if body == "" && strings.TrimSpace(res.ErrorMessage) != "" {
 		body = strings.TrimSpace(res.ErrorMessage)
 	}
+	var bounded string
 	if body != "" {
 		//Why: Bound retained single-shard fallback summary to DefaultMaxShardedReportBytes
 		// so retained BG task summaries stay within the same memory ceiling as multi-shard runs.
-		bounded := subagent.BoundShardFinalText(body, subagent.DefaultMaxShardedReportBytes)
+		bounded = subagent.BoundShardFinalText(body, subagent.DefaultMaxShardedReportBytes)
 		capturedSummary.Store(bounded)
 		if _, err := io.WriteString(out, bounded+"\n"); err != nil {
 			return 1, err
 		}
 	}
 	if res.TimedOut {
+		recordSingleShardFailure(out, capturedSummary, bounded, context.DeadlineExceeded.Error())
 		return 1, context.DeadlineExceeded
 	}
 	if res.ExitCode != 0 || strings.TrimSpace(res.ErrorMessage) != "" || subagent.IsAbnormalReviewStopReason(res.StopReason) {
@@ -145,6 +177,7 @@ func runSingleShardFallback(
 				msg = "review failed"
 			}
 		}
+		recordSingleShardFailure(out, capturedSummary, bounded, msg)
 		return code, errors.New(msg)
 	}
 	//Why: Match multi-shard verdict semantics so a single-shard fallback
@@ -153,7 +186,9 @@ func runSingleShardFallback(
 	switch verdict := subagent.ParseReviewVerdict(res.FinalText); verdict {
 	case "APPROVE", "COMMENT", "REQUEST_CHANGES":
 	default:
-		return 1, fmt.Errorf("review returned incomplete verdict %q", verdict)
+		msg := fmt.Sprintf("review returned incomplete verdict %q", verdict)
+		recordSingleShardFailure(out, capturedSummary, bounded, msg)
+		return 1, errors.New(msg)
 	}
 	return 0, nil
 }
@@ -177,7 +212,9 @@ func runSerialReviewShards(
 		// execution stays bounded by timeout_sec * shard_count.
 		remaining := totalBudget - time.Since(runStart)
 		if remaining <= 0 {
-			remaining = time.Nanosecond
+			msg := fmt.Sprintf("sharded review timed out during discovery: %v", context.DeadlineExceeded)
+			recordSingleShardFailure(out, capturedSummary, "", msg)
+			return 1, context.DeadlineExceeded
 		}
 		serialCtx, cancelSerial = context.WithTimeout(taskCtx, remaining)
 		defer cancelSerial()

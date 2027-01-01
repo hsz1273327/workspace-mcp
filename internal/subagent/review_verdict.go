@@ -68,14 +68,40 @@ func updateMarkdownFence(trimmedRaw string, inFence bool, fenceChar byte, fenceL
 	return inFence, fenceChar, fenceLen, false
 }
 
+func isIndentedMarkdownCodeLine(line string) bool {
+	return strings.HasPrefix(line, "\t") || strings.HasPrefix(line, "    ")
+}
+
+// hasValidVerdictBoundary requires that a verdict token is followed only by
+// optional closing inline formatting and either end-of-line or explicit
+// separator/punctuation (never trailing prose words like "APPROVE is premature").
+func hasValidVerdictBoundary(rest string) bool {
+	rest = strings.TrimLeft(rest, "*_`\"'~")
+	rest = strings.TrimLeft(rest, " \t")
+	if rest == "" {
+		return true
+	}
+	if strings.HasPrefix(rest, "—") || strings.HasPrefix(rest, "–") || strings.HasPrefix(rest, "：") || strings.HasPrefix(rest, "（") {
+		return true
+	}
+	switch rest[0] {
+	case ':', '-', '=', '(', '[', '.', ',', ';', '!':
+		return true
+	default:
+		return false
+	}
+}
+
 // parseLeadingVerdictToken extracts an anchored verdict token at the start of a
-// line immediately following a standalone Verdict heading/label (e.g. "## Verdict\n\n`REQUEST_CHANGES`").
-// Why: Never scan mid-sentence so Findings prose cannot spoof a verdict.
+// verdict value (either on the line immediately following a standalone Verdict
+// heading/label or immediately after a single-line Verdict separator).
+// Why: Enforce strict leading + trailing token boundaries so negated prose
+// (e.g. "APPROVE is not warranted") cannot spoof a passing verdict.
 func parseLeadingVerdictToken(upper string) (string, bool) {
 	if isPromptTemplateVerdictEcho(upper) {
 		return "", false
 	}
-	candidate := strings.TrimLeft(upper, "-*+>_` \t")
+	candidate := strings.TrimLeft(upper, "-*+>_`\"' \t")
 	if candidate == "" || !isVerdictTokenByte(candidate[0]) {
 		return "", false
 	}
@@ -84,7 +110,7 @@ func parseLeadingVerdictToken(upper string) (string, bool) {
 		end++
 	}
 	tok := candidate[:end]
-	if !isKnownVerdictToken(tok) {
+	if !isKnownVerdictToken(tok) || !hasValidVerdictBoundary(candidate[end:]) {
 		return "", false
 	}
 	return tok, true
@@ -123,6 +149,10 @@ func ParseReviewVerdict(text string) string {
 		if inFence {
 			continue
 		}
+		if isIndentedMarkdownCodeLine(line) {
+			expectNextLineVerdict = false
+			continue
+		}
 		if trimmedRaw == "" {
 			continue
 		}
@@ -157,19 +187,7 @@ func ParseReviewVerdict(text string) string {
 		if !hasSep || isPromptTemplateVerdictEcho(after) {
 			continue
 		}
-		start := 0
-		for start < len(afterSep) && !isVerdictTokenByte(afterSep[start]) {
-			start++
-		}
-		if start >= len(afterSep) {
-			continue
-		}
-		end := start
-		for end < len(afterSep) && isVerdictTokenByte(afterSep[end]) {
-			end++
-		}
-		tok := afterSep[start:end]
-		if isKnownVerdictToken(tok) && !recordVerdict(tok) {
+		if tok, ok := parseLeadingVerdictToken(afterSep); ok && !recordVerdict(tok) {
 			return "INCOMPLETE"
 		}
 	}
@@ -465,8 +483,9 @@ func SanitizeModuleDisplay(name string) string {
 	return strings.TrimSpace(b.String())
 }
 
-// Why: Repository-controlled directory names may contain newlines, pipes, or backticks;
-// strip/escape them before interpolating into markdown tables and section headings.
+// Why: Repository-controlled directory names may contain control chars, backslashes,
+// pipes, or backticks; escape backslashes before pipes so sequences like `\|` cannot
+// break GFM table cells, and neutralize backticks and control characters.
 func sanitizeMarkdownModuleName(module string) string {
 	var b strings.Builder
 	b.Grow(len(module))
@@ -474,6 +493,8 @@ func sanitizeMarkdownModuleName(module string) string {
 		switch {
 		case r == '\r' || r == '\n' || r == '\t' || r < 0x20 || r == 0x7f:
 			b.WriteByte(' ')
+		case r == '\\':
+			b.WriteString(`\\`)
 		case r == '|':
 			b.WriteString(`\|`)
 		case r == '`':

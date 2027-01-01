@@ -2,7 +2,7 @@ package mcp
 
 import (
 	"context"
-	"io"
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -307,9 +307,60 @@ exit 0
 		deps, _, base, _ := setupSerialTestMultiModuleRepo(t, script, []string{"alpha"})
 		defer base.Cleanup()
 		var summary atomic.Value
-		code, err := runSingleShardFallback(context.Background(), io.Discard, deps, base, "", "", 5*time.Second, &summary)
+		var out strings.Builder
+		code, err := runSingleShardFallback(context.Background(), &out, deps, base, "", "", 5*time.Second, time.Now(), &summary)
 		if code == 0 || err == nil || !strings.Contains(err.Error(), "abnormal stop_reason") {
 			t.Fatalf("expected non-zero failure on abnormal stop_reason, got code=%d err=%v", code, err)
+		}
+		if !strings.Contains(out.String(), "abnormal stop_reason") {
+			t.Fatalf("expected diagnostic in output stream, got %q", out.String())
+		}
+		if gotSummary, _ := summary.Load().(string); !strings.Contains(gotSummary, "abnormal stop_reason") {
+			t.Fatalf("expected diagnostic in capturedSummary, got %q", gotSummary)
+		}
+	})
+
+	t.Run("single_shard_fallback_records_diagnostics_on_unknown_and_partial_stderr", func(t *testing.T) {
+		// Case 1: exit-0 intro-only UNKNOWN verdict must persist diagnostic in output & summary.
+		introScript := "#!/bin/sh\ncat >/dev/null\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"I will inspect the diff.\"}],\"stopReason\":\"stop\"}}\\n'\n"
+		deps, _, base, _ := setupSerialTestMultiModuleRepo(t, introScript, []string{"alpha"})
+		defer base.Cleanup()
+		var summary atomic.Value
+		var out strings.Builder
+		code, err := runSingleShardFallback(context.Background(), &out, deps, base, "", "", 5*time.Second, time.Now(), &summary)
+		if code == 0 || err == nil || !strings.Contains(err.Error(), `incomplete verdict "UNKNOWN"`) {
+			t.Fatalf("expected UNKNOWN verdict failure, got code=%d err=%v", code, err)
+		}
+		if !strings.Contains(out.String(), `incomplete verdict "UNKNOWN"`) {
+			t.Fatalf("expected UNKNOWN diagnostic in out, got %q", out.String())
+		}
+		if gotSummary, _ := summary.Load().(string); !strings.Contains(gotSummary, `incomplete verdict "UNKNOWN"`) {
+			t.Fatalf("expected UNKNOWN diagnostic in capturedSummary, got %q", gotSummary)
+		}
+
+		// Case 2: non-zero exit with both FinalText and stderr ErrorMessage must not lose stderr.
+		errScript := "#!/bin/sh\ncat >/dev/null\necho \"boom-stderr-325\" >&2\nprintf '{\"type\":\"message_end\",\"message\":{\"role\":\"assistant\",\"content\":[{\"type\":\"text\",\"text\":\"partial findings\"}],\"stopReason\":\"stop\"}}\\n'\nexit 2\n"
+		deps2, _, base2, _ := setupSerialTestMultiModuleRepo(t, errScript, []string{"alpha"})
+		defer base2.Cleanup()
+		var summary2 atomic.Value
+		var out2 strings.Builder
+		code2, err2 := runSingleShardFallback(context.Background(), &out2, deps2, base2, "", "", 5*time.Second, time.Now(), &summary2)
+		if code2 != 2 || err2 == nil || !strings.Contains(err2.Error(), "boom-stderr-325") {
+			t.Fatalf("expected exit 2 with boom-stderr-325, got code=%d err=%v", code2, err2)
+		}
+		if !strings.Contains(out2.String(), "boom-stderr-325") {
+			t.Fatalf("expected stderr diagnostic in out, got %q", out2.String())
+		}
+		if gotSummary2, _ := summary2.Load().(string); !strings.Contains(gotSummary2, "boom-stderr-325") {
+			t.Fatalf("expected stderr diagnostic in capturedSummary, got %q", gotSummary2)
+		}
+
+		// Case 3: discovery already consumed timeout budget -> fail immediately with DeadlineExceeded.
+		var summary3 atomic.Value
+		var out3 strings.Builder
+		code3, err3 := runSingleShardFallback(context.Background(), &out3, deps2, base2, "", "", 50*time.Millisecond, time.Now().Add(-100*time.Millisecond), &summary3)
+		if code3 == 0 || !errors.Is(err3, context.DeadlineExceeded) {
+			t.Fatalf("expected DeadlineExceeded when discovery exhausted budget, got code=%d err=%v", code3, err3)
 		}
 	})
 }
