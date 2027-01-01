@@ -496,7 +496,7 @@ services:
 #### Standard Agent Loop
 
 1. The external ComfyUI or Blender MCP server writes images, render frames, or `.glb`/`.stl`/`.obj` artifacts to its host output directory.
-2. The model calls `shared_assets(action="list")` to discover `comfyui/<file>` or `blender/<file>`, then `shared_assets(action="import")` to copy the artifact into the target repository workspace.
+2. The model calls `shared_assets(action="list")` to discover `comfyui/<file>` or `blender/<file>` (`list` defaults to `max_depth=2`; for deeper subdirectories such as `comfyui/batch1/frame.png`, pass `sub_dir="comfyui"` or increase `max_depth` up to `5`), then `shared_assets(action="import")` to copy the artifact into the target repository workspace.
 3. The model calls `create_preview_link` (2D image/comparison gallery or zero-CDN 3D model viewer) or `read_media` for visual inspection and user review.
 
 #### Production Gotchas & Security Boundaries
@@ -504,23 +504,20 @@ services:
 1. **Zero risk of accidental cloud upload**: `/assets-inbox` is a one-way read-only inbox (`rclone` only pulls downward), and the `/assets-inbox/comfyui` and `/assets-inbox/blender` bind mounts exist exclusively on the `workspace-mcp` container with `:ro`—they are completely invisible to `rclone-sync`, eliminating reverse-sync or accidental deletion risks.
 2. **Pre-creating mountpoints on a read-only parent volume (Docker / `runc` gotcha)**: When the parent volume `workspace_mcp_inbox:/assets-inbox:ro` is mounted read-only, `runc` cannot automatically `mkdir` nested mountpoints at container startup and fails with:
    `create mountpoint for /assets-inbox/blender mount: read-only file system`.
-   Pre-create the empty mountpoint directories on the writable side before starting `workspace-mcp`:
+   Note that `docker-compose.example.yml` declares `workspace_mcp_inbox` without a top-level `name:`, so Docker Compose creates `<compose_project>_workspace_mcp_inbox`. Pre-create the empty mountpoint directories on the **actual Compose volume's writable side** before starting `workspace-mcp`:
    ```bash
-   # Option A: when rclone-sync is enabled (writable mount on workspace_mcp_inbox)
+   # Option A: when rclone-sync is enabled (writable mount on the actual Compose volume)
    docker exec <rclone-sync-container> mkdir -p /assets-inbox/comfyui /assets-inbox/blender
 
-   # Option B: one-shot init container on the named volume
-   docker run --rm -v workspace_mcp_inbox:/assets-inbox:rw alpine:3.20 \
+   # Option B: inspect the actual Compose volume name first, then initialize via a one-shot container
+   docker volume ls --filter name=workspace_mcp_inbox
+   docker run --rm -v <compose_project>_workspace_mcp_inbox:/assets-inbox:rw alpine:3.20 \
      mkdir -p /assets-inbox/comfyui /assets-inbox/blender
    ```
-3. **Reaching host-side MCP servers from inside Docker (`host.docker.internal` + `mcp-proxy`)**:
-   - When `blender-mcp` or `comfyui-mcp` runs on the Docker host, add `extra_hosts: ["host.docker.internal:host-gateway"]` to `workspace-mcp` as shown above and point `sideload.mcp_servers[].url` to `http://host.docker.internal:<port>/mcp` (also set `allow_private_dns: true` if `host.docker.internal` resolves to a private host-gateway IP).
-   - When exposing the host service via Streamable HTTP `mcp-proxy`, bind only to the Docker bridge or a private interface (avoid public interfaces), allow `--allowed-host host.docker.internal:<port>`, and enforce Bearer token authentication (inject secrets via environment variables; never commit tokens to Git):
-     ```bash
-     mcp-proxy \
-       --host <docker-bridge-ip> \
-       --port 8765 \
-       --allowed-host host.docker.internal:8765 \
-       --stateless \
-       -- <your-mcp-server-command>
-     ```
+3. **Host output directory UID/GID readability**: `workspace-mcp` runs as non-root user `workspace` (UID/GID `1000:1000` by default). Ensure `/path/to/comfyui/output`, `/path/to/blender-output`, and generated files are readable by that UID/GID (or align `user:` in Compose); otherwise `shared_assets(action="list"|"import")` will fail with permission errors.
+4. **Reaching host-side MCP servers from inside Docker (`host.docker.internal` + authenticated proxy)**:
+   - When `blender-mcp` or `comfyui-mcp` runs on the Docker host, add `extra_hosts: ["host.docker.internal:host-gateway"]` to `workspace-mcp` as shown above and point `sideload.mcp_servers[].url` to `http://host.docker.internal:<port>/mcp`. `workspace-mcp` already recognizes `host.docker.internal` as a built-in local/private host—do **not** enable `allow_private_dns: true` for it (only enable `allow_private_dns: true` when using custom internal DNS hostnames).
+   - When exposing the host Streamable HTTP MCP endpoint, enforce three security requirements:
+     1. **Bind only to the Docker bridge or a private interface** (never expose directly on public interfaces);
+     2. **Allow `Host: host.docker.internal:<port>`** (when using `mcp-proxy`, configure its allowed-host option for `host.docker.internal:<port>` per your proxy version);
+     3. **Enforce Bearer token / API key authentication** at the proxy or fronting reverse proxy (e.g., Caddy/Nginx or the proxy's native auth flag) matching `workspace-mcp`'s `headers_env.Authorization` secret injected via environment variables (never commit tokens to Git or leave an unauthenticated MCP port open on the Docker bridge).

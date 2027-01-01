@@ -576,7 +576,7 @@ services:
 #### 标准调用闭环
 
 1. 外部 ComfyUI / Blender MCP 将生成图、渲染帧或 `.glb`/`.stl`/`.obj` 产物写入各自宿主机输出目录；
-2. 模型调用 `shared_assets(action="list")` 发现 `comfyui/<file>` 或 `blender/<file>`，再调用 `shared_assets(action="import")` 将产物导入目标仓库工作区；
+2. 模型调用 `shared_assets(action="list")` 发现 `comfyui/<file>` 或 `blender/<file>`（`list` 默认 `max_depth=2`；若产物位于更深子目录如 `comfyui/batch1/frame.png`，需显式传入 `sub_dir="comfyui"` 或增大 `max_depth`，最高支持 `5`），再调用 `shared_assets(action="import")` 将产物导入目标仓库工作区；
 3. 模型调用 `create_preview_link`（2D 图片/多图对比画廊或零 CDN 3D 查看器）或 `read_media` 完成预览与视觉验收。
 
 #### 生产部署注意事项与安全边界
@@ -584,23 +584,20 @@ services:
 1. **绝不会误传网盘**：`/assets-inbox` 仅作为单向只读收件箱（`rclone` 仅下拉同步），且 `/assets-inbox/comfyui`、`/assets-inbox/blender` 绑定挂载仅存在于 `workspace-mcp` 容器中、`rclone-sync` 完全不可见，并带有 `:ro` 只读标记，零反向同步与误删风险。
 2. **只读父卷子挂载点预建（Docker / `runc` 踩坑）**：当父卷 `workspace_mcp_inbox:/assets-inbox:ro` 以只读方式挂载时，`runc` 在启动容器阶段无法自动 `mkdir` 嵌套子目录挂载点，会直接报错：
    `create mountpoint for /assets-inbox/blender mount: read-only file system`。
-   首次部署前须先在可写侧预建空挂载点目录，例如：
+   注意 `docker-compose.example.yml` 中 `workspace_mcp_inbox` 未设置顶层 `name:`，Compose 实际创建的卷名为 `<compose_project>_workspace_mcp_inbox`。首次部署前须先在**实际 Compose 卷的可写侧**预建空挂载点目录，例如：
    ```bash
-   # 方式 A：若已启用 rclone-sync（对 workspace_mcp_inbox 具有写权限）
+   # 方式 A：若已启用 rclone-sync（对实际 Compose 卷具有写权限）
    docker exec <rclone-sync-container> mkdir -p /assets-inbox/comfyui /assets-inbox/blender
 
-   # 方式 B：使用一次性临时容器初始化命名卷挂载点
-   docker run --rm -v workspace_mcp_inbox:/assets-inbox:rw alpine:3.20 \
+   # 方式 B：先确认实际卷名，再用一次性临时容器初始化挂载点
+   docker volume ls --filter name=workspace_mcp_inbox
+   docker run --rm -v <compose_project>_workspace_mcp_inbox:/assets-inbox:rw alpine:3.20 \
      mkdir -p /assets-inbox/comfyui /assets-inbox/blender
    ```
-3. **容器内访问宿主机 MCP 服务（`host.docker.internal` + `mcp-proxy`）**：
-   - 若 `blender-mcp` / `comfyui-mcp` 运行在宿主机，按上方 Compose 片段为 `workspace-mcp` 配置 `extra_hosts: ["host.docker.internal:host-gateway"]`，并在 `config.yaml` 中将对应 `url` 设为 `http://host.docker.internal:<port>/mcp`（若域名解析为宿主机私网网关 IP，同时配置 `allow_private_dns: true`）。
-   - 在宿主机侧使用 Streamable HTTP `mcp-proxy` 暴露服务时，仅监听 Docker 网桥或私网接口（避免暴露到公网接口），放行 `--allowed-host host.docker.internal:<port>` 并启用 Bearer Token 鉴权（Token 通过环境变量注入，严禁写入配置文件或提交到 Git）：
-     ```bash
-     mcp-proxy \
-       --host <docker-bridge-ip> \
-       --port 8765 \
-       --allowed-host host.docker.internal:8765 \
-       --stateless \
-       -- <your-mcp-server-command>
-     ```
+3. **宿主机输出目录权限对齐**：`workspace-mcp` 默认以非 root 用户 `workspace`（UID/GID `1000:1000`）运行；请确保宿主机 `/path/to/comfyui/output` 与 `/path/to/blender-output` 目录及产物文件对该 UID/GID 具备读权限（或按需在 Compose 中对齐 `user:`），否则 `shared_assets(action="list"|"import")` 会因权限不足报错。
+4. **容器内访问宿主机 MCP 服务（`host.docker.internal` + 鉴权代理）**：
+   - 若 `blender-mcp` / `comfyui-mcp` 运行在宿主机，按上方 Compose 片段为 `workspace-mcp` 配置 `extra_hosts: ["host.docker.internal:host-gateway"]`，并在 `config.yaml` 中将对应 `url` 设为 `http://host.docker.internal:<port>/mcp`。`workspace-mcp` 已将 `host.docker.internal` 内置识别为本机/私网地址，**无需**为它开启 `allow_private_dns: true`（仅当使用自定义内网 DNS 域名时才需要开启 `allow_private_dns: true`）。
+   - 宿主机侧暴露 Streamable HTTP MCP 端点时，须满足三项安全要求：
+     1. **仅监听 Docker 网桥或私网接口**（禁止直接暴露到公网网卡）；
+     2. **放行 `Host: host.docker.internal:<port>`**（若使用 `mcp-proxy`，配置其允许 Host 白名单参数，如 `--allowed-host host.docker.internal:<port>`，具体参数名以所用版本文档为准）；
+     3. **强制校验 Bearer Token / API Key**：在代理层或前置反代（如 Caddy / Nginx，或代理自身鉴权参数）校验 `Authorization` 请求头，与 `workspace-mcp` 的 `headers_env.Authorization`（经环境变量注入，严禁硬编码或提交到 Git）保持一致，切勿在网桥上裸奔无鉴权 MCP 端口。
