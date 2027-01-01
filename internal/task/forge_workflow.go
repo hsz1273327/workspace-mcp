@@ -244,6 +244,8 @@ func (m *Manager) RunForgeWorkflow(ctx context.Context, req ForgeWorkflowRequest
 		return m.workflowPRComment(ctx, project, resolvedDir, platform, req)
 	case "pr_edit":
 		return m.workflowPREdit(ctx, project, resolvedDir, platform, req)
+	case "pr_ready":
+		return m.workflowPRReady(ctx, project, resolvedDir, platform, req)
 	case "pr_merge":
 		return m.workflowPRMerge(ctx, project, repoRoot, resolvedDir, platform, req)
 	case "pr_checks":
