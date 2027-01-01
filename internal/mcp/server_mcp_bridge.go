@@ -81,22 +81,53 @@ func (m *mcpBridgeSideloadModule) Start(srv *sdkmcp.Server, _ *http.ServeMux) er
 		log.Printf("WARN: mcp_servers optional server %q skipped (%s): %s", w.ServerName, w.Code, w.Message)
 	}
 
-	discovered := bridge.Tools()
-	dynTools := make([]security.DynamicSideloadTool, 0, len(discovered))
-	for _, dt := range discovered {
-		if m.authz.IsStaticToolName(dt.ExposedName) {
-			bridge.StopAccepting()
-			bridge.CancelActive()
-			_ = bridge.Close()
-			return fmt.Errorf("mcp_servers tool %q (from %s/%s) collides with an existing built-in or custom_api_tools name",
-				dt.ExposedName, dt.ServerName, dt.RemoteName)
+	servers := bridge.Servers()
+	var directTools []security.DynamicSideloadTool
+	var aggregates []security.DynamicSideloadAggregate
+	for _, ds := range servers {
+		if ds.ExposeMode == config.MCPExposeModeAction {
+			if m.authz.IsStaticToolName(ds.ToolPrefix) {
+				bridge.StopAccepting()
+				bridge.CancelActive()
+				_ = bridge.Close()
+				return fmt.Errorf("mcp_servers aggregate tool %q (from %s) collides with an existing built-in or custom_api_tools name",
+					ds.ToolPrefix, ds.Name)
+			}
+			agg := security.DynamicSideloadAggregate{
+				ExposedName: ds.ToolPrefix,
+				Actions:     make([]security.DynamicSideloadTool, 0, len(ds.Actions)),
+			}
+			for _, dt := range ds.Actions {
+				if m.authz.IsStaticToolName(dt.ExposedName) {
+					bridge.StopAccepting()
+					bridge.CancelActive()
+					_ = bridge.Close()
+					return fmt.Errorf("mcp_servers canonical action key %q (from %s/%s) collides with an existing built-in or custom_api_tools name",
+						dt.ExposedName, dt.ServerName, dt.RemoteName)
+				}
+				agg.Actions = append(agg.Actions, security.DynamicSideloadTool{
+					Name:     dt.ExposedName,
+					ReadOnly: dt.ReadOnly,
+				})
+			}
+			aggregates = append(aggregates, agg)
+			continue
 		}
-		dynTools = append(dynTools, security.DynamicSideloadTool{
-			Name:     dt.ExposedName,
-			ReadOnly: dt.ReadOnly,
-		})
+		for _, dt := range ds.Actions {
+			if m.authz.IsStaticToolName(dt.ExposedName) {
+				bridge.StopAccepting()
+				bridge.CancelActive()
+				_ = bridge.Close()
+				return fmt.Errorf("mcp_servers tool %q (from %s/%s) collides with an existing built-in or custom_api_tools name",
+					dt.ExposedName, dt.ServerName, dt.RemoteName)
+			}
+			directTools = append(directTools, security.DynamicSideloadTool{
+				Name:     dt.ExposedName,
+				ReadOnly: dt.ReadOnly,
+			})
+		}
 	}
-	if err := m.authz.RegisterDynamicSideloadTools(dynTools); err != nil {
+	if err := m.authz.RegisterDynamicSideloadRegistry(directTools, aggregates); err != nil {
 		bridge.StopAccepting()
 		bridge.CancelActive()
 		_ = bridge.Close()
@@ -114,8 +145,21 @@ func (m *mcpBridgeSideloadModule) Start(srv *sdkmcp.Server, _ *http.ServeMux) er
 		return nil
 	}
 
-	for _, dt := range discovered {
-		srv.AddTool(buildMCPBridgeToolSpec(dt), m.makeToolHandler(dt))
+	for _, ds := range servers {
+		if ds.ExposeMode == config.MCPExposeModeAction {
+			spec, err := buildMCPBridgeActionToolSpec(ds)
+			if err != nil {
+				bridge.StopAccepting()
+				bridge.CancelActive()
+				_ = bridge.Close()
+				return fmt.Errorf("build action tool spec for %q: %w", ds.Name, err)
+			}
+			srv.AddTool(spec, m.makeActionToolHandler(ds))
+			continue
+		}
+		for _, dt := range ds.Actions {
+			srv.AddTool(buildMCPBridgeToolSpec(dt, ds.CompactDescriptions), m.makeToolHandler(dt))
+		}
 	}
 	return nil
 }
@@ -259,14 +303,14 @@ func decodeMCPBridgeArgs(raw json.RawMessage) (map[string]any, error) {
 	return out, nil
 }
 
-func buildMCPBridgeToolSpec(dt mcpbridge.DiscoveredTool) *sdkmcp.Tool {
+func buildMCPBridgeToolSpec(dt mcpbridge.DiscoveredTool, compactDescriptions bool) *sdkmcp.Tool {
 	inSchema := dt.InputSchema
 	if inSchema == nil {
 		inSchema = json.RawMessage(`{"type":"object"}`)
 	}
 	return &sdkmcp.Tool{
 		Name:         dt.ExposedName,
-		Description:  dt.Description,
+		Description:  mcpbridge.FormatDirectDescription(dt.Description, compactDescriptions),
 		InputSchema:  inSchema,
 		OutputSchema: dt.OutputSchema,
 		Annotations:  dt.Annotations,

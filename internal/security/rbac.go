@@ -52,12 +52,6 @@ func (m TrustMode) String() string {
 	}
 }
 
-// DynamicSideloadTool records runtime-discovered metadata for a proxied MCP->Tool.
-type DynamicSideloadTool struct {
-	Name     string
-	ReadOnly bool
-}
-
 type compiledClientPolicy struct {
 	role                         string
 	effectiveTools               map[string]bool
@@ -81,7 +75,7 @@ type ClientAuthorizer struct {
 	workspaceAllowedProjects config.StringAllowlist
 	policies                 map[string]compiledClientPolicy
 	dynMu                    sync.Mutex
-	dynamicSideloads         atomic.Pointer[map[string]DynamicSideloadTool]
+	dynamicSideloads         atomic.Pointer[dynamicSideloadState]
 }
 
 // NewAuthorizerFromPlan validates Stage B RBAC semantics from a sealed RuntimePlan.
@@ -461,75 +455,6 @@ func (a *ClientAuthorizer) IsStaticToolName(toolName string) bool {
 	return a.catalog.Contains(strings.TrimSpace(toolName))
 }
 
-// RegisterDynamicSideloadTools atomically registers startup-discovered MCP->Tools
-// after verifying none collide with the static catalog or duplicate each other.
-func (a *ClientAuthorizer) RegisterDynamicSideloadTools(tools []DynamicSideloadTool) error {
-	if !a.isReady() {
-		return errors.New("security: authorizer is not initialized")
-	}
-	a.dynMu.Lock()
-	defer a.dynMu.Unlock()
-
-	next := make(map[string]DynamicSideloadTool, len(tools))
-	if cur := a.dynamicSideloads.Load(); cur != nil {
-		for k, v := range *cur {
-			next[k] = v
-		}
-	}
-	for _, dt := range tools {
-		name := strings.TrimSpace(dt.Name)
-		if err := toolmeta.ValidateToolName(name); err != nil {
-			return fmt.Errorf("security: invalid dynamic sideload tool name %q: %w", dt.Name, err)
-		}
-		if a.catalog.Contains(name) {
-			return fmt.Errorf("security: dynamic sideload tool %q collides with static catalog", name)
-		}
-		if _, dup := next[name]; dup {
-			return fmt.Errorf("security: duplicate dynamic sideload tool %q", name)
-		}
-		next[name] = DynamicSideloadTool{Name: name, ReadOnly: dt.ReadOnly}
-	}
-
-	//Why: Re-check the single-writer-client invariant once dynamic MCP->Tools read/write
-	// classification is known so two non-reviewer clients cannot both gain write capability.
-	if a.trustMode == TrustMultiClient {
-		var writers []string
-		for clientID, pol := range a.policies {
-			isWriter := pol.hasEffectiveWriteCapability
-			if !isWriter && pol.role != RoleReviewer {
-				for toolName, dt := range next {
-					if !dt.ReadOnly && pol.effectiveTools[toolName] {
-						isWriter = true
-						break
-					}
-				}
-			}
-			if isWriter {
-				writers = append(writers, clientID)
-			}
-		}
-		if len(writers) > 1 {
-			sort.Strings(writers)
-			return fmt.Errorf("auth.oauth.builtin.clients permits at most one write-capable client per workspace-mcp instance (found %d with dynamic MCP->Tools: %s); assign role \"reviewer\" or remove write tools from additional clients", len(writers), strings.Join(writers, ", "))
-		}
-	}
-
-	a.dynamicSideloads.Store(&next)
-	return nil
-}
-
-func (a *ClientAuthorizer) lookupDynamicSideload(toolName string) (DynamicSideloadTool, bool) {
-	if a == nil {
-		return DynamicSideloadTool{}, false
-	}
-	cur := a.dynamicSideloads.Load()
-	if cur == nil {
-		return DynamicSideloadTool{}, false
-	}
-	dt, ok := (*cur)[toolName]
-	return dt, ok
-}
-
 // AuthorizeTool reports whether the caller in ctx is permitted to invoke toolName.
 func (a *ClientAuthorizer) AuthorizeTool(ctx context.Context, toolName string) bool {
 	if !a.isReady() {
@@ -549,23 +474,7 @@ func (a *ClientAuthorizer) AuthorizeTool(ctx context.Context, toolName string) b
 		}
 		return pol.effectiveTools[t]
 	}
-	dyn, ok := a.lookupDynamicSideload(t)
-	if !ok {
-		return false
-	}
-	if a.trustMode == TrustDeploymentWide {
-		return true
-	}
-	_, pol, ok := a.lookupClient(ctx)
-	if !ok || !pol.effectiveTools[t] {
-		return false
-	}
-	//Why: Dynamic MCP->Tools read/write classification is only known at startup discovery;
-	// fail closed if a reviewer client was configured with a tool that turned out to be write-capable.
-	if !dyn.ReadOnly && pol.role == RoleReviewer {
-		return false
-	}
-	return true
+	return a.authorizeDynamicExposedTool(ctx, t)
 }
 
 // AuthorizeProject reports whether the caller in ctx is permitted to access projectID.
@@ -647,21 +556,3 @@ func (a *ClientAuthorizer) AuthorizeBuiltinWrite(ctx context.Context) bool {
 	return pol.hasBuiltinWrite
 }
 
-// AuthorizeSideloadWrite reports whether the caller in ctx can invoke the given write-capable sideload tool.
-func (a *ClientAuthorizer) AuthorizeSideloadWrite(ctx context.Context, toolName string) bool {
-	if !a.isReady() {
-		return false
-	}
-	t := strings.TrimSpace(toolName)
-	if spec, ok := a.catalog.Lookup(t); ok {
-		if spec.Domain != toolmeta.DomainSideload || spec.Access != toolmeta.AccessWrite {
-			return false
-		}
-		return a.AuthorizeTool(ctx, t)
-	}
-	dyn, ok := a.lookupDynamicSideload(t)
-	if !ok || dyn.ReadOnly {
-		return false
-	}
-	return a.AuthorizeTool(ctx, t)
-}

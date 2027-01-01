@@ -7,6 +7,13 @@ import (
 	"time"
 )
 
+const (
+	// MCPExposeModeDirect registers each allowed downstream MCP tool individually as <prefix>_<action>.
+	MCPExposeModeDirect = "direct"
+	// MCPExposeModeAction registers one aggregate MCP tool named <prefix> with an action enum and built-in describe.
+	MCPExposeModeAction = "action"
+)
+
 // SideloadConfig groups all compile-time sideloaded external capabilities under
 // a single top-level namespace.
 type SideloadConfig struct {
@@ -48,20 +55,22 @@ type CustomAPIEndpointConfig struct {
 // MCPServerConfig configures a downstream Streamable HTTP MCP server whose
 // discovered tools are bridged into workspace-mcp at startup.
 type MCPServerConfig struct {
-	Name              string            `json:"name" yaml:"name"`
-	Enabled           *bool             `json:"enabled,omitempty" yaml:"enabled,omitempty"`
-	URL               string            `json:"url" yaml:"url"`
-	ToolPrefix        string            `json:"tool_prefix,omitempty" yaml:"tool_prefix,omitempty"`
-	Required          bool              `json:"required,omitempty" yaml:"required,omitempty"`
-	Headers           map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
-	HeadersEnv        map[string]string `json:"headers_env,omitempty" yaml:"headers_env,omitempty"`
-	AllowedTools      []string          `json:"allowed_tools,omitempty" yaml:"allowed_tools,omitempty"`
-	ReadOnlyTools     []string          `json:"read_only_tools,omitempty" yaml:"read_only_tools,omitempty"`
-	TrustReadOnlyHint bool              `json:"trust_readonly_hint,omitempty" yaml:"trust_readonly_hint,omitempty"`
-	Timeout           Duration          `json:"timeout" yaml:"timeout"`
-	MaxConcurrent     int               `json:"max_concurrent" yaml:"max_concurrent"`
-	AllowRedirects    bool              `json:"allow_redirects,omitempty" yaml:"allow_redirects,omitempty"`
-	AllowPrivateDNS   bool              `json:"allow_private_dns,omitempty" yaml:"allow_private_dns,omitempty"`
+	Name                string            `json:"name" yaml:"name"`
+	Enabled             *bool             `json:"enabled,omitempty" yaml:"enabled,omitempty"`
+	URL                 string            `json:"url" yaml:"url"`
+	ToolPrefix          string            `json:"tool_prefix,omitempty" yaml:"tool_prefix,omitempty"`
+	ExposeMode          string            `json:"expose_mode,omitempty" yaml:"expose_mode,omitempty"`
+	CompactDescriptions bool              `json:"compact_descriptions,omitempty" yaml:"compact_descriptions,omitempty"`
+	Required            bool              `json:"required,omitempty" yaml:"required,omitempty"`
+	Headers             map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
+	HeadersEnv          map[string]string `json:"headers_env,omitempty" yaml:"headers_env,omitempty"`
+	AllowedTools        []string          `json:"allowed_tools,omitempty" yaml:"allowed_tools,omitempty"`
+	ReadOnlyTools       []string          `json:"read_only_tools,omitempty" yaml:"read_only_tools,omitempty"`
+	TrustReadOnlyHint   bool              `json:"trust_readonly_hint,omitempty" yaml:"trust_readonly_hint,omitempty"`
+	Timeout             Duration          `json:"timeout" yaml:"timeout"`
+	MaxConcurrent       int               `json:"max_concurrent" yaml:"max_concurrent"`
+	AllowRedirects      bool              `json:"allow_redirects,omitempty" yaml:"allow_redirects,omitempty"`
+	AllowPrivateDNS     bool              `json:"allow_private_dns,omitempty" yaml:"allow_private_dns,omitempty"`
 }
 
 // DefaultClientConfig returns a baseline BuiltinOAuthClientConfig with omitted-key
@@ -112,6 +121,14 @@ func (s MCPServerConfig) IsEnabled() bool {
 		return true
 	}
 	return *s.Enabled
+}
+
+// EffectiveExposeMode returns the normalized expose_mode ("direct" when empty).
+func (s MCPServerConfig) EffectiveExposeMode() string {
+	if s.ExposeMode == "" {
+		return MCPExposeModeDirect
+	}
+	return s.ExposeMode
 }
 
 // UnmarshalJSON seeds default allowlist presence states before decoding a client entry

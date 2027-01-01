@@ -515,7 +515,7 @@ docker compose logs --no-log-prefix workspace-mcp   | jq -R 'fromjson? | select(
 
 ## 6. 接入外部 Blender / ComfyUI MCP 服务（`sideload.mcp_servers`）
 
-`workspace-mcp` 运行时**不硬编码** Blender 或 ComfyUI。请将它们作为独立的 Streamable HTTP MCP 服务部署，再通过 `sideload.mcp_servers` 桥接（Scheme A：按 `<tool_prefix>_<tool>` 暴露）。
+`workspace-mcp` 运行时**不硬编码** Blender 或 ComfyUI。请将它们作为独立的 Streamable HTTP MCP 服务部署，再通过 `sideload.mcp_servers` 桥接，支持 `"direct"`（按 `<tool_prefix>_<tool>` 逐个暴露）或 `"action"` 聚合模式（单个 `<tool_prefix>` 工具 + 内置只读 `action="describe"` 内省 + 可选 `compact_descriptions: true` 紧凑描述）。
 
 1. 启动外部 MCP 服务并仅绑定回环或私网地址（例如 Blender MCP 监听 `http://127.0.0.1:8765/mcp`，ComfyUI MCP 监听 `http://127.0.0.1:8766/mcp`），通过环境变量注入 Bearer Token 鉴权。
 2. 在 `config.yaml` 中添加脱敏的 `sideload.mcp_servers` 配置（严禁硬编码明文 Token，统一通过 `headers_env` 引用环境变量）：
@@ -527,6 +527,8 @@ sideload:
       enabled: true
       url: "http://127.0.0.1:8765/mcp"
       tool_prefix: "blender"
+      expose_mode: "direct"        # "direct"（默认）| "action"
+      compact_descriptions: false  # true 启用紧凑描述 / 单行签名速查
       required: false
       headers_env:
         Authorization: "BLENDER_MCP_AUTH_HEADER"
@@ -538,6 +540,8 @@ sideload:
       enabled: true
       url: "http://127.0.0.1:8766/mcp"
       tool_prefix: "comfyui"
+      expose_mode: "action"        # 推荐对工具较多的服务启用 action 聚合模式，降低上下文占用
+      compact_descriptions: true
       required: false
       headers_env:
         Authorization: "COMFYUI_MCP_AUTH_HEADER"
@@ -547,6 +551,6 @@ sideload:
       max_concurrent: 2
 ```
 
-3. 在 `auth.oauth.builtin.clients.<id>.sideload_allowed_tools` 中显式授权（例如 `["blender_get_scene_info", "comfyui_list_models"]`）。`trust_readonly_hint` 默认为 `false`，未列入 `read_only_tools` 的工具一律按**写工具**处理，仅允许 `developer` 客户端经 `AuthorizeSideloadWrite` 调用。
+3. 在 `auth.oauth.builtin.clients.<id>.sideload_allowed_tools` 中按规范键 `<prefix>_<action>` 显式授权（例如 `["blender_get_scene_info", "comfyui_list_models"]`）——在 `"direct"` 与 `"action"` 之间切换 `expose_mode` 无需修改客户端权限表。`trust_readonly_hint` 默认为 `false`，未列入 `read_only_tools` 的工具一律按**写工具**处理，仅允许 `developer` 客户端经 `AuthorizeSideloadWrite` 调用。在 `"action"` 模式下，审计日志保持 `tool_name="<prefix>"` 并额外记录低基数 `action_key`（`<prefix>_<action>` 或 `<prefix>/describe`）。
 4. 确认满足 `timeout + 1s <= server.write_timeout`，并在运行环境（如 `.env` 或 systemd `EnvironmentFile`）中导出 `BLENDER_MCP_AUTH_HEADER` / `COMFYUI_MCP_AUTH_HEADER`。
-5. 由于工具发现严格在启动期执行一次，下游增删工具后需重启 `workspace-mcp`；若暴露名与内置工具、固定侧载工具、`custom_api_tools` 或其他 MCP 服务冲突，将在启动期直接 fail-fast 报错。
+5. 由于工具发现严格在启动期执行一次，下游增删工具后需重启 `workspace-mcp`；暴露名与规范 RBAC 键任一命名空间与内置工具、固定侧载工具、`custom_api_tools` 或其他 MCP 服务冲突时，均在启动期直接 fail-fast 报错。在 `"action"` 模式下，远端存在字面名为 `"describe"` 的工具、过滤后剩余 0 个可用工具、或上游 `inputSchema` 超出 `internal/schema` 安全子集时，该服务发现失败（`required: true` 阻断启动，`required: false` 跳过并告警）。

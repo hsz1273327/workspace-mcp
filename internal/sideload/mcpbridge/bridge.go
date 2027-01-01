@@ -1,7 +1,9 @@
 package mcpbridge
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -14,6 +16,7 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/redact"
+	"github.com/hsz1273327/workspace-mcp/internal/schema"
 	"github.com/hsz1273327/workspace-mcp/internal/sideload/httpx"
 	"github.com/hsz1273327/workspace-mcp/internal/toolmeta"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -32,55 +35,80 @@ var errExposedCollision = errors.New("exposed tool name collision")
 
 // ServerConfig configures a single downstream Streamable HTTP MCP server.
 type ServerConfig struct {
-	Name              string
-	Enabled           bool
-	URL               string
-	ToolPrefix        string
-	Required          bool
-	Headers           map[string]string
-	HeadersEnv        map[string]string
-	AllowedTools      []string
-	ReadOnlyTools     []string
-	TrustReadOnlyHint bool
-	Timeout           time.Duration
-	MaxConcurrent     int
-	AllowRedirects    bool
-	AllowPrivateDNS   bool
-	MaxResponseBytes  int64
-	EnvLookup         func(string) (string, bool)
-	ResolveIPs        func(ctx context.Context, host string) ([]netip.Addr, error)
+	Name                string
+	Enabled             bool
+	URL                 string
+	ToolPrefix          string
+	ExposeMode          string
+	CompactDescriptions bool
+	Required            bool
+	Headers             map[string]string
+	HeadersEnv          map[string]string
+	AllowedTools        []string
+	ReadOnlyTools       []string
+	TrustReadOnlyHint   bool
+	Timeout             time.Duration
+	MaxConcurrent       int
+	AllowRedirects      bool
+	AllowPrivateDNS     bool
+	MaxResponseBytes    int64
+	EnvLookup           func(string) (string, bool)
+	ResolveIPs          func(ctx context.Context, host string) ([]netip.Addr, error)
+}
+
+// EffectiveExposeMode returns the normalized expose mode ("direct" when empty).
+func (c ServerConfig) EffectiveExposeMode() string {
+	if c.ExposeMode == "" {
+		return config.MCPExposeModeDirect
+	}
+	return c.ExposeMode
 }
 
 // FromConfig converts a validated config.MCPServerConfig into a runtime ServerConfig.
 func FromConfig(c config.MCPServerConfig) ServerConfig {
 	return ServerConfig{
-		Name:              c.Name,
-		Enabled:           c.IsEnabled(),
-		URL:               c.URL,
-		ToolPrefix:        c.ToolPrefix,
-		Required:          c.Required,
-		Headers:           c.Headers,
-		HeadersEnv:        c.HeadersEnv,
-		AllowedTools:      c.AllowedTools,
-		ReadOnlyTools:     c.ReadOnlyTools,
-		TrustReadOnlyHint: c.TrustReadOnlyHint,
-		Timeout:           c.Timeout.Duration,
-		MaxConcurrent:     c.MaxConcurrent,
-		AllowRedirects:    c.AllowRedirects,
-		AllowPrivateDNS:   c.AllowPrivateDNS,
+		Name:                c.Name,
+		Enabled:             c.IsEnabled(),
+		URL:                 c.URL,
+		ToolPrefix:          c.ToolPrefix,
+		ExposeMode:          c.EffectiveExposeMode(),
+		CompactDescriptions: c.CompactDescriptions,
+		Required:            c.Required,
+		Headers:             c.Headers,
+		HeadersEnv:          c.HeadersEnv,
+		AllowedTools:        c.AllowedTools,
+		ReadOnlyTools:       c.ReadOnlyTools,
+		TrustReadOnlyHint:   c.TrustReadOnlyHint,
+		Timeout:             c.Timeout.Duration,
+		MaxConcurrent:       c.MaxConcurrent,
+		AllowRedirects:      c.AllowRedirects,
+		AllowPrivateDNS:     c.AllowPrivateDNS,
 	}
 }
 
 // DiscoveredTool captures immutable startup-discovered metadata for one downstream tool.
+// ExposedName always holds the canonical RBAC key (<prefix>_<action>).
 type DiscoveredTool struct {
-	ServerName   string
-	RemoteName   string
-	ExposedName  string
-	Description  string
-	InputSchema  any
-	OutputSchema any
-	ReadOnly     bool
-	Annotations  *mcp.ToolAnnotations
+	ServerName            string
+	RemoteName            string
+	ExposedName           string
+	Description           string
+	InputSchema           any
+	NormalizedInputSchema json.RawMessage
+	CompiledSchema        *schema.CompiledSchema
+	OutputSchema          any
+	ReadOnly              bool
+	Annotations           *mcp.ToolAnnotations
+}
+
+// DiscoveredServer captures immutable startup-discovered metadata for one connected downstream server.
+type DiscoveredServer struct {
+	Name                string
+	ToolPrefix          string
+	ExposeMode          string
+	CompactDescriptions bool
+	AllReadOnly         bool
+	Actions             []DiscoveredTool
 }
 
 // StartupWarning reports a non-fatal failure for an optional (required=false) server.
@@ -112,9 +140,10 @@ type Bridge struct {
 	closeErr     error
 	inFlight     sync.WaitGroup
 
-	servers  map[string]*serverConn
-	tools    []DiscoveredTool
-	warnings []StartupWarning
+	servers    map[string]*serverConn
+	serverList []DiscoveredServer
+	tools      []DiscoveredTool
+	warnings   []StartupWarning
 }
 
 // Start connects to each enabled downstream server, executes one-shot paginated
@@ -138,12 +167,13 @@ func Start(ctx context.Context, configs []ServerConfig) (*Bridge, []StartupWarni
 		servers:      make(map[string]*serverConn, len(configs)),
 	}
 	seenExposed := make(map[string]string)
+	seenCanonical := make(map[string]string)
 
 	for _, cfg := range configs {
 		if !cfg.Enabled {
 			continue
 		}
-		sc, discovered, err := connectAndDiscover(ctx, cfg, seenExposed)
+		sc, ds, err := connectAndDiscover(ctx, cfg)
 		if err != nil {
 			code := string(errcode.UpstreamUnreachable)
 			if c, ok := errcode.CodeOf(err); ok && c != "" {
@@ -152,10 +182,6 @@ func Start(ctx context.Context, configs []ServerConfig) (*Bridge, []StartupWarni
 			detail := err.Error()
 			if ce, ok := err.(*errcode.Error); ok && ce != nil && ce.Message != "" {
 				detail = ce.Message
-			}
-			if errors.Is(err, errExposedCollision) {
-				_ = b.Close()
-				return nil, nil, errcode.Wrap(errcode.Code(code), fmt.Sprintf("MCP server %q failed startup: %s", cfg.Name, detail), err)
 			}
 			if cfg.Required {
 				_ = b.Close()
@@ -168,13 +194,23 @@ func Start(ctx context.Context, configs []ServerConfig) (*Bridge, []StartupWarni
 			})
 			continue
 		}
-		for _, dt := range discovered {
-			seenExposed[dt.ExposedName] = cfg.Name + "/" + dt.RemoteName
+		if err := registerServerNamespaces(ds, seenExposed, seenCanonical, sc.redactor); err != nil {
+			_ = sc.session.Close()
+			_ = b.Close()
+			detail := err.Error()
+			if ce, ok := err.(*errcode.Error); ok && ce != nil && ce.Message != "" {
+				detail = ce.Message
+			}
+			return nil, nil, errcode.Wrap(errcode.InvalidParams, fmt.Sprintf("MCP server %q failed startup: %s", cfg.Name, detail), err)
 		}
 		b.servers[cfg.Name] = sc
-		b.tools = append(b.tools, discovered...)
+		b.serverList = append(b.serverList, ds)
+		b.tools = append(b.tools, ds.Actions...)
 	}
 
+	sort.Slice(b.serverList, func(i, j int) bool {
+		return b.serverList[i].Name < b.serverList[j].Name
+	})
 	sort.Slice(b.tools, func(i, j int) bool {
 		return b.tools[i].ExposedName < b.tools[j].ExposedName
 	})
@@ -183,7 +219,43 @@ func Start(ctx context.Context, configs []ServerConfig) (*Bridge, []StartupWarni
 	return b, warnings, nil
 }
 
-func connectAndDiscover(ctx context.Context, cfg ServerConfig, seenExposed map[string]string) (*serverConn, []DiscoveredTool, error) {
+// registerServerNamespaces enforces Stage 3 global dual-namespace uniqueness
+// across exposed tools/list names and canonical RBAC keys (always fail-fast).
+func registerServerNamespaces(ds DiscoveredServer, seenExposed, seenCanonical map[string]string, redactor *redact.Redactor) error {
+	if ds.ExposeMode == config.MCPExposeModeAction {
+		if prev, dup := seenExposed[ds.ToolPrefix]; dup {
+			msg := fmt.Sprintf("exposed aggregate tool name %q collides with %s", ds.ToolPrefix, prev)
+			return errcode.Wrap(errcode.InvalidParams, redactor.ScrubString(msg), errExposedCollision)
+		}
+	} else {
+		for _, dt := range ds.Actions {
+			if prev, dup := seenExposed[dt.ExposedName]; dup {
+				msg := fmt.Sprintf("exposed tool name %q collides with %s", dt.ExposedName, prev)
+				return errcode.Wrap(errcode.InvalidParams, redactor.ScrubString(msg), errExposedCollision)
+			}
+		}
+	}
+	for _, dt := range ds.Actions {
+		if prev, dup := seenCanonical[dt.ExposedName]; dup {
+			msg := fmt.Sprintf("canonical RBAC key %q collides with %s", dt.ExposedName, prev)
+			return errcode.Wrap(errcode.InvalidParams, redactor.ScrubString(msg), errExposedCollision)
+		}
+	}
+
+	if ds.ExposeMode == config.MCPExposeModeAction {
+		seenExposed[ds.ToolPrefix] = ds.Name + " (action)"
+	} else {
+		for _, dt := range ds.Actions {
+			seenExposed[dt.ExposedName] = ds.Name + "/" + dt.RemoteName
+		}
+	}
+	for _, dt := range ds.Actions {
+		seenCanonical[dt.ExposedName] = ds.Name + "/" + dt.RemoteName
+	}
+	return nil
+}
+
+func connectAndDiscover(ctx context.Context, cfg ServerConfig) (*serverConn, DiscoveredServer, error) {
 	timeout := cfg.Timeout
 	if timeout <= 0 {
 		timeout = defaultTimeout
@@ -196,10 +268,21 @@ func connectAndDiscover(ctx context.Context, cfg ServerConfig, seenExposed map[s
 	if prefix == "" {
 		prefix = cfg.Name
 	}
+	exposeMode := cfg.EffectiveExposeMode()
+	switch exposeMode {
+	case config.MCPExposeModeDirect, config.MCPExposeModeAction:
+	default:
+		return nil, DiscoveredServer{}, errcode.Newf(errcode.InvalidParams, "invalid expose_mode %q for server %q", cfg.ExposeMode, cfg.Name)
+	}
+	if exposeMode == config.MCPExposeModeAction {
+		if err := toolmeta.ValidateToolName(prefix); err != nil {
+			return nil, DiscoveredServer{}, errcode.Newf(errcode.InvalidParams, "invalid action-mode tool prefix %q for server %q: %s", prefix, cfg.Name, err.Error())
+		}
+	}
 
 	httpClient, redactor, err := newBridgeHTTPClient(cfg)
 	if err != nil {
-		return nil, nil, err
+		return nil, DiscoveredServer{}, err
 	}
 
 	client := mcp.NewClient(&mcp.Implementation{
@@ -222,19 +305,35 @@ func connectAndDiscover(ctx context.Context, cfg ServerConfig, seenExposed map[s
 
 	session, err := client.Connect(startupCtx, transport, nil)
 	if err != nil {
-		return nil, nil, classifyTransportError(err, ctx, startupCtx, nil, redactor)
+		return nil, DiscoveredServer{}, classifyTransportError(err, ctx, startupCtx, nil, redactor)
 	}
 
 	remoteTools, err := listAllTools(startupCtx, session)
 	if err != nil {
 		_ = session.Close()
-		return nil, nil, classifyTransportError(err, ctx, startupCtx, nil, redactor)
+		return nil, DiscoveredServer{}, classifyTransportError(err, ctx, startupCtx, nil, redactor)
 	}
 
-	discovered, allowedMap, err := filterAndClassifyTools(cfg, prefix, remoteTools, seenExposed, redactor)
+	discovered, allowedMap, err := filterAndClassifyTools(cfg, prefix, exposeMode, remoteTools, redactor)
 	if err != nil {
 		_ = session.Close()
-		return nil, nil, err
+		return nil, DiscoveredServer{}, err
+	}
+
+	allReadOnly := len(discovered) > 0
+	for _, dt := range discovered {
+		if !dt.ReadOnly {
+			allReadOnly = false
+			break
+		}
+	}
+	ds := DiscoveredServer{
+		Name:                cfg.Name,
+		ToolPrefix:          prefix,
+		ExposeMode:          exposeMode,
+		CompactDescriptions: cfg.CompactDescriptions,
+		AllReadOnly:         allReadOnly,
+		Actions:             discovered,
 	}
 
 	return &serverConn{
@@ -244,7 +343,7 @@ func connectAndDiscover(ctx context.Context, cfg ServerConfig, seenExposed map[s
 		session:  session,
 		redactor: redactor,
 		allowed:  allowedMap,
-	}, discovered, nil
+	}, ds, nil
 }
 
 func listAllTools(ctx context.Context, session *mcp.ClientSession) ([]*mcp.Tool, error) {
@@ -264,7 +363,7 @@ func listAllTools(ctx context.Context, session *mcp.ClientSession) ([]*mcp.Tool,
 	return nil, fmt.Errorf("exceeded maximum %d tools/list pages", maxListToolPages)
 }
 
-func filterAndClassifyTools(cfg ServerConfig, prefix string, remote []*mcp.Tool, seenExposed map[string]string, redactor *redact.Redactor) ([]DiscoveredTool, map[string]DiscoveredTool, error) {
+func filterAndClassifyTools(cfg ServerConfig, prefix, exposeMode string, remote []*mcp.Tool, redactor *redact.Redactor) ([]DiscoveredTool, map[string]DiscoveredTool, error) {
 	allowSet := make(map[string]struct{}, len(cfg.AllowedTools))
 	for _, name := range cfg.AllowedTools {
 		allowSet[name] = struct{}{}
@@ -276,6 +375,7 @@ func filterAndClassifyTools(cfg ServerConfig, prefix string, remote []*mcp.Tool,
 
 	discovered := make([]DiscoveredTool, 0, len(remote))
 	allowedMap := make(map[string]DiscoveredTool, len(remote))
+	localRemote := make(map[string]struct{}, len(remote))
 	localExposed := make(map[string]string, len(remote))
 	for _, t := range remote {
 		if t == nil {
@@ -286,6 +386,16 @@ func filterAndClassifyTools(cfg ServerConfig, prefix string, remote []*mcp.Tool,
 				continue
 			}
 		}
+		if t.Name == "" {
+			msg := fmt.Sprintf("empty remote tool name on server %q", cfg.Name)
+			return nil, nil, errcode.New(errcode.InvalidParams, redactor.ScrubString(msg))
+		}
+		if _, dup := localRemote[t.Name]; dup {
+			msg := fmt.Sprintf("duplicate remote tool name %q on server %q", t.Name, cfg.Name)
+			return nil, nil, errcode.New(errcode.InvalidParams, redactor.ScrubString(msg))
+		}
+		localRemote[t.Name] = struct{}{}
+
 		exposed := prefix + "_" + t.Name
 		if err := toolmeta.ValidateToolName(exposed); err != nil {
 			msg := fmt.Sprintf("invalid exposed tool name %q for server %q remote tool %q: %s", exposed, cfg.Name, t.Name, err.Error())
@@ -293,13 +403,24 @@ func filterAndClassifyTools(cfg ServerConfig, prefix string, remote []*mcp.Tool,
 		}
 		if prev, dup := localExposed[exposed]; dup {
 			msg := fmt.Sprintf("exposed tool name %q collides with %s on server %q", exposed, prev, cfg.Name)
-			return nil, nil, errcode.Wrap(errcode.InvalidParams, redactor.ScrubString(msg), errExposedCollision)
-		}
-		if prev, dup := seenExposed[exposed]; dup {
-			msg := fmt.Sprintf("exposed tool name %q collides with %s", exposed, prev)
-			return nil, nil, errcode.Wrap(errcode.InvalidParams, redactor.ScrubString(msg), errExposedCollision)
+			return nil, nil, errcode.New(errcode.InvalidParams, redactor.ScrubString(msg))
 		}
 		localExposed[exposed] = cfg.Name + "/" + t.Name
+
+		var normSchema json.RawMessage
+		var compiled *schema.CompiledSchema
+		if exposeMode == config.MCPExposeModeAction {
+			if t.Name == "describe" {
+				msg := fmt.Sprintf("remote tool name %q on server %q is reserved in action expose_mode", t.Name, cfg.Name)
+				return nil, nil, errcode.New(errcode.InvalidParams, redactor.ScrubString(msg))
+			}
+			var err error
+			normSchema, compiled, err = compileActionInputSchema(t.InputSchema)
+			if err != nil {
+				msg := fmt.Sprintf("server %q remote tool %q inputSchema unsupported in action mode: %s", cfg.Name, t.Name, err.Error())
+				return nil, nil, errcode.New(errcode.InvalidParams, redactor.ScrubString(msg))
+			}
+		}
 
 		readOnly := false
 		if _, ok := readOnlySet[t.Name]; ok {
@@ -308,19 +429,58 @@ func filterAndClassifyTools(cfg ServerConfig, prefix string, remote []*mcp.Tool,
 			readOnly = true
 		}
 		dt := DiscoveredTool{
-			ServerName:   cfg.Name,
-			RemoteName:   t.Name,
-			ExposedName:  exposed,
-			Description:  strings.TrimSpace(t.Description),
-			InputSchema:  t.InputSchema,
-			OutputSchema: t.OutputSchema,
-			ReadOnly:     readOnly,
-			Annotations:  sanitizeAnnotations(t.Annotations, readOnly),
+			ServerName:            cfg.Name,
+			RemoteName:            t.Name,
+			ExposedName:           exposed,
+			Description:           strings.TrimSpace(t.Description),
+			InputSchema:           t.InputSchema,
+			NormalizedInputSchema: normSchema,
+			CompiledSchema:        compiled,
+			OutputSchema:          t.OutputSchema,
+			ReadOnly:              readOnly,
+			Annotations:           sanitizeAnnotations(t.Annotations, readOnly),
 		}
 		discovered = append(discovered, dt)
 		allowedMap[t.Name] = dt
 	}
+
+	if exposeMode == config.MCPExposeModeAction && len(discovered) == 0 {
+		msg := fmt.Sprintf("server %q in action expose_mode has 0 allowed upstream tools", cfg.Name)
+		return nil, nil, errcode.New(errcode.InvalidParams, redactor.ScrubString(msg))
+	}
+	sort.Slice(discovered, func(i, j int) bool {
+		return discovered[i].RemoteName < discovered[j].RemoteName
+	})
 	return discovered, allowedMap, nil
+}
+
+var defaultObjectSchema = json.RawMessage(`{"type":"object"}`)
+
+func compileActionInputSchema(raw any) (json.RawMessage, *schema.CompiledSchema, error) {
+	var data []byte
+	if raw != nil {
+		switch v := raw.(type) {
+		case json.RawMessage:
+			data = bytes.TrimSpace(v)
+		case []byte:
+			data = bytes.TrimSpace(v)
+		default:
+			var err error
+			data, err = json.Marshal(v)
+			if err != nil {
+				return nil, nil, fmt.Errorf("marshal inputSchema: %w", err)
+			}
+			data = bytes.TrimSpace(data)
+		}
+	}
+	if len(data) == 0 || bytes.Equal(data, []byte("null")) {
+		data = append([]byte(nil), defaultObjectSchema...)
+	}
+	compiled, err := schema.Compile(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	return json.RawMessage(data), compiled, nil
 }
 
 // sanitizeAnnotations clones downstream annotations and forces ReadOnlyHint to
@@ -340,6 +500,21 @@ func (b *Bridge) Tools() []DiscoveredTool {
 	}
 	out := make([]DiscoveredTool, len(b.tools))
 	copy(out, b.tools)
+	return out
+}
+
+// Servers returns a defensive sorted copy of all connected downstream servers.
+func (b *Bridge) Servers() []DiscoveredServer {
+	if b == nil || len(b.serverList) == 0 {
+		return nil
+	}
+	out := make([]DiscoveredServer, len(b.serverList))
+	for i, s := range b.serverList {
+		cp := s
+		cp.Actions = make([]DiscoveredTool, len(s.Actions))
+		copy(cp.Actions, s.Actions)
+		out[i] = cp
+	}
 	return out
 }
 

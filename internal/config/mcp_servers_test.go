@@ -175,6 +175,59 @@ func TestValidateMCPServersRejectsInvalidCases(t *testing.T) {
 			},
 			wantErr: "max_concurrent",
 		},
+		{
+			name: "invalid expose_mode rejected",
+			mutate: func(c *Config) {
+				a := DefaultMCPServer()
+				a.Name, a.URL = "badmode", "http://127.0.0.1:9001/mcp"
+				a.ExposeMode = "grouped"
+				c.Sideload.MCPServers = []MCPServerConfig{a}
+			},
+			wantErr: "expose_mode",
+		},
+		{
+			name: "single-char tool_prefix rejected in action mode",
+			mutate: func(c *Config) {
+				a := DefaultMCPServer()
+				a.Name, a.URL = "short", "http://127.0.0.1:9001/mcp"
+				a.ToolPrefix = "a"
+				a.ExposeMode = MCPExposeModeAction
+				c.Sideload.MCPServers = []MCPServerConfig{a}
+			},
+			wantErr: "action mode",
+		},
+		{
+			name: "action mode prefix colliding with built-in tool rejected",
+			mutate: func(c *Config) {
+				a := DefaultMCPServer()
+				a.Name, a.URL = "custom", "http://127.0.0.1:9001/mcp"
+				a.ToolPrefix = "read_file"
+				a.ExposeMode = MCPExposeModeAction
+				c.Sideload.MCPServers = []MCPServerConfig{a}
+			},
+			wantErr: "collides with an existing built-in or custom_api_tools name",
+		},
+		{
+			name: "action mode prefix colliding with custom_api_tools rejected",
+			mutate: func(c *Config) {
+				ct := DefaultCustomAPITool()
+				ct.ToolName = "weather_api"
+				ct.URL = "https://api.example.com"
+				ct.Endpoints = []CustomAPIEndpointConfig{{
+					Name:   "forecast",
+					Path:   "/v1/forecast",
+					Method: "GET",
+				}}
+				c.Sideload.CustomAPITools = []CustomAPIToolConfig{ct}
+
+				a := DefaultMCPServer()
+				a.Name, a.URL = "weather_srv", "http://127.0.0.1:9001/mcp"
+				a.ToolPrefix = "weather_api"
+				a.ExposeMode = MCPExposeModeAction
+				c.Sideload.MCPServers = []MCPServerConfig{a}
+			},
+			wantErr: "collides with an existing built-in or custom_api_tools name",
+		},
 	}
 
 	for _, tc := range cases {
@@ -190,4 +243,34 @@ func TestValidateMCPServersRejectsInvalidCases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestValidateMCPServersActionAndCompactOptions(t *testing.T) {
+	cfg := baseMCPTestConfig()
+	directSrv := DefaultMCPServer()
+	directSrv.Name = "short_direct"
+	directSrv.ToolPrefix = "a"
+	directSrv.URL = "http://127.0.0.1:9001/mcp"
+	directSrv.CompactDescriptions = true
+
+	actionSrv := DefaultMCPServer()
+	actionSrv.Name = "blender"
+	actionSrv.ToolPrefix = "bl"
+	actionSrv.ExposeMode = MCPExposeModeAction
+	actionSrv.CompactDescriptions = true
+	actionSrv.URL = "http://127.0.0.1:9002/mcp"
+
+	cfg.Sideload.MCPServers = []MCPServerConfig{directSrv, actionSrv}
+	plan, err := Resolve(cfg)
+	if err != nil {
+		t.Fatalf("Resolve failed: %v", err)
+	}
+	got := plan.Config().Sideload.MCPServers
+	if got[0].EffectiveExposeMode() != MCPExposeModeDirect || !got[0].CompactDescriptions {
+		t.Fatalf("unexpected direct server config: %+v", got[0])
+	}
+	if got[1].EffectiveExposeMode() != MCPExposeModeAction || !got[1].CompactDescriptions {
+		t.Fatalf("unexpected action server config: %+v", got[1])
+	}
+
 }
