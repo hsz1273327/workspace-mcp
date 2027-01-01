@@ -145,6 +145,7 @@ func (m *mcpBridgeSideloadModule) Start(srv *sdkmcp.Server, _ *http.ServeMux) er
 		return nil
 	}
 
+	actionServers := make(map[string]mcpbridge.DiscoveredServer)
 	for _, ds := range servers {
 		if ds.ExposeMode == config.MCPExposeModeAction {
 			spec, err := buildMCPBridgeActionToolSpec(ds)
@@ -155,11 +156,15 @@ func (m *mcpBridgeSideloadModule) Start(srv *sdkmcp.Server, _ *http.ServeMux) er
 				return fmt.Errorf("build action tool spec for %q: %w", ds.Name, err)
 			}
 			srv.AddTool(spec, m.makeActionToolHandler(ds))
+			actionServers[ds.ToolPrefix] = ds
 			continue
 		}
 		for _, dt := range ds.Actions {
 			srv.AddTool(buildMCPBridgeToolSpec(dt, ds.CompactDescriptions), m.makeToolHandler(dt))
 		}
+	}
+	if len(actionServers) > 0 {
+		srv.AddReceivingMiddleware(m.actionListRewritingMiddleware(actionServers))
 	}
 	return nil
 }

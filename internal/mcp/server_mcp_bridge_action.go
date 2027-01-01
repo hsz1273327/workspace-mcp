@@ -62,6 +62,68 @@ func buildMCPBridgeActionToolSpec(ds mcpbridge.DiscoveredServer) (*sdkmcp.Tool, 
 	}, nil
 }
 
+func (m *mcpBridgeSideloadModule) actionListRewritingMiddleware(actionServers map[string]mcpbridge.DiscoveredServer) sdkmcp.Middleware {
+	return func(next sdkmcp.MethodHandler) sdkmcp.MethodHandler {
+		return func(ctx context.Context, method string, req sdkmcp.Request) (sdkmcp.Result, error) {
+			if method != "tools/list" {
+				return next(ctx, method, req)
+			}
+			res, err := next(ctx, method, req)
+			if err != nil {
+				return nil, err
+			}
+			listRes, ok := res.(*sdkmcp.ListToolsResult)
+			if !ok || listRes == nil || len(listRes.Tools) == 0 {
+				return res, nil
+			}
+			rewritten := make([]*sdkmcp.Tool, 0, len(listRes.Tools))
+			for _, t := range listRes.Tools {
+				if t == nil {
+					continue
+				}
+				ds, isAction := actionServers[t.Name]
+				if !isAction {
+					rewritten = append(rewritten, t)
+					continue
+				}
+				filteredDS, allowed := m.filterActionServerForCaller(ctx, ds)
+				if !allowed {
+					continue
+				}
+				spec, buildErr := buildMCPBridgeActionToolSpec(filteredDS)
+				if buildErr != nil {
+					return nil, fmt.Errorf("build caller-scoped action tool spec for %q: %w", ds.ToolPrefix, buildErr)
+				}
+				rewritten = append(rewritten, spec)
+			}
+			cloned := *listRes
+			cloned.Tools = rewritten
+			return &cloned, nil
+		}
+	}
+}
+
+func (m *mcpBridgeSideloadModule) filterActionServerForCaller(ctx context.Context, ds mcpbridge.DiscoveredServer) (mcpbridge.DiscoveredServer, bool) {
+	allowed := make([]mcpbridge.DiscoveredTool, 0, len(ds.Actions))
+	allReadOnly := true
+	for _, act := range ds.Actions {
+		if !m.authz.AuthorizeSideloadAction(ctx, act.ExposedName) {
+			continue
+		}
+		if !act.ReadOnly {
+			allReadOnly = false
+		}
+		allowed = append(allowed, act)
+	}
+	if len(allowed) == 0 {
+		return mcpbridge.DiscoveredServer{}, false
+	}
+	filtered := ds
+	filtered.Actions = allowed
+	filtered.AllReadOnly = allReadOnly
+	return filtered, true
+}
+
 func (m *mcpBridgeSideloadModule) makeActionToolHandler(ds mcpbridge.DiscoveredServer) sdkmcp.ToolHandler {
 	actionMap := make(map[string]mcpbridge.DiscoveredTool, len(ds.Actions))
 	for _, act := range ds.Actions {

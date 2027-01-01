@@ -389,8 +389,46 @@ func TestMCPBridgeActionModeRBACAndDescribeIsolation(t *testing.T) {
 		}
 	}
 
-	// Reviewer sees "comfy", describe lists ONLY get_status (excluding mutate_state and denied_read).
+	// Reviewer sees "comfy" in tools/list, but BOTH Description and action enum MUST exclude unauthorized/denied actions.
 	revSess := connectAs("rev")
+	revTools, err := revSess.ListTools(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("rev ListTools: %v", err)
+	}
+	var revComfy *sdkmcp.Tool
+	for _, tool := range revTools.Tools {
+		if tool.Name == "comfy" {
+			revComfy = tool
+			break
+		}
+	}
+	if revComfy == nil {
+		t.Fatal("reviewer expected to see aggregate tool comfy in tools/list")
+	}
+	if strings.Contains(revComfy.Description, "mutate_state") ||
+		strings.Contains(revComfy.Description, "denied_read") ||
+		strings.Contains(revComfy.Description, "Secret write") {
+		t.Fatalf("rev tools/list description leaked unauthorized/denied actions: %s", revComfy.Description)
+	}
+	if !strings.Contains(revComfy.Description, "get_status") {
+		t.Fatalf("rev tools/list description missing authorized action get_status: %s", revComfy.Description)
+	}
+	if revComfy.Annotations == nil || !revComfy.Annotations.ReadOnlyHint {
+		t.Fatalf("rev tools/list ReadOnlyHint expected true for read-only action subset, got %+v", revComfy.Annotations)
+	}
+	revSchemaBytes, err := json.Marshal(revComfy.InputSchema)
+	if err != nil {
+		t.Fatalf("marshal rev InputSchema: %v", err)
+	}
+	revSchemaStr := string(revSchemaBytes)
+	if strings.Contains(revSchemaStr, `"mutate_state"`) || strings.Contains(revSchemaStr, `"denied_read"`) {
+		t.Fatalf("rev tools/list action enum leaked unauthorized/denied actions: %s", revSchemaStr)
+	}
+	if !strings.Contains(revSchemaStr, `"get_status"`) || !strings.Contains(revSchemaStr, `"describe"`) {
+		t.Fatalf("rev tools/list action enum missing get_status/describe: %s", revSchemaStr)
+	}
+
+	// Reviewer describe lists ONLY get_status (excluding mutate_state and denied_read).
 	descRes, err := revSess.CallTool(context.Background(), &sdkmcp.CallToolParams{
 		Name:      "comfy",
 		Arguments: map[string]any{"action": "describe"},
@@ -433,5 +471,59 @@ func TestMCPBridgeActionModeRBACAndDescribeIsolation(t *testing.T) {
 		if strings.Contains(txt, "input_schema") || strings.Contains(txt, "invalid_params") {
 			t.Fatalf("RBAC denial leaked schema or ran validation before RBAC: %s", txt)
 		}
+	}
+}
+
+func TestDecodeActionCallEnvelopeMalformedCases(t *testing.T) {
+	cases := []struct {
+		name       string
+		raw        string
+		wantErr    bool
+		wantAction string
+	}{
+		{
+			name:       "empty_input_yields_empty_envelope",
+			raw:        "   ",
+			wantErr:    false,
+			wantAction: "",
+		},
+		{
+			name:       "null_input_yields_empty_envelope",
+			raw:        "null",
+			wantErr:    false,
+			wantAction: "",
+		},
+		{
+			name:    "unknown_field_rejected",
+			raw:     `{"action":"get_status","extra":123}`,
+			wantErr: true,
+		},
+		{
+			name:    "trailing_json_rejected",
+			raw:     `{"action":"get_status"}{"action":"other"}`,
+			wantErr: true,
+		},
+		{
+			name:    "malformed_json_rejected",
+			raw:     `{"action":`,
+			wantErr: true,
+		},
+		{
+			name:       "valid_envelope",
+			raw:        `{"action":"get_status","arguments":{"id":"1"}}`,
+			wantErr:    false,
+			wantAction: "get_status",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env, err := decodeActionCallEnvelope(json.RawMessage(tc.raw))
+			if tc.wantErr && err == nil {
+				t.Fatalf("expected error for %s, got env=%+v", tc.name, env)
+			}
+			if !tc.wantErr && (err != nil || env.Action != tc.wantAction) {
+				t.Fatalf("unexpected result for %s: env=%+v err=%v", tc.name, env, err)
+			}
+		})
 	}
 }
