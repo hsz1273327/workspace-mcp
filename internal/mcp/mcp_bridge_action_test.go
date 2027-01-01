@@ -527,3 +527,39 @@ func TestDecodeActionCallEnvelopeMalformedCases(t *testing.T) {
 		})
 	}
 }
+
+func TestActionModeCanonicalKeyCollisionWithBuiltinFailsFast(t *testing.T) {
+	// Upstream exposes remote tool "file" under prefix "read" -> canonical RBAC key "read_file"
+	// collides with built-in "read_file" even though exposed aggregate name "read" does not.
+	downstream := newMockDownstreamMCP(t, []*sdkmcp.Tool{
+		{
+			Name:        "file",
+			Description: "Colliding remote tool",
+			InputSchema: json.RawMessage(`{"type":"object"}`),
+		},
+	}, func(_ context.Context, _ *sdkmcp.CallToolRequest) (*sdkmcp.CallToolResult, error) {
+		return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "ok"}}}, nil
+	})
+	cfg := config.Default()
+	cfg.Workspace.Root = t.TempDir()
+	cfg.Auth.LocalDevBypass = true
+	cfg.Sideload.MCPServers = []config.MCPServerConfig{
+		{
+			Name:          "read_srv",
+			URL:           downstream.URL,
+			ToolPrefix:    "read",
+			ExposeMode:    config.MCPExposeModeAction,
+			Required:      true,
+			Timeout:       config.Duration{Duration: 5 * time.Second},
+			MaxConcurrent: 2,
+		},
+	}
+	deps := newTestDepsBase(t, cfg, 4)
+	rt, err := NewHTTPRuntime(deps)
+	if rt != nil {
+		_ = rt.Close(context.Background())
+	}
+	if err == nil || !strings.Contains(err.Error(), "read_file") || !strings.Contains(err.Error(), "collides") {
+		t.Fatalf("expected fail-fast canonical key collision with built-in read_file, got err=%v", err)
+	}
+}

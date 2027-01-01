@@ -164,6 +164,123 @@ func TestAggregateSideloadEnforcesSingleWriterInvariant(t *testing.T) {
 	}})
 	if err == nil || !strings.Contains(err.Error(), "at most one write-capable client") {
 		t.Fatalf("expected single-writer-client violation, got %v", err)
-
 	}
+}
+
+func TestAggregateSideloadSingleWriterAllowAndRoleMatrix(t *testing.T) {
+	makeCfg := func(clients map[string]config.BuiltinOAuthClientConfig) *config.Config {
+		cfg := config.Default()
+		cfg.Workspace.Root = t.TempDir()
+		cfg.Auth.Mode = "oauth"
+		cfg.Auth.OAuth.Provider = "builtin"
+		cfg.Auth.LocalDevBypass = false
+		cfg.Auth.OAuth.PublicURL = "https://mcp.example.com"
+		cfg.Auth.OAuth.Builtin.AllowedRedirectURIs = []string{"https://client.example.com/callback"}
+		cfg.Auth.OAuth.Builtin.Clients = clients
+		cfg.Sideload.MCPServers = []config.MCPServerConfig{
+			{
+				Name:          "blender",
+				URL:           "http://127.0.0.1:9001/mcp",
+				ToolPrefix:    "bl",
+				ExposeMode:    config.MCPExposeModeAction,
+				Timeout:       config.Duration{Duration: 5 * time.Second},
+				MaxConcurrent: 2,
+			},
+		}
+		return cfg
+	}
+
+	t.Run("two_reviewers_with_readonly_dynamic_actions_succeed", func(t *testing.T) {
+		r1 := config.DefaultClientConfig()
+		r1.Role = RoleReviewer
+		r1.SideloadAllowedTools = config.AllowlistFromSlice([]string{"bl_info"})
+		r2 := config.DefaultClientConfig()
+		r2.Role = RoleReviewer
+		r2.SideloadAllowedTools = config.AllowlistFromSlice([]string{"bl_info"})
+
+		plan, err := config.Resolve(makeCfg(map[string]config.BuiltinOAuthClientConfig{"rev-1": r1, "rev-2": r2}))
+		if err != nil {
+			t.Fatalf("config.Resolve: %v", err)
+		}
+		authz, err := NewAuthorizerFromPlan(plan)
+		if err != nil {
+			t.Fatalf("NewAuthorizerFromPlan: %v", err)
+		}
+		err = authz.RegisterDynamicSideloadRegistry(nil, []DynamicSideloadAggregate{{
+			ExposedName: "bl",
+			Actions:     []DynamicSideloadTool{{Name: "bl_info", ReadOnly: true}},
+		}})
+		if err != nil {
+			t.Fatalf("expected two read-only reviewers to succeed, got %v", err)
+		}
+	})
+
+	t.Run("reviewer_with_write_action_not_counted_as_writer_and_denied_at_call", func(t *testing.T) {
+		rev := config.DefaultClientConfig()
+		rev.Role = RoleReviewer
+		rev.SideloadAllowedTools = config.AllowlistFromSlice([]string{"bl_info", "bl_render"})
+
+		dev := config.DefaultClientConfig()
+		dev.Role = RoleDeveloper
+		dev.SideloadAllowedTools = config.AllowlistFromSlice([]string{"bl_render"})
+
+		plan, err := config.Resolve(makeCfg(map[string]config.BuiltinOAuthClientConfig{"rev": rev, "dev": dev}))
+		if err != nil {
+			t.Fatalf("config.Resolve: %v", err)
+		}
+		authz, err := NewAuthorizerFromPlan(plan)
+		if err != nil {
+			t.Fatalf("NewAuthorizerFromPlan: %v", err)
+		}
+		err = authz.RegisterDynamicSideloadRegistry(nil, []DynamicSideloadAggregate{{
+			ExposedName: "bl",
+			Actions: []DynamicSideloadTool{
+				{Name: "bl_info", ReadOnly: true},
+				{Name: "bl_render", ReadOnly: false},
+			},
+		}})
+		if err != nil {
+			t.Fatalf("expected reviewer+developer to satisfy single-writer invariant, got %v", err)
+		}
+		ctxRev := WithOAuthClientID(context.Background(), "rev")
+		if !authz.AuthorizeSideloadAction(ctxRev, "bl_info") {
+			t.Fatal("reviewer expected to access read-only bl_info")
+		}
+		if authz.AuthorizeSideloadAction(ctxRev, "bl_render") || authz.AuthorizeSideloadWrite(ctxRev, "bl_render") {
+			t.Fatal("reviewer MUST be denied write action bl_render at call time")
+		}
+		ctxDev := WithOAuthClientID(context.Background(), "dev")
+		if !authz.AuthorizeSideloadAction(ctxDev, "bl_render") || !authz.AuthorizeSideloadWrite(ctxDev, "bl_render") {
+			t.Fatal("developer expected to access write action bl_render")
+		}
+	})
+
+	t.Run("roleless_client_with_dynamic_write_counts_as_writer", func(t *testing.T) {
+		dev := config.DefaultClientConfig()
+		dev.Role = RoleDeveloper
+		dev.SideloadAllowedTools = config.AllowlistFromSlice([]string{"bl_info"})
+
+		roleless := config.DefaultClientConfig()
+		roleless.AllowedTools = config.AllowlistFromSlice([]string{"read_file"})
+		roleless.SideloadAllowedTools = config.AllowlistFromSlice([]string{"bl_render"})
+
+		plan, err := config.Resolve(makeCfg(map[string]config.BuiltinOAuthClientConfig{"dev": dev, "custom": roleless}))
+		if err != nil {
+			t.Fatalf("config.Resolve: %v", err)
+		}
+		authz, err := NewAuthorizerFromPlan(plan)
+		if err != nil {
+			t.Fatalf("NewAuthorizerFromPlan: %v", err)
+		}
+		err = authz.RegisterDynamicSideloadRegistry(nil, []DynamicSideloadAggregate{{
+			ExposedName: "bl",
+			Actions: []DynamicSideloadTool{
+				{Name: "bl_info", ReadOnly: true},
+				{Name: "bl_render", ReadOnly: false},
+			},
+		}})
+		if err == nil || !strings.Contains(err.Error(), "at most one write-capable client") {
+			t.Fatalf("expected roleless dynamic writer + developer to fail single-writer check, got %v", err)
+		}
+	})
 }
