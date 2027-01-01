@@ -204,9 +204,16 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 		return nil
 	}
 
+	extraSecrets := make([]string, 0, 2)
+	if n.bearerToken != "" {
+		extraSecrets = append(extraSecrets, n.bearerToken)
+	}
+	if len(n.hmacSecret) > 0 {
+		extraSecrets = append(extraSecrets, string(n.hmacSecret))
+	}
 	//Why: Read enough bytes to cover the snippet plus the longest redaction pattern so a
 	// query secret straddling the 256-byte boundary is redacted before truncation.
-	maxPatternLen := maxWebhookRedactionPatternLen(n.targetURL)
+	maxPatternLen := maxWebhookRedactionPatternLen(n.targetURL, extraSecrets...)
 	readLimit := int64(maxWebhookErrBodyBytes + maxPatternLen)
 	errSnippet, _ := io.ReadAll(io.LimitReader(resp.Body, readLimit))
 	safePrefixBytes := len(errSnippet)
@@ -217,7 +224,7 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 		// [REDACTED] substitutions can pull a partial tail secret into the snippet.
 		safePrefixBytes = maxWebhookErrBodyBytes
 	}
-	snippet := strings.TrimSpace(redactWebhookSnippetPrefix(string(errSnippet), n.targetURL, safePrefixBytes))
+	snippet := strings.TrimSpace(redactWebhookSnippetPrefix(string(errSnippet), n.targetURL, safePrefixBytes, extraSecrets...))
 	if len(snippet) > maxWebhookErrBodyBytes {
 		snippet = truncateWebhookUTF8(snippet, maxWebhookErrBodyBytes)
 	}
@@ -253,7 +260,7 @@ func redactWebhookURLError(prefix, target string, err error) error {
 // response bodies. Scrub the configured URL, raw query, and query secret values using raw
 // input byte offsets so the safePrefixBytes cutoff is invariant to length changes from
 // [REDACTED] expansions/contractions or later trimming.
-func redactWebhookSnippetPrefix(raw, targetURL string, safePrefixBytes int) string {
+func redactWebhookSnippetPrefix(raw, targetURL string, safePrefixBytes int, extraSecrets ...string) string {
 	if raw == "" || safePrefixBytes <= 0 {
 		return ""
 	}
@@ -284,6 +291,11 @@ func redactWebhookSnippetPrefix(raw, targetURL string, safePrefixBytes int) stri
 					}
 				}
 			}
+		}
+	}
+	for _, secret := range extraSecrets {
+		if secret != "" {
+			markPatternBytes(masked, raw, secret, 0)
 		}
 	}
 	if cut < len(raw) && !masked[cut] {
@@ -331,8 +343,13 @@ func markPatternBytes(masked []bool, raw, pattern string, prefixSkip int) {
 // Why: url.QueryEscape can expand unescaped query characters (e.g. '/', ':', non-ASCII)
 // up to 3x raw length, so compute the exact maximum replacement pattern length rather
 // than assuming len(targetURL) is an upper bound.
-func maxWebhookRedactionPatternLen(targetURL string) int {
+func maxWebhookRedactionPatternLen(targetURL string, extraSecrets ...string) int {
 	maxLen := len(targetURL)
+	for _, secret := range extraSecrets {
+		if len(secret) > maxLen {
+			maxLen = len(secret)
+		}
+	}
 	u, err := url.Parse(targetURL)
 	if err != nil || u.RawQuery == "" {
 		return maxLen

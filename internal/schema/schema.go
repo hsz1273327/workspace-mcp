@@ -242,6 +242,9 @@ func inspectKeywordValue(dec *json.Decoder, key string, depth int, ptr string, s
 		if !ok || !strings.HasPrefix(ref, "#/$defs/") {
 			return fmt.Errorf("schema: $ref %q must be a local #/$defs/ reference", ref)
 		}
+		if strings.ContainsRune(ref, '%') {
+			return fmt.Errorf("schema: $ref %q must not contain percent-encoding", ref)
+		}
 		st.refs = append(st.refs, ref)
 		return nil
 	case "$schema":

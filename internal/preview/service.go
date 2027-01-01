@@ -121,12 +121,19 @@ func NewService(opts Options) (*Service, error) {
 	}
 
 	defTTL := opts.DefaultTTL
-	if defTTL <= 0 {
+	if defTTL == 0 {
 		defTTL = defaultTTL
+	} else if defTTL < time.Second {
+		return nil, errors.New("preview default_ttl must be at least 1s")
 	}
 	maxTTL := opts.MaxTTL
-	if maxTTL <= 0 {
+	if maxTTL == 0 {
 		maxTTL = defaultMaxTTL
+	} else if maxTTL < time.Second {
+		return nil, errors.New("preview max_ttl must be at least 1s")
+	}
+	if opts.DefaultTTL < 0 || opts.MaxTTL < 0 {
+		return nil, errors.New("preview default_ttl and max_ttl must not be negative")
 	}
 	if defTTL > maxTTL {
 		defTTL = maxTTL

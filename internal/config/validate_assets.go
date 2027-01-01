@@ -172,8 +172,8 @@ func validatePreviewConfig(p PreviewConfig, oauthPublicURL, authPublicOrigin, ef
 	if p.MaxFileBytes > MaxPreviewFileBytes {
 		return fmt.Errorf("preview.max_file_bytes cannot exceed %d bytes", MaxPreviewFileBytes)
 	}
-	if p.DefaultTTL.Duration <= 0 || p.MaxTTL.Duration <= 0 {
-		return errors.New("preview.default_ttl and preview.max_ttl must be positive")
+	if p.DefaultTTL.Duration < time.Second || p.MaxTTL.Duration < time.Second {
+		return errors.New("preview.default_ttl and preview.max_ttl must be at least 1s")
 	}
 	if p.DefaultTTL.Duration > p.MaxTTL.Duration {
 		return errors.New("preview.default_ttl cannot exceed preview.max_ttl")
@@ -223,6 +223,9 @@ func validatePreviewConfig(p PreviewConfig, oauthPublicURL, authPublicOrigin, ef
 	u, err := url.Parse(redisURL)
 	if err != nil || (!strings.EqualFold(u.Scheme, "redis") && !strings.EqualFold(u.Scheme, "rediss")) || strings.TrimSpace(u.Hostname()) == "" {
 		return errors.New("preview.redis_url must be a valid redis:// or rediss:// URL")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return errors.New("preview.redis_url must not contain query parameters or fragments")
 	}
 	if u.User != nil {
 		if _, hasPass := u.User.Password(); hasPass {

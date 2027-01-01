@@ -11,29 +11,11 @@ set -eu
 if ! id -u -n >/dev/null 2>&1 || ! id -g -n >/dev/null 2>&1; then
   uid="$(id -u)"
   gid="$(id -g)"
-  home_dir="${HOME:-/home/workspace}"
+  home_dir="${HOME:-}"
   if [ "$home_dir" = "/" ] || [ -z "$home_dir" ]; then
     home_dir="/home/workspace"
     export HOME="$home_dir"
   fi
-
-  nss_dir="$(mktemp -d "/tmp/workspace-mcp-nss-${uid}.XXXXXX")"
-  passwd_file="${nss_dir}/passwd"
-  group_file="${nss_dir}/group"
-
-  # Why: Enforce 0700/0600 permissions explicitly so non-default container umasks
-  # (e.g. 002 or 000) never create group/world-writable NSS files that safefs
-  # OpenRegularNoFollowOwnedByCurrentUID rejects.
-  (
-    umask 077
-    grep -v -E "^(workspace:|[^:]*:[^:]*:${uid}:)" /etc/passwd > "$passwd_file" || true
-    printf 'workspace:x:%s:%s:Workspace User:%s:/bin/bash\n' "$uid" "$gid" "$home_dir" >> "$passwd_file"
-
-    grep -v -E "^(workspace:|[^:]*:[^:]*:${gid}:)" /etc/group > "$group_file" || true
-    printf 'workspace:x:%s:\n' "$gid" >> "$group_file"
-  )
-  chmod 700 "$nss_dir"
-  chmod 600 "$passwd_file" "$group_file"
 
   nss_lib=""
   for candidate in \
@@ -47,6 +29,24 @@ if ! id -u -n >/dev/null 2>&1 || ! id -g -n >/dev/null 2>&1; then
   done
 
   if [ -n "$nss_lib" ]; then
+    nss_dir="$(mktemp -d "/tmp/workspace-mcp-nss-${uid}.XXXXXX")"
+    passwd_file="${nss_dir}/passwd"
+    group_file="${nss_dir}/group"
+
+    # Why: Enforce 0700/0600 permissions explicitly so non-default container umasks
+    # (e.g. 002 or 000) never create group/world-writable NSS files that safefs
+    # OpenRegularNoFollowOwnedByCurrentUID rejects.
+    (
+      umask 077
+      grep -v -E "^(workspace:|[^:]*:[^:]*:${uid}:)" /etc/passwd > "$passwd_file" || true
+      printf 'workspace:x:%s:%s:Workspace User:%s:/bin/bash\n' "$uid" "$gid" "$home_dir" >> "$passwd_file"
+
+      grep -v -E "^(workspace:|[^:]*:[^:]*:${gid}:)" /etc/group > "$group_file" || true
+      printf 'workspace:x:%s:\n' "$gid" >> "$group_file"
+    )
+    chmod 700 "$nss_dir"
+    chmod 600 "$passwd_file" "$group_file"
+
     export NSS_WRAPPER_PASSWD="$passwd_file"
     export NSS_WRAPPER_GROUP="$group_file"
     if [ -n "${LD_PRELOAD:-}" ]; then
@@ -88,19 +88,23 @@ detect_cgroup_cpus() {
 }
 
 if cgroup_cpus="$(detect_cgroup_cpus 2>/dev/null)" && [ -n "$cgroup_cpus" ]; then
+  node_cpus="$cgroup_cpus"
+  if [ "$node_cpus" -gt 128 ]; then
+    node_cpus=128
+  fi
   if [ -z "${GOMAXPROCS:-}" ]; then
     export GOMAXPROCS="$cgroup_cpus"
   fi
   if [ -z "${UV_THREADPOOL_SIZE:-}" ]; then
-    export UV_THREADPOOL_SIZE="$cgroup_cpus"
+    export UV_THREADPOOL_SIZE="$node_cpus"
   fi
   case " ${NODE_OPTIONS:-} " in
     *" --v8-pool-size="*) ;;
     *)
       if [ -n "${NODE_OPTIONS:-}" ]; then
-        export NODE_OPTIONS="${NODE_OPTIONS} --v8-pool-size=${cgroup_cpus}"
+        export NODE_OPTIONS="${NODE_OPTIONS} --v8-pool-size=${node_cpus}"
       else
-        export NODE_OPTIONS="--v8-pool-size=${cgroup_cpus}"
+        export NODE_OPTIONS="--v8-pool-size=${node_cpus}"
       fi
       ;;
   esac
