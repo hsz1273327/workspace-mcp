@@ -17,11 +17,10 @@ import (
 )
 
 const (
-	tcpKeepAliveIdle         = 15 * time.Second
-	tcpKeepAliveInterval     = 5 * time.Second
-	tcpKeepAliveCount        = 3
-	defaultServerIdleTimeout = 120 * time.Second
-	keepAliveHeaderMargin    = 10 * time.Second
+	tcpKeepAliveIdle      = 15 * time.Second
+	tcpKeepAliveInterval  = 5 * time.Second
+	tcpKeepAliveCount     = 3
+	keepAliveHeaderMargin = 10 * time.Second
 )
 
 func listenTCP(addr string) (net.Listener, error) {
@@ -36,19 +35,14 @@ func listenTCP(addr string) (net.Listener, error) {
 	return lc.Listen(context.Background(), "tcp", addr)
 }
 
-func resolveHTTPIdleTimeout(srvCfg config.ServerConfig) time.Duration {
+// effectiveHTTPIdleTimeout mirrors net/http.Server's idle-timeout behavior
+// (falling back to ReadTimeout when IdleTimeout is 0) so the advertised
+// Keep-Alive header stays safely below the server's actual idle cutoff.
+func effectiveHTTPIdleTimeout(srvCfg config.ServerConfig) time.Duration {
 	if srvCfg.IdleTimeout.Duration > 0 {
 		return srvCfg.IdleTimeout.Duration
 	}
-	if srvCfg.ReadTimeout.Duration > 0 {
-		// Prevent Go's http.Server from silently falling back to ReadTimeout (30s)
-		// for idle keep-alive connections when IdleTimeout is left at 0.
-		if srvCfg.ReadTimeout.Duration > defaultServerIdleTimeout {
-			return srvCfg.ReadTimeout.Duration
-		}
-		return defaultServerIdleTimeout
-	}
-	return 0
+	return srvCfg.ReadTimeout.Duration
 }
 
 func advertisedKeepAliveSeconds(idleTimeout time.Duration) int {
@@ -112,14 +106,14 @@ func buildInternalAuthMiddleware(cfg *config.Config, logger *slog.Logger) (secur
 }
 
 func newHTTPServer(addr string, srvCfg config.ServerConfig, handler http.Handler) *http.Server {
-	idleTimeout := resolveHTTPIdleTimeout(srvCfg)
+	effectiveIdle := effectiveHTTPIdleTimeout(srvCfg)
 	return &http.Server{
 		Addr:              addr,
-		Handler:           keepAliveHeaderMiddleware(idleTimeout, handler),
+		Handler:           keepAliveHeaderMiddleware(effectiveIdle, handler),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       srvCfg.ReadTimeout.Duration,
 		WriteTimeout:      srvCfg.WriteTimeout.Duration,
-		IdleTimeout:       idleTimeout,
+		IdleTimeout:       srvCfg.IdleTimeout.Duration,
 		MaxHeaderBytes:    64 << 10,
 	}
 }

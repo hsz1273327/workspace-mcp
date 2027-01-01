@@ -179,15 +179,31 @@ func TestDualListenerSecondaryBindFailureRollsBackPrimary(t *testing.T) {
 }
 
 func TestNewHTTPServerIdleTimeoutAndKeepAliveHeader(t *testing.T) {
-	// Zero IdleTimeout with positive ReadTimeout must not silently collapse to ReadTimeout (30s).
+	// Default config uses 120s IdleTimeout and advertises Keep-Alive: timeout=110.
+	cfgDefault := config.Default().Server
+	srv := newHTTPServer("127.0.0.1:0", cfgDefault, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	if srv.IdleTimeout != 120*time.Second {
+		t.Fatalf("default IdleTimeout = %v, want 120s", srv.IdleTimeout)
+	}
+
+	// Explicit IdleTimeout=0 preserves zero on http.Server (letting net/http fall back
+	// to ReadTimeout=30s) and advertises Keep-Alive: timeout=20 below that 30s cutoff.
 	cfgZeroIdle := config.Default().Server
 	cfgZeroIdle.ReadTimeout = config.Duration{Duration: 30 * time.Second}
 	cfgZeroIdle.IdleTimeout = config.Duration{Duration: 0}
-	srv := newHTTPServer("127.0.0.1:0", cfgZeroIdle, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srvZeroIdle := newHTTPServer("127.0.0.1:0", cfgZeroIdle, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
-	if srv.IdleTimeout != defaultServerIdleTimeout {
-		t.Fatalf("IdleTimeout = %v, want %v", srv.IdleTimeout, defaultServerIdleTimeout)
+	if srvZeroIdle.IdleTimeout != 0 {
+		t.Fatalf("explicit IdleTimeout=0 should remain 0, got %v", srvZeroIdle.IdleTimeout)
+	}
+	reqZeroIdle := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+	recZeroIdle := httptest.NewRecorder()
+	srvZeroIdle.Handler.ServeHTTP(recZeroIdle, reqZeroIdle)
+	if got := recZeroIdle.Header().Get("Keep-Alive"); got != "timeout=20" {
+		t.Fatalf("explicit IdleTimeout=0 with ReadTimeout=30s Keep-Alive = %q, want %q", got, "timeout=20")
 	}
 
 	// Zero IdleTimeout and zero ReadTimeout stays disabled (0).

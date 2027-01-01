@@ -171,7 +171,6 @@ func TestStreamableHTTPStreamKeepAliveAndCancellation(t *testing.T) {
 		started := make(chan struct{})
 		canceled := make(chan struct{})
 		unblock := make(chan struct{})
-		defer close(unblock)
 
 		mcpSrv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "test-server", Version: "0.1.0"}, nil)
 		sdkmcp.AddTool(mcpSrv, &sdkmcp.Tool{Name: "slow_block", Description: "blocks until canceled"}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ blockArgs) (*sdkmcp.CallToolResult, any, error) {
@@ -199,6 +198,8 @@ func TestStreamableHTTPStreamKeepAliveAndCancellation(t *testing.T) {
 			t.Fatalf("client.Connect: %v", err)
 		}
 		defer func() { _ = session.Close() }()
+		// Register unblock cleanup last so LIFO releases any stuck handler before session/server teardown.
+		defer close(unblock)
 
 		callCtx, cancel := context.WithCancel(context.Background())
 		go func() {
