@@ -69,7 +69,8 @@ COPY --chmod=0755 scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.
 # breaking relative module resolution inside devcontainer.js) and verify binaries at build time.
 RUN ln -s /usr/local/lib/node_modules/@devcontainers/cli/devcontainer.js /usr/local/bin/devcontainer \
     && devcontainer --version \
-    && tea --version
+    && tea --version \
+    && tea pulls edit --help | grep -q -- '--ready'
 
 USER workspace
 EXPOSE 8080
