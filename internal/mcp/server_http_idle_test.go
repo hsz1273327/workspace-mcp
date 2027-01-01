@@ -1,7 +1,9 @@
 package mcp
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -10,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
 func TestStreamableHTTPReadOnlyCallReusesIdleConnection(t *testing.T) {
@@ -83,4 +87,135 @@ func TestStreamableHTTPReadOnlyCallReusesIdleConnection(t *testing.T) {
 	if reused := callListWorkspaces(2); !reused {
 		t.Fatalf("second MCP call after idle pause did not reuse pooled connection")
 	}
+}
+
+func TestStreamableHTTPStreamKeepAliveAndCancellation(t *testing.T) {
+	type blockArgs struct{}
+
+	t.Run("emits_sse_keepalive_during_blocked_call", func(t *testing.T) {
+		started := make(chan struct{})
+		release := make(chan struct{})
+
+		mcpSrv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "test-server", Version: "0.1.0"}, nil)
+		sdkmcp.AddTool(mcpSrv, &sdkmcp.Tool{Name: "slow_block", Description: "blocks until released"}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ blockArgs) (*sdkmcp.CallToolResult, any, error) {
+			close(started)
+			select {
+			case <-release:
+				return &sdkmcp.CallToolResult{Content: []sdkmcp.Content{&sdkmcp.TextContent{Text: "done"}}}, nil, nil
+			case <-ctx.Done():
+				return nil, nil, ctx.Err()
+			}
+		})
+
+		ts := httptest.NewServer(newStreamableMCPHandlerWithKeepAlive(mcpSrv, 40*time.Millisecond))
+		defer ts.Close()
+
+		payload := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slow_block","arguments":{}}}`)
+		req, err := http.NewRequest(http.MethodPost, ts.URL, bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+
+		resp, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("client.Do: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for slow_block tool to start")
+		}
+
+		reader := bufio.NewReader(resp.Body)
+		keepAliveSeen := make(chan bool, 1)
+		go func() {
+			for {
+				line, readErr := reader.ReadString('\n')
+				if strings.HasPrefix(line, ":") {
+					keepAliveSeen <- true
+					return
+				}
+				if readErr != nil {
+					keepAliveSeen <- false
+					return
+				}
+			}
+		}()
+
+		select {
+		case ok := <-keepAliveSeen:
+			if !ok {
+				close(release)
+				t.Fatal("stream closed before SSE keepalive comment was observed")
+			}
+		case <-time.After(2 * time.Second):
+			close(release)
+			t.Fatal("timed out waiting for SSE keepalive frame")
+		}
+
+		close(release)
+		rest, _ := io.ReadAll(reader)
+		if !strings.Contains(string(rest), "done") {
+			t.Fatalf("expected final tool result after keepalive, got: %s", string(rest))
+		}
+	})
+
+	t.Run("propagates_request_cancellation", func(t *testing.T) {
+		started := make(chan struct{})
+		canceled := make(chan struct{})
+		unblock := make(chan struct{})
+		defer close(unblock)
+
+		mcpSrv := sdkmcp.NewServer(&sdkmcp.Implementation{Name: "test-server", Version: "0.1.0"}, nil)
+		sdkmcp.AddTool(mcpSrv, &sdkmcp.Tool{Name: "slow_block", Description: "blocks until canceled"}, func(ctx context.Context, _ *sdkmcp.CallToolRequest, _ blockArgs) (*sdkmcp.CallToolResult, any, error) {
+			close(started)
+			select {
+			case <-ctx.Done():
+				close(canceled)
+			case <-unblock:
+			}
+			return nil, nil, ctx.Err()
+		})
+
+		ts := httptest.NewServer(newStreamableMCPHandlerWithKeepAlive(mcpSrv, 50*time.Millisecond))
+		defer ts.Close()
+
+		connCtx, connCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer connCancel()
+		client := sdkmcp.NewClient(&sdkmcp.Implementation{Name: "test-client", Version: "0.1.0"}, nil)
+		session, err := client.Connect(connCtx, &sdkmcp.StreamableClientTransport{
+			Endpoint:             ts.URL,
+			HTTPClient:           ts.Client(),
+			DisableStandaloneSSE: true,
+		}, nil)
+		if err != nil {
+			t.Fatalf("client.Connect: %v", err)
+		}
+		defer func() { _ = session.Close() }()
+
+		callCtx, cancel := context.WithCancel(context.Background())
+		go func() {
+			_, _ = session.CallTool(callCtx, &sdkmcp.CallToolParams{Name: "slow_block", Arguments: map[string]any{}})
+		}()
+
+		select {
+		case <-started:
+		case <-time.After(2 * time.Second):
+			t.Fatal("timed out waiting for slow_block tool to start")
+		}
+
+		cancel()
+		select {
+		case <-canceled:
+		case <-time.After(2 * time.Second):
+			t.Fatal("server-side tool context was not canceled after HTTP request cancellation")
+		}
+	})
 }

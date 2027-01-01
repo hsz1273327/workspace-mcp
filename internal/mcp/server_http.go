@@ -22,6 +22,10 @@ import (
 const defaultMCPStreamKeepAlive = 10 * time.Second
 
 func newStreamableMCPHandler(srv *sdkmcp.Server) http.Handler {
+	return newStreamableMCPHandlerWithKeepAlive(srv, defaultMCPStreamKeepAlive)
+}
+
+func newStreamableMCPHandlerWithKeepAlive(srv *sdkmcp.Server, keepAlive time.Duration) http.Handler {
 	return sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server {
 		return srv
 	}, &sdkmcp.StreamableHTTPOptions{
@@ -30,7 +34,7 @@ func newStreamableMCPHandler(srv *sdkmcp.Server) http.Handler {
 		// (including loopback-only enforcement when allowed_hosts is empty)
 		// by hostAllowlistMiddleware.
 		DisableLocalhostProtection:   true,
-		StreamKeepAlive:              defaultMCPStreamKeepAlive,
+		StreamKeepAlive:              keepAlive,
 		PropagateRequestCancellation: true,
 	})
 }

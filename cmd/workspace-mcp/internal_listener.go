@@ -52,7 +52,7 @@ func resolveHTTPIdleTimeout(srvCfg config.ServerConfig) time.Duration {
 }
 
 func advertisedKeepAliveSeconds(idleTimeout time.Duration) int {
-	if idleTimeout <= 0 {
+	if idleTimeout <= time.Second {
 		return 0
 	}
 	advertised := idleTimeout - keepAliveHeaderMargin
@@ -60,24 +60,10 @@ func advertisedKeepAliveSeconds(idleTimeout time.Duration) int {
 		advertised = idleTimeout / 2
 	}
 	sec := int(advertised / time.Second)
-	if sec < 1 {
-		return 1
+	if sec < 1 || time.Duration(sec)*time.Second >= idleTimeout {
+		return 0
 	}
 	return sec
-}
-
-func requestWantsClose(r *http.Request) bool {
-	if r.Close {
-		return true
-	}
-	for _, val := range r.Header.Values("Connection") {
-		for _, tok := range strings.Split(val, ",") {
-			if strings.EqualFold(strings.TrimSpace(tok), "close") {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // keepAliveHeaderMiddleware advertises Keep-Alive: timeout=<N> on HTTP/1.1 persistent
@@ -90,7 +76,7 @@ func keepAliveHeaderMiddleware(idleTimeout time.Duration, next http.Handler) htt
 	}
 	headerVal := fmt.Sprintf("timeout=%d", sec)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.ProtoMajor == 1 && r.ProtoMinor == 1 && !requestWantsClose(r) {
+		if r.ProtoMajor == 1 && r.ProtoMinor == 1 && !r.Close {
 			w.Header().Set("Keep-Alive", headerVal)
 		}
 		next.ServeHTTP(w, r)
