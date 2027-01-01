@@ -663,8 +663,8 @@ func TestFormatShardedReviewReportBounded_SanitizesModuleName(t *testing.T) {
 	if strings.Contains(report, "`pkg/bad|name\n") || strings.Contains(report, "`inject`") {
 		t.Fatalf("expected sanitized module name in report, got:\n%s", report)
 	}
-	if !strings.Contains(report, `pkg/bad\|name 'inject'`) {
-		t.Fatalf("expected escaped module name in report, got:\n%s", report)
+	if !strings.Contains(report, `pkg/bad_name _inject_`) {
+		t.Fatalf("expected allowlist-sanitized module name in report, got:\n%s", report)
 	}
 }
 
