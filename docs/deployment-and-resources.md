@@ -554,3 +554,53 @@ sideload:
 3. 在 `auth.oauth.builtin.clients.<id>.sideload_allowed_tools` 中按规范键 `<prefix>_<action>` 显式授权（例如 `["blender_get_scene_info", "comfyui_list_models"]`）——在 `"direct"` 与 `"action"` 之间切换 `expose_mode` 无需修改客户端权限表。`trust_readonly_hint` 默认为 `false`，未列入 `read_only_tools` 的工具一律按**写工具**处理，仅允许 `developer` 客户端经 `AuthorizeSideloadWrite` 调用。在 `"action"` 模式下，审计日志保持 `tool_name="<prefix>"` 并额外记录低基数 `action_key`（`<prefix>_<action>` 或 `<prefix>/describe`）。
 4. 确认满足 `timeout + 1s <= server.write_timeout`，并在运行环境（如 `.env` 或 systemd `EnvironmentFile`）中导出 `BLENDER_MCP_AUTH_HEADER` / `COMFYUI_MCP_AUTH_HEADER`。
 5. 由于工具发现严格在启动期执行一次，下游增删工具后需重启 `workspace-mcp`；暴露名与规范 RBAC 键任一命名空间与内置工具、固定侧载工具、`custom_api_tools` 或其他 MCP 服务冲突时，均在启动期直接 fail-fast 报错。在 `"action"` 模式下，远端存在字面名为 `"describe"` 的工具、过滤后剩余 0 个可用工具、或上游 `inputSchema` 超出 `internal/schema` 安全子集时，该服务发现失败（`required: true` 阻断启动，`required: false` 跳过并告警）。
+
+### 产物回流与预览闭环（经 `/assets-inbox/<tool>:ro` 对接 `shared_assets` 与 `create_preview_link`）
+
+外部独立部署的 ComfyUI / Blender MCP 通常将图片、渲染帧或 `.glb`/`.stl`/`.obj` 导出文件写入宿主机输出目录；而容器内的 `workspace-mcp`（含 `create_preview_link` 的零 CDN 3D 模型查看器与 `read_media`）仅允许访问 `/workspaces/<host>/<owner>/<repo>/...` 或 DevContainer 内部文件，且不应把宿主机绝对路径暴露给远端模型。
+
+推荐的标准桥接方式是复用现有只读收件箱 `sideload.assets.inbox_dir`（`/assets-inbox`），将外部工具输出目录以 **只读子目录绑定挂载** 进 `workspace-mcp` 容器（**严禁挂载进 `rclone-sync` 容器**）：
+
+```yaml
+services:
+  workspace-mcp:
+    extra_hosts:
+      - "host.docker.internal:host-gateway" # 仅当外部 MCP 服务运行在宿主机时需要
+    volumes:
+      - workspace_mcp_inbox:/assets-inbox:ro
+      - /path/to/comfyui/output:/assets-inbox/comfyui:ro
+      - /path/to/blender-output:/assets-inbox/blender:ro
+      - workspace_mcp_outbox:/assets-outbox:rw
+```
+
+#### 标准调用闭环
+
+1. 外部 ComfyUI / Blender MCP 将生成图、渲染帧或 `.glb`/`.stl`/`.obj` 产物写入各自宿主机输出目录；
+2. 模型调用 `shared_assets(action="list")` 发现 `comfyui/<file>` 或 `blender/<file>`，再调用 `shared_assets(action="import")` 将产物导入目标仓库工作区；
+3. 模型调用 `create_preview_link`（2D 图片/多图对比画廊或零 CDN 3D 查看器）或 `read_media` 完成预览与视觉验收。
+
+#### 生产部署注意事项与安全边界
+
+1. **绝不会误传网盘**：`/assets-inbox` 仅作为单向只读收件箱（`rclone` 仅下拉同步），且 `/assets-inbox/comfyui`、`/assets-inbox/blender` 绑定挂载仅存在于 `workspace-mcp` 容器中、`rclone-sync` 完全不可见，并带有 `:ro` 只读标记，零反向同步与误删风险。
+2. **只读父卷子挂载点预建（Docker / `runc` 踩坑）**：当父卷 `workspace_mcp_inbox:/assets-inbox:ro` 以只读方式挂载时，`runc` 在启动容器阶段无法自动 `mkdir` 嵌套子目录挂载点，会直接报错：
+   `create mountpoint for /assets-inbox/blender mount: read-only file system`。
+   首次部署前须先在可写侧预建空挂载点目录，例如：
+   ```bash
+   # 方式 A：若已启用 rclone-sync（对 workspace_mcp_inbox 具有写权限）
+   docker exec <rclone-sync-container> mkdir -p /assets-inbox/comfyui /assets-inbox/blender
+
+   # 方式 B：使用一次性临时容器初始化命名卷挂载点
+   docker run --rm -v workspace_mcp_inbox:/assets-inbox:rw alpine:3.20 \
+     mkdir -p /assets-inbox/comfyui /assets-inbox/blender
+   ```
+3. **容器内访问宿主机 MCP 服务（`host.docker.internal` + `mcp-proxy`）**：
+   - 若 `blender-mcp` / `comfyui-mcp` 运行在宿主机，按上方 Compose 片段为 `workspace-mcp` 配置 `extra_hosts: ["host.docker.internal:host-gateway"]`，并在 `config.yaml` 中将对应 `url` 设为 `http://host.docker.internal:<port>/mcp`（若域名解析为宿主机私网网关 IP，同时配置 `allow_private_dns: true`）。
+   - 在宿主机侧使用 Streamable HTTP `mcp-proxy` 暴露服务时，仅监听 Docker 网桥或私网接口（避免暴露到公网接口），放行 `--allowed-host host.docker.internal:<port>` 并启用 Bearer Token 鉴权（Token 通过环境变量注入，严禁写入配置文件或提交到 Git）：
+     ```bash
+     mcp-proxy \
+       --host <docker-bridge-ip> \
+       --port 8765 \
+       --allowed-host host.docker.internal:8765 \
+       --stateless \
+       -- <your-mcp-server-command>
+     ```
