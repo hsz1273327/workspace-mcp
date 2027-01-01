@@ -398,6 +398,9 @@ func (m *Manager) workflowPRReady(ctx context.Context, project, resolvedDir, pla
 		cli = "gh"
 		args = []string{"pr", "ready", num, "--repo", slug}
 	} else {
+		// Upstream gitea/tea added --ready to `tea pulls edit` in PR #1008 (v0.14.2+,
+		// pinned at TEA_VERSION=v0.16.0 in Dockerfile); it marks a draft PR ready for
+		// review by stripping any leading "WIP: " or "[WIP]" prefix.
 		cli = "tea"
 		args = []string{"pulls", "edit", "--repo", slug, "--ready", num}
 	}

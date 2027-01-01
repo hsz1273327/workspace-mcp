@@ -3,6 +3,7 @@ package task
 import (
 	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -111,5 +112,21 @@ func TestForgeWorkflowPRReadyValidationAndFailure(t *testing.T) {
 	}
 	if _, err := mgr.RunForgeWorkflow(ctx, ForgeWorkflowRequest{Action: "pr_ready", WorkDir: giteaProj, PRNumber: 8}); err == nil || !strings.Contains(err.Error(), "tea pr_ready #8 failed (exit 1)") {
 		t.Fatalf("expected tea pr_ready failure error, got: %v", err)
+	}
+}
+
+func TestForgeWorkflowPRReadyTeaCLIContract(t *testing.T) {
+	teaPath, err := exec.LookPath("tea")
+	if err != nil {
+		t.Skip("tea CLI not installed in PATH")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, teaPath, "pulls", "edit", "--help").CombinedOutput()
+	if err != nil {
+		t.Fatalf("tea pulls edit --help failed: %v\n%s", err, string(out))
+	}
+	if !strings.Contains(string(out), "--ready") {
+		t.Fatalf("tea pulls edit --help does not advertise --ready flag:\n%s", string(out))
 	}
 }
