@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
 	"testing"
 	"time"
 
@@ -174,4 +176,112 @@ func TestDualListenerSecondaryBindFailureRollsBackPrimary(t *testing.T) {
 		t.Fatalf("expected primary listener %s to be closed on secondary bind failure, got rebind err: %v", primaryPortAddr, rebindErr)
 	}
 	_ = reboundLn.Close()
+}
+
+func TestNewHTTPServerIdleTimeoutAndKeepAliveHeader(t *testing.T) {
+	// Zero IdleTimeout with positive ReadTimeout must not silently collapse to ReadTimeout (30s).
+	cfgZeroIdle := config.Default().Server
+	cfgZeroIdle.ReadTimeout = config.Duration{Duration: 30 * time.Second}
+	cfgZeroIdle.IdleTimeout = config.Duration{Duration: 0}
+	srv := newHTTPServer("127.0.0.1:0", cfgZeroIdle, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	if srv.IdleTimeout != defaultServerIdleTimeout {
+		t.Fatalf("IdleTimeout = %v, want %v", srv.IdleTimeout, defaultServerIdleTimeout)
+	}
+
+	// Zero IdleTimeout and zero ReadTimeout stays disabled (0).
+	cfgAllZero := config.Default().Server
+	cfgAllZero.ReadTimeout = config.Duration{Duration: 0}
+	cfgAllZero.IdleTimeout = config.Duration{Duration: 0}
+	srvZero := newHTTPServer("127.0.0.1:0", cfgAllZero, http.NotFoundHandler())
+	if srvZero.IdleTimeout != 0 {
+		t.Fatalf("IdleTimeout = %v, want 0 when both IdleTimeout and ReadTimeout are 0", srvZero.IdleTimeout)
+	}
+
+	// HTTP/1.1 keep-alive response advertises Keep-Alive: timeout=110 (< 120s IdleTimeout).
+	req11 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+	rec11 := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec11, req11)
+	if got := rec11.Header().Get("Keep-Alive"); got != "timeout=110" {
+		t.Fatalf("HTTP/1.1 Keep-Alive header = %q, want %q", got, "timeout=110")
+	}
+
+	// Connection: close must omit Keep-Alive header.
+	reqClose := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+	reqClose.Header.Set("Connection", "close")
+	recClose := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recClose, reqClose)
+	if got := recClose.Header().Get("Keep-Alive"); got != "" {
+		t.Fatalf("Connection: close Keep-Alive header = %q, want empty", got)
+	}
+
+	// HTTP/2 must never emit hop-by-hop Keep-Alive header (RFC 9113).
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+	req2.ProtoMajor, req2.ProtoMinor, req2.Proto = 2, 0, "HTTP/2.0"
+	rec2 := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec2, req2)
+	if got := rec2.Header().Get("Keep-Alive"); got != "" {
+		t.Fatalf("HTTP/2 Keep-Alive header = %q, want empty", got)
+	}
+}
+
+func TestDualListenerIdleConnectionReuseAndRecovery(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	orch := NewShutdownOrchestrator(logger)
+	defer func() { _ = orch.Shutdown() }()
+
+	cfg := config.Default()
+	cfg.Server.ListenAddr = "127.0.0.1:0"
+	cfg.Server.IdleTimeout = config.Duration{Duration: 400 * time.Millisecond}
+
+	primaryAddr, _, _, err := startDualListeners(cfg, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), nil, orch)
+	if err != nil {
+		t.Fatalf("startDualListeners: %v", err)
+	}
+
+	tr := &http.Transport{
+		MaxIdleConns:        2,
+		MaxIdleConnsPerHost: 2,
+		IdleConnTimeout:     5 * time.Second,
+	}
+	defer tr.CloseIdleConnections()
+	client := &http.Client{Transport: tr, Timeout: 2 * time.Second}
+
+	doReq := func() (reused bool, keepAlive string) {
+		req, err := http.NewRequest(http.MethodGet, "http://"+primaryAddr+"/healthz", nil)
+		if err != nil {
+			t.Fatalf("NewRequest: %v", err)
+		}
+		trace := &httptrace.ClientTrace{
+			GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+		}
+		resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+		if err != nil {
+			t.Fatalf("client.Do: %v", err)
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		return reused, resp.Header.Get("Keep-Alive")
+	}
+
+	reused1, ka1 := doReq()
+	if reused1 {
+		t.Fatalf("first request unexpectedly reused a connection")
+	}
+	if ka1 == "" {
+		t.Fatalf("expected non-empty Keep-Alive header on HTTP/1.1 response")
+	}
+
+	// Short idle within IdleTimeout must reuse the pooled TCP connection cleanly.
+	time.Sleep(50 * time.Millisecond)
+	reused2, _ := doReq()
+	if !reused2 {
+		t.Fatalf("second request within IdleTimeout did not reuse pooled connection")
+	}
 }
