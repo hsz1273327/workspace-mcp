@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/netguard"
@@ -15,6 +16,28 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 )
+
+// defaultMCPStreamKeepAlive keeps SSE response streams active well below typical
+// 20s client/proxy first-byte deadlines so idle intermediaries do not stall calls.
+const defaultMCPStreamKeepAlive = 10 * time.Second
+
+func newStreamableMCPHandler(srv *sdkmcp.Server) http.Handler {
+	return newStreamableMCPHandlerWithKeepAlive(srv, defaultMCPStreamKeepAlive)
+}
+
+func newStreamableMCPHandlerWithKeepAlive(srv *sdkmcp.Server, keepAlive time.Duration) http.Handler {
+	return sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server {
+		return srv
+	}, &sdkmcp.StreamableHTTPOptions{
+		Stateless: true,
+		// Host allowlist enforcement is applied uniformly to all HTTP routes
+		// (including loopback-only enforcement when allowed_hosts is empty)
+		// by hostAllowlistMiddleware.
+		DisableLocalhostProtection:   true,
+		StreamKeepAlive:              keepAlive,
+		PropagateRequestCancellation: true,
+	})
+}
 
 type routeRegistrar func(pattern string, authCfg security.RouteAuthConfig, csrfProtected bool, handler http.Handler) error
 
@@ -165,15 +188,7 @@ func mountCoreHTTPRoutes(registerRoute routeRegistrar, deps Dependencies, authz 
 		return err
 	}
 
-	mcpHandler := sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server {
-		return srv
-	}, &sdkmcp.StreamableHTTPOptions{
-		Stateless: true,
-		// Host allowlist enforcement is applied uniformly to all HTTP routes
-		// (including loopback-only enforcement when allowed_hosts is empty)
-		// by hostAllowlistMiddleware below.
-		DisableLocalhostProtection: true,
-	})
+	mcpHandler := newStreamableMCPHandler(srv)
 	return registerRoute(mcpPath, security.RouteAuthConfig{Mode: security.AuthModeGlobal}, true, mcpHandler)
 }
 

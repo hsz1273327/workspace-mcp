@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
+	"net/http/httptrace"
 	"testing"
 	"time"
 
@@ -174,4 +176,215 @@ func TestDualListenerSecondaryBindFailureRollsBackPrimary(t *testing.T) {
 		t.Fatalf("expected primary listener %s to be closed on secondary bind failure, got rebind err: %v", primaryPortAddr, rebindErr)
 	}
 	_ = reboundLn.Close()
+}
+
+func TestNewHTTPServerIdleTimeoutAndKeepAliveHeader(t *testing.T) {
+	// Default config uses 120s IdleTimeout and advertises Keep-Alive: timeout=110.
+	cfgDefault := config.Default().Server
+	srv := newHTTPServer("127.0.0.1:0", cfgDefault, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	if srv.IdleTimeout != 120*time.Second {
+		t.Fatalf("default IdleTimeout = %v, want 120s", srv.IdleTimeout)
+	}
+
+	// Explicit IdleTimeout=0 preserves zero on http.Server (letting net/http fall back
+	// to ReadTimeout=30s) and advertises Keep-Alive: timeout=20 below that 30s cutoff.
+	cfgZeroIdle := config.Default().Server
+	cfgZeroIdle.ReadTimeout = config.Duration{Duration: 30 * time.Second}
+	cfgZeroIdle.IdleTimeout = config.Duration{Duration: 0}
+	srvZeroIdle := newHTTPServer("127.0.0.1:0", cfgZeroIdle, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	if srvZeroIdle.IdleTimeout != 0 {
+		t.Fatalf("explicit IdleTimeout=0 should remain 0, got %v", srvZeroIdle.IdleTimeout)
+	}
+	reqZeroIdle := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+	recZeroIdle := httptest.NewRecorder()
+	srvZeroIdle.Handler.ServeHTTP(recZeroIdle, reqZeroIdle)
+	if got := recZeroIdle.Header().Get("Keep-Alive"); got != "timeout=20" {
+		t.Fatalf("explicit IdleTimeout=0 with ReadTimeout=30s Keep-Alive = %q, want %q", got, "timeout=20")
+	}
+
+	// Zero IdleTimeout and zero ReadTimeout stays disabled (0).
+	cfgAllZero := config.Default().Server
+	cfgAllZero.ReadTimeout = config.Duration{Duration: 0}
+	cfgAllZero.IdleTimeout = config.Duration{Duration: 0}
+	srvZero := newHTTPServer("127.0.0.1:0", cfgAllZero, http.NotFoundHandler())
+	if srvZero.IdleTimeout != 0 {
+		t.Fatalf("IdleTimeout = %v, want 0 when both IdleTimeout and ReadTimeout are 0", srvZero.IdleTimeout)
+	}
+
+	// HTTP/1.1 keep-alive response advertises Keep-Alive: timeout=110 (< 120s IdleTimeout).
+	req11 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+	rec11 := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec11, req11)
+	if got := rec11.Header().Get("Keep-Alive"); got != "timeout=110" {
+		t.Fatalf("HTTP/1.1 Keep-Alive header = %q, want %q", got, "timeout=110")
+	}
+
+	// Connection: close (represented by r.Close in net/http) must omit Keep-Alive header.
+	reqClose := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+	reqClose.Header.Set("Connection", "close")
+	reqClose.Close = true
+	recClose := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(recClose, reqClose)
+	if got := recClose.Header().Get("Keep-Alive"); got != "" {
+		t.Fatalf("Connection: close Keep-Alive header = %q, want empty", got)
+	}
+
+	// HTTP/2 must never emit hop-by-hop Keep-Alive header (RFC 9113).
+	req2 := httptest.NewRequest(http.MethodGet, "http://127.0.0.1/healthz", nil)
+	req2.ProtoMajor, req2.ProtoMinor, req2.Proto = 2, 0, "HTTP/2.0"
+	rec2 := httptest.NewRecorder()
+	srv.Handler.ServeHTTP(rec2, req2)
+	if got := rec2.Header().Get("Keep-Alive"); got != "" {
+		t.Fatalf("HTTP/2 Keep-Alive header = %q, want empty", got)
+	}
+
+	// Boundary checks: advertised Keep-Alive must always stay strictly below IdleTimeout
+	// and omit the header when no whole-second safety margin exists.
+	cases := []struct {
+		idle time.Duration
+		want int
+	}{
+		{idle: 0, want: 0},
+		{idle: 400 * time.Millisecond, want: 0},
+		{idle: 999 * time.Millisecond, want: 0},
+		{idle: time.Second, want: 0},
+		{idle: 2 * time.Second, want: 1},
+		{idle: 15 * time.Second, want: 7},
+		{idle: 120 * time.Second, want: 110},
+		{idle: 180 * time.Second, want: 170},
+	}
+	for _, tc := range cases {
+		got := advertisedKeepAliveSeconds(tc.idle)
+		if got != tc.want {
+			t.Fatalf("advertisedKeepAliveSeconds(%v) = %d, want %d", tc.idle, got, tc.want)
+		}
+		if got > 0 && time.Duration(got)*time.Second >= tc.idle {
+			t.Fatalf("advertisedKeepAliveSeconds(%v) = %ds must be strictly < IdleTimeout", tc.idle, got)
+		}
+	}
+}
+
+func TestDualListenerIdleConnectionReuseAndRecovery(t *testing.T) {
+	t.Run("reuse_within_idle_timeout", func(t *testing.T) {
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		orch := NewShutdownOrchestrator(logger)
+		defer func() { _ = orch.Shutdown() }()
+
+		cfg := config.Default()
+		cfg.Server.ListenAddr = "127.0.0.1:0"
+		cfg.Server.IdleTimeout = config.Duration{Duration: 5 * time.Second}
+
+		primaryAddr, _, _, err := startDualListeners(cfg, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}), nil, orch)
+		if err != nil {
+			t.Fatalf("startDualListeners: %v", err)
+		}
+
+		tr := &http.Transport{
+			MaxIdleConns:        2,
+			MaxIdleConnsPerHost: 2,
+			IdleConnTimeout:     10 * time.Second,
+		}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Transport: tr, Timeout: 2 * time.Second}
+
+		doReq := func() (reused bool, keepAlive string) {
+			req, err := http.NewRequest(http.MethodGet, "http://"+primaryAddr+"/healthz", nil)
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			trace := &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+			}
+			resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+			if err != nil {
+				t.Fatalf("client.Do: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			return reused, resp.Header.Get("Keep-Alive")
+		}
+
+		reused1, ka1 := doReq()
+		if reused1 {
+			t.Fatalf("first request unexpectedly reused a connection")
+		}
+		if ka1 != "timeout=2" {
+			t.Fatalf("Keep-Alive = %q, want %q", ka1, "timeout=2")
+		}
+
+		time.Sleep(50 * time.Millisecond)
+		reused2, _ := doReq()
+		if !reused2 {
+			t.Fatalf("second request within IdleTimeout did not reuse pooled connection")
+		}
+	})
+
+	t.Run("expiry_recovers_with_fresh_connection", func(t *testing.T) {
+		logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+		orch := NewShutdownOrchestrator(logger)
+		defer func() { _ = orch.Shutdown() }()
+
+		cfg := config.Default()
+		cfg.Server.ListenAddr = "127.0.0.1:0"
+		cfg.Server.IdleTimeout = config.Duration{Duration: 150 * time.Millisecond}
+
+		primaryAddr, _, _, err := startDualListeners(cfg, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}), nil, orch)
+		if err != nil {
+			t.Fatalf("startDualListeners: %v", err)
+		}
+
+		tr := &http.Transport{
+			MaxIdleConns:        2,
+			MaxIdleConnsPerHost: 2,
+			IdleConnTimeout:     5 * time.Second,
+		}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Transport: tr, Timeout: 2 * time.Second}
+
+		doReq := func() (reused bool, keepAlive string) {
+			req, err := http.NewRequest(http.MethodGet, "http://"+primaryAddr+"/healthz", nil)
+			if err != nil {
+				t.Fatalf("NewRequest: %v", err)
+			}
+			trace := &httptrace.ClientTrace{
+				GotConn: func(info httptrace.GotConnInfo) { reused = info.Reused },
+			}
+			resp, err := client.Do(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
+			if err != nil {
+				t.Fatalf("client.Do: %v", err)
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				t.Fatalf("status = %d, want 200", resp.StatusCode)
+			}
+			return reused, resp.Header.Get("Keep-Alive")
+		}
+
+		reused1, ka1 := doReq()
+		if reused1 {
+			t.Fatalf("first request unexpectedly reused a connection")
+		}
+		if ka1 != "" {
+			t.Fatalf("sub-second IdleTimeout should omit Keep-Alive header, got %q", ka1)
+		}
+
+		// Wait past server IdleTimeout so the server closes the idle socket; the client must recover on a fresh socket.
+		time.Sleep(350 * time.Millisecond)
+		reused2, _ := doReq()
+		if reused2 {
+			t.Fatalf("request after server IdleTimeout expiry unexpectedly reused closed connection")
+		}
+	})
 }

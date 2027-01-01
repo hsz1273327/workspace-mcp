@@ -70,12 +70,7 @@ func buildInternalHTTPHandler(deps Dependencies, srv *sdkmcp.Server) (http.Handl
 		return nil, err
 	}
 
-	mcpHandler := sdkmcp.NewStreamableHTTPHandler(func(_ *http.Request) *sdkmcp.Server {
-		return srv
-	}, &sdkmcp.StreamableHTTPOptions{
-		Stateless:                  true,
-		DisableLocalhostProtection: true,
-	})
+	mcpHandler := newStreamableMCPHandler(srv)
 	if err := registerRoute(mcpPath, security.RouteAuthConfig{Mode: security.AuthModeGlobal}, true, mcpHandler); err != nil {
 		return nil, err
 	}
