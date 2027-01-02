@@ -71,18 +71,20 @@
 
 ### 结构化错误码与审计分类（`errcode` → `error_kind`）
 
-`internal/errcode` 定义稳定错误码集合（`errcode.All()`），`internal/mcp/audit_error.go` 仅基于结构化 `errcode.Code` 与显式类型哨兵将其映射为 10 类低基数审计枚举 `error_kind`（严禁对 `err.Error()` 或命令 stderr 做正则/子串分类），并保持 `error_summary` 为严格静态模板（`errcode:<code>`），杜绝原始 stderr、凭据或 diff 泄漏：
+`internal/errcode` 定义全部 20 个稳定错误码（`errcode.All()`），`internal/mcp/audit_error.go` 仅基于结构化 `errcode.Code` 与显式类型哨兵将其映射为 10 类低基数审计枚举 `error_kind`（严禁对 `err.Error()` 或命令 stderr 做正则/子串分类）。`error_summary` 始终为白名单静态字面量：由 `errcode.Error` 触发的失败统一输出 `errcode:<code>`，由 RBAC 或类型哨兵触发的失败输出固定短语（如 `access denied by RBAC policy`、`blocked by workspace path policy`、`target file or directory not found`、`tool execution failed`），杜绝原始 stderr、凭据或 diff 泄漏：
 
-| `errcode.Code` | 映射 `error_kind` | 适用生产者边界 |
-| --- | --- | --- |
-| `invalid_params` | `invalid_input` | `forge_workflow`、`git_workflow`、`review_code`、`run_bash`、`sideload` 等工具的参数缺失、非法值或非法分支/引用/路径校验失败 |
-| `policy_blocked` | `policy_blocked` | `forge_workflow` PR/检查点/发布门禁；`git_workflow` commit 策略/分支隔离/禁令（`rebase`、`push --force`、`reset --hard`、`.git` 路径）；`run_bash` 禁用 CLI 守卫；跨仓库远端或 Host 校验拒绝 |
-| `upstream_error` | `upstream_error` | 上游 `gh`/`tea` CLI 非零退出或非法/截断 JSON；`git ls-remote` 上游失败；`sideload.mcp_servers` 远端工具返回 `isError=true` |
-| `upstream_unreachable` | `upstream_error` | 侧载远端 MCP 或自定义 HTTP API 网络不可达或连接失败 |
-| `repo_busy` / `queue_full` / `server_shutting_down` | `conflict_busy` | 仓库写锁/活跃任务冲突、同步/后台并发队列已满或服务正在优雅停机 |
-| `exec_timeout` / `upstream_timeout` | `timeout` | 本地受控 CLI/命令/锁等待超时或侧载上游调用超时 |
-| `isolation_unavailable` / `redirect_blocked` | `policy_blocked` | 必需的 Landlock 或 DevContainer 隔离运行时不可用（fail-closed）或出站重定向/来源被安全门控拦截 |
-| `exec_failed` | `internal_error` | 本地子进程启动或控制面执行异常 |
+| 映射 `error_kind` | 对应 `errcode.Code`（`errcode.All()` 全集） | 对应类型哨兵 / RBAC 路径 | 适用生产者边界 |
+| --- | --- | --- | --- |
+| `invalid_input` | `invalid_params`、`invalid_artifact` | `security.ErrPathInvalidInput`、`workspace.ErrPatchInvalidInput`、`*syntax.Error`、`syscall.ENOTDIR`、`edit_file` + `workspace.ErrPatchParse` | `forge_workflow`、`git_workflow`、`review_code`、`run_bash`、`sideload`、产物发布等参数/正则/路径校验失败 |
+| `policy_blocked` | `policy_blocked`、`isolation_unavailable`、`redirect_blocked` | `security.ErrPathPolicyBlocked`、`workspace.ErrPatchPolicyBlocked` | PR/检查点/发布/commit 门禁、禁用 Git/CLI 操作（`rebase`、`push --force`、`.git` 路径、`gh`/`tea`）、必需隔离不可用（fail-closed）或出站重定向/路径策略拦截 |
+| `upstream_error` | `upstream_error`、`upstream_unreachable`、`response_too_large`、`unsupported_content_encoding`、`upstream_decompression_failed` | — | `gh`/`tea` CLI 非零退出或非法/截断 JSON、`git ls-remote` 上游失败、`sideload.mcp_servers` 远端工具 `isError=true`、侧载 HTTP/MCP 网络不可达或响应超限/解压失败 |
+| `conflict_busy` | `repo_busy`、`queue_full`、`publish_conflict`、`server_shutting_down`、`task_killed` | — | 仓库写锁/活跃任务冲突、并发队列已满、产物发布冲突、服务优雅停机或任务被终止（`task_killed` 预留） |
+| `timeout` | `exec_timeout`、`upstream_timeout`、`queue_timeout` | `context.DeadlineExceeded` | 本地受控 CLI/命令/锁等待超时、侧载上游调用超时或队列等待超时（`queue_timeout` 预留） |
+| `internal_error` | `exec_failed`、`missing_secret_env` | `os.ErrPermission`、`exec.ErrNotFound` 及未分类兜底 | 本地子进程启动/控制面执行异常、缺失必需密钥环境变量、宿主机 CLI 缺失或 OS 权限失败 |
+| `authz_denied` | — | RBAC 拒绝（`auditStatusDenied` / `errAccessDenied`） | 多客户端 OAuth RBAC 策略拒绝访问或越权调用写工具 |
+| `not_found` | — | `os.ErrNotExist` | 目标文件或目录不存在 |
+| `patch_parse_error` | — | `apply_patch` + `workspace.ErrPatchParse` | `apply_patch` 补丁格式非法 |
+| `patch_context_mismatch` | — | `workspace.ErrPatchContextMismatch` | `apply_patch` / `edit_file` 目标上下文不匹配 |
 
 ### Breaking Changes 迁移映射（`v0.4.5` → `v0.5.0`）
 

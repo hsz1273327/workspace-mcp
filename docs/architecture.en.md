@@ -71,18 +71,20 @@ Unconfigured optional tools are **omitted from MCP `tools/list`** with zero cont
 
 ### Structured Error Codes and Audit Classification (`errcode` → `error_kind`)
 
-`internal/errcode` defines the stable error code set (`errcode.All()`), and `internal/mcp/audit_error.go` classifies failures strictly via typed `errcode.Code` values and explicit sentinel errors into the 10 low-cardinality `error_kind` audit buckets (never regex/substring matching on `err.Error()` or stderr), keeping `error_summary` strictly static (`errcode:<code>`) so raw stderr, tokens, or diffs never leak:
+`internal/errcode` defines all 20 stable error codes (`errcode.All()`), and `internal/mcp/audit_error.go` classifies failures strictly via typed `errcode.Code` values and explicit sentinel errors into the 10 low-cardinality `error_kind` audit buckets (never regex/substring matching on `err.Error()` or stderr). `error_summary` is always an allowlisted static literal—`errcode:<code>` for `errcode.Error`-derived failures and fixed phrases for RBAC/sentinel-derived buckets (such as `access denied by RBAC policy`, `blocked by workspace path policy`, `target file or directory not found`, and `tool execution failed`)—so raw stderr, tokens, or diffs never leak:
 
-| `errcode.Code` | Mapped `error_kind` | Producer Boundary |
-| --- | --- | --- |
-| `invalid_params` | `invalid_input` | Missing/invalid arguments, refs, branches, or paths across `forge_workflow`, `git_workflow`, `review_code`, `run_bash`, and `sideload` tools |
-| `policy_blocked` | `policy_blocked` | `forge_workflow` PR/checkpoint/release gates; `git_workflow` commit policy, branch isolation, and banned operations (`rebase`, `push --force`, `reset --hard`, `.git` paths); `run_bash` forbidden CLI guards; cross-repo remote or host mismatch blocks |
-| `upstream_error` | `upstream_error` | Non-zero exit or malformed/truncated JSON from `gh`/`tea` CLI; upstream `git ls-remote` failures; `sideload.mcp_servers` remote tool calls returning `isError=true` |
-| `upstream_unreachable` | `upstream_error` | Unreachable or connection-refused sideload remote MCP or custom HTTP API targets |
-| `repo_busy` / `queue_full` / `server_shutting_down` | `conflict_busy` | Per-repository write-lock / active-task conflicts, full sync/background task queues, or graceful server shutdown |
-| `exec_timeout` / `upstream_timeout` | `timeout` | Local controlled CLI/command/lock-wait timeouts or sideload upstream call timeouts |
-| `isolation_unavailable` / `redirect_blocked` | `policy_blocked` | Required Landlock or DevContainer isolation runtime unavailable (fail-closed) or outbound redirect/origin policy blocks |
-| `exec_failed` | `internal_error` | Local subprocess startup or control-plane execution errors |
+| Mapped `error_kind` | Matching `errcode.Code` (full `errcode.All()` set) | Matching Sentinel / RBAC Paths | Producer Boundary |
+| --- | --- | --- | --- |
+| `invalid_input` | `invalid_params`, `invalid_artifact` | `security.ErrPathInvalidInput`, `workspace.ErrPatchInvalidInput`, `*syntax.Error`, `syscall.ENOTDIR`, `edit_file` + `workspace.ErrPatchParse` | Missing/invalid arguments, regexes, refs, branches, paths, or artifacts across `forge_workflow`, `git_workflow`, `review_code`, `run_bash`, `sideload`, and publish tools |
+| `policy_blocked` | `policy_blocked`, `isolation_unavailable`, `redirect_blocked` | `security.ErrPathPolicyBlocked`, `workspace.ErrPatchPolicyBlocked` | PR/checkpoint/release/commit gates, banned Git/CLI operations (`rebase`, `push --force`, `.git` paths, `gh`/`tea`), unavailable required isolation (fail-closed), or outbound redirect/path policy blocks |
+| `upstream_error` | `upstream_error`, `upstream_unreachable`, `response_too_large`, `unsupported_content_encoding`, `upstream_decompression_failed` | — | Non-zero exit or malformed/truncated JSON from `gh`/`tea` CLI, upstream `git ls-remote` failures, `sideload.mcp_servers` remote tools returning `isError=true`, or unreachable/oversized/malformed sideload HTTP/MCP responses |
+| `conflict_busy` | `repo_busy`, `queue_full`, `publish_conflict`, `server_shutting_down`, `task_killed` | — | Per-repository write-lock/active-task conflicts, full task queues, artifact publish conflicts, graceful shutdown, or terminated tasks (`task_killed` reserved) |
+| `timeout` | `exec_timeout`, `upstream_timeout`, `queue_timeout` | `context.DeadlineExceeded` | Local controlled CLI/command/lock-wait timeouts, sideload upstream timeouts, or queue wait timeouts (`queue_timeout` reserved) |
+| `internal_error` | `exec_failed`, `missing_secret_env` | `os.ErrPermission`, `exec.ErrNotFound`, unclassified fallback | Local subprocess startup/control-plane execution errors, missing required secret env vars, missing host CLI binaries, or OS permission failures |
+| `authz_denied` | — | RBAC denial (`auditStatusDenied` / `errAccessDenied`) | Multi-client OAuth RBAC policy denial or unauthorized write tool invocation |
+| `not_found` | — | `os.ErrNotExist` | Target file or directory not found |
+| `patch_parse_error` | — | `apply_patch` + `workspace.ErrPatchParse` | Malformed unified diff passed to `apply_patch` |
+| `patch_context_mismatch` | — | `workspace.ErrPatchContextMismatch` | Hunk or target text context mismatch in `apply_patch` / `edit_file` |
 
 ### Breaking Changes Migration Mapping (`v0.4.5` → `v0.5.0`)
 
