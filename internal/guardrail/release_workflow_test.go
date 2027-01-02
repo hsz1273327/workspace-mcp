@@ -2,9 +2,13 @@ package guardrail
 
 import (
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -17,7 +21,15 @@ type ghWorkflow struct {
 			Types []string `yaml:"types"`
 		} `yaml:"release"`
 	} `yaml:"on"`
-	Jobs map[string]struct {
+	Permissions map[string]string `yaml:"permissions"`
+	Jobs        map[string]struct {
+		If          string            `yaml:"if"`
+		Needs       any               `yaml:"needs"`
+		Permissions map[string]string `yaml:"permissions"`
+		Concurrency struct {
+			Group            string `yaml:"group"`
+			CancelInProgress bool   `yaml:"cancel-in-progress"`
+		} `yaml:"concurrency"`
 		Steps []struct {
 			Name string            `yaml:"name"`
 			Uses string            `yaml:"uses"`
@@ -92,6 +104,177 @@ func TestReleaseWorkflowsStructureAndBashSyntax(t *testing.T) {
 	gotTypes := strings.Join(dockerWF.On.Release.Types, ",")
 	if gotTypes != "published,released" {
 		t.Fatalf("docker-release.yaml on.release.types = %q, want %q", gotTypes, "published,released")
+	}
+}
+
+type actionsExprEnv struct {
+	action       string
+	dockerResult string
+	prerelease   bool
+	cancelled    bool
+}
+
+// evalActionsBoolExpr evaluates a GitHub Actions boolean `if:` expression by
+// substituting known context references with Go literals and parsing via stdlib go/parser.
+func evalActionsBoolExpr(t *testing.T, raw string, env actionsExprEnv) bool {
+	t.Helper()
+	expr := strings.TrimSpace(raw)
+	expr = strings.TrimPrefix(expr, "${{")
+	expr = strings.TrimSuffix(expr, "}}")
+	expr = strings.Join(strings.Fields(expr), " ")
+
+	repl := strings.NewReplacer(
+		"cancelled()", strconv.FormatBool(env.cancelled),
+		"github.event.release.prerelease", strconv.FormatBool(env.prerelease),
+		"github.event.action", strconv.Quote(env.action),
+		"needs.docker.result", strconv.Quote(env.dockerResult),
+		"'published'", `"published"`,
+		"'released'", `"released"`,
+		"'success'", `"success"`,
+		"'skipped'", `"skipped"`,
+	)
+	goExpr := repl.Replace(expr)
+	node, err := parser.ParseExpr(goExpr)
+	if err != nil {
+		t.Fatalf("parse workflow if expression %q (as %q): %v", raw, goExpr, err)
+	}
+
+	var eval func(ast.Expr) any
+	eval = func(e ast.Expr) any {
+		switch v := e.(type) {
+		case *ast.ParenExpr:
+			return eval(v.X)
+		case *ast.Ident:
+			if v.Name == "true" {
+				return true
+			}
+			if v.Name == "false" {
+				return false
+			}
+			t.Fatalf("unexpected identifier %q in expression %q", v.Name, goExpr)
+		case *ast.BasicLit:
+			if v.Kind == token.STRING {
+				s, err := strconv.Unquote(v.Value)
+				if err != nil {
+					t.Fatalf("unquote %q: %v", v.Value, err)
+				}
+				return s
+			}
+			t.Fatalf("unexpected literal %q in expression %q", v.Value, goExpr)
+		case *ast.UnaryExpr:
+			if v.Op == token.NOT {
+				return !eval(v.X).(bool)
+			}
+			t.Fatalf("unexpected unary op %v", v.Op)
+		case *ast.BinaryExpr:
+			switch v.Op {
+			case token.LAND:
+				return eval(v.X).(bool) && eval(v.Y).(bool)
+			case token.LOR:
+				return eval(v.X).(bool) || eval(v.Y).(bool)
+			case token.EQL:
+				return eval(v.X) == eval(v.Y)
+			case token.NEQ:
+				return eval(v.X) != eval(v.Y)
+			default:
+				t.Fatalf("unexpected binary op %v", v.Op)
+			}
+		default:
+			t.Fatalf("unexpected AST node %T in %q", e, goExpr)
+		}
+		return false
+	}
+	return eval(node).(bool)
+}
+
+func TestDockerReleaseJobGatesAndPermissions(t *testing.T) {
+	wf := loadWorkflow(t, ".github/workflows/docker-release.yaml")
+
+	if len(wf.Permissions) != 1 || wf.Permissions["contents"] != "read" {
+		t.Fatalf("top-level permissions = %v, want {contents: read}", wf.Permissions)
+	}
+
+	dockerJob, ok := wf.Jobs["docker"]
+	if !ok {
+		t.Fatal("missing docker job")
+	}
+	wantDockerPerms := map[string]string{
+		"contents":     "read",
+		"packages":     "write",
+		"id-token":     "write",
+		"attestations": "write",
+	}
+	if len(dockerJob.Permissions) != len(wantDockerPerms) {
+		t.Fatalf("docker permissions = %v, want %v", dockerJob.Permissions, wantDockerPerms)
+	}
+	for k, want := range wantDockerPerms {
+		if got := dockerJob.Permissions[k]; got != want {
+			t.Fatalf("docker permission %q = %q, want %q", k, got, want)
+		}
+	}
+	if dockerJob.Concurrency.Group == "" || dockerJob.Concurrency.CancelInProgress {
+		t.Fatalf("docker concurrency = %+v, want non-empty group with cancel-in-progress=false", dockerJob.Concurrency)
+	}
+
+	for _, tc := range []struct {
+		action    string
+		wantAllow bool
+	}{
+		{action: "published", wantAllow: true},
+		{action: "released", wantAllow: false},
+		{action: "edited", wantAllow: false},
+	} {
+		if got := evalActionsBoolExpr(t, dockerJob.If, actionsExprEnv{action: tc.action}); got != tc.wantAllow {
+			t.Fatalf("docker.if(action=%s) = %v, want %v", tc.action, got, tc.wantAllow)
+		}
+	}
+
+	promoteJob, ok := wf.Jobs["promote-latest"]
+	if !ok {
+		t.Fatal("missing promote-latest job")
+	}
+	if fmt.Sprint(promoteJob.Needs) != "docker" {
+		t.Fatalf("promote-latest needs = %v, want docker", promoteJob.Needs)
+	}
+	wantPromotePerms := map[string]string{
+		"contents":     "read",
+		"packages":     "write",
+		"attestations": "read",
+	}
+	if len(promoteJob.Permissions) != len(wantPromotePerms) {
+		t.Fatalf("promote-latest permissions = %v, want %v", promoteJob.Permissions, wantPromotePerms)
+	}
+	for k, want := range wantPromotePerms {
+		if got := promoteJob.Permissions[k]; got != want {
+			t.Fatalf("promote-latest permission %q = %q, want %q", k, got, want)
+		}
+	}
+	if promoteJob.Concurrency.Group != "docker-release-latest" || promoteJob.Concurrency.CancelInProgress {
+		t.Fatalf("promote-latest concurrency = %+v, want group=docker-release-latest cancel-in-progress=false", promoteJob.Concurrency)
+	}
+
+	matrix := []struct {
+		name      string
+		env       actionsExprEnv
+		wantAllow bool
+	}{
+		{name: "allow_published_docker_success", env: actionsExprEnv{action: "published", dockerResult: "success"}, wantAllow: true},
+		{name: "allow_released_docker_skipped", env: actionsExprEnv{action: "released", dockerResult: "skipped"}, wantAllow: true},
+		{name: "deny_published_docker_failure", env: actionsExprEnv{action: "published", dockerResult: "failure"}, wantAllow: false},
+		{name: "deny_published_docker_skipped", env: actionsExprEnv{action: "published", dockerResult: "skipped"}, wantAllow: false},
+		{name: "deny_released_docker_failure", env: actionsExprEnv{action: "released", dockerResult: "failure"}, wantAllow: false},
+		{name: "deny_released_docker_success", env: actionsExprEnv{action: "released", dockerResult: "success"}, wantAllow: false},
+		{name: "deny_published_prerelease", env: actionsExprEnv{action: "published", dockerResult: "success", prerelease: true}, wantAllow: false},
+		{name: "deny_released_prerelease", env: actionsExprEnv{action: "released", dockerResult: "skipped", prerelease: true}, wantAllow: false},
+		{name: "deny_cancelled", env: actionsExprEnv{action: "published", dockerResult: "success", cancelled: true}, wantAllow: false},
+		{name: "deny_unrelated_action", env: actionsExprEnv{action: "edited", dockerResult: "skipped"}, wantAllow: false},
+	}
+	for _, tc := range matrix {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := evalActionsBoolExpr(t, promoteJob.If, tc.env); got != tc.wantAllow {
+				t.Fatalf("promote-latest.if(%+v) = %v, want %v", tc.env, got, tc.wantAllow)
+			}
+		})
 	}
 }
 
@@ -267,13 +450,39 @@ fi
 if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ] && [ "$3" = "create" ]; then
   shift 3
   target=""
+  annotation=""
+  src=""
   while [ $# -gt 0 ]; do
     case "$1" in
       -t) target="$2"; shift 2 ;;
-      --annotation) shift 2 ;;
-      *) shift ;;
+      --annotation) annotation="$2"; shift 2 ;;
+      *)
+        if [ -n "$src" ]; then
+          echo "unexpected extra source argument: $1" >&2
+          exit 1
+        fi
+        src="$1"
+        shift
+        ;;
     esac
   done
+  if [[ ! "$target" =~ ^.+:latest$ ]]; then
+    echo "invalid imagetools create target: ${target}" >&2
+    exit 1
+  fi
+  if [[ ! "$src" =~ ^.+@sha256:[0-9a-f]{64}$ ]]; then
+    echo "mutable or non-digest source rejected: ${src}" >&2
+    exit 1
+  fi
+  if [ "$annotation" != "index:org.opencontainers.image.revision=${EXPECTED_COMMIT_OID}" ]; then
+    echo "missing or mismatched revision annotation: ${annotation}" >&2
+    exit 1
+  fi
+  want_repo="${target%:latest}"
+  if [[ "$src" != "${want_repo}@sha256:"* ]]; then
+    echo "source repo does not match target repo: src=${src} target=${target}" >&2
+    exit 1
+  fi
   key="${target%:*}"
   key="${key//\//_}"
   touch "${STUB_STATE}/promoted_${key}"
@@ -298,14 +507,23 @@ if [ "$1" = "attestation" ] && [ "$2" = "verify" ]; then
     echo "attestation verification failed" >&2
     exit 1
   fi
-  if [[ "$*" != *"--source-digest ${EXPECTED_COMMIT_OID}"* ]]; then
-    echo "missing --source-digest flag" >&2
+  subject="${3:-}"
+  want_subject="oci://${GHCR_REPO}@${STUB_GHCR_DIGEST}"
+  if [ "$subject" != "$want_subject" ]; then
+    echo "unexpected attestation subject: got=${subject} want=${want_subject}" >&2
     exit 1
   fi
-  if [[ "$*" != *"--deny-self-hosted-runners"* ]]; then
-    echo "missing --deny-self-hosted-runners flag" >&2
-    exit 1
-  fi
+  for required in \
+    "--repo ${REPO}" \
+    "--signer-workflow ${REPO}/.github/workflows/docker-release.yaml" \
+    "--source-ref refs/tags/${TAG}" \
+    "--source-digest ${EXPECTED_COMMIT_OID}" \
+    "--deny-self-hosted-runners"; do
+    if [[ "$*" != *"${required}"* ]]; then
+      echo "missing required attestation flag: ${required}" >&2
+      exit 1
+    fi
+  done
   exit 0
 fi
 exit 1
@@ -470,6 +688,72 @@ func TestPromoteLatestGateAllowAndDeny(t *testing.T) {
 			gotCreate := strings.Contains(string(calls), "docker buildx imagetools create")
 			if gotCreate != tc.wantCreateCall {
 				t.Fatalf("imagetools create called=%v, want %v\ncalls:\n%s\nout:\n%s", gotCreate, tc.wantCreateCall, calls, out)
+			}
+			if tc.wantCreateCall {
+				wantDigestArg := "ghcr.io/hsz1273327/workspace-mcp@" + validDigest
+				wantAnnotArg := "--annotation index:org.opencontainers.image.revision=" + commitOID
+				if !strings.Contains(string(calls), wantDigestArg) || !strings.Contains(string(calls), wantAnnotArg) {
+					t.Fatalf("imagetools create missing immutable digest or revision annotation\ncalls:\n%s", calls)
+				}
+			}
+		})
+	}
+}
+
+func TestPromoteStubsRejectMutableTagAndMissingAttestationFlags(t *testing.T) {
+	const (
+		validDigest = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		commitOID   = "1111111111111111111111111111111111111111"
+	)
+	binDir, stateDir := writePromoteStubs(t)
+	baseEnv := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"STUB_STATE=" + stateDir,
+		"REPO=hsz1273327/workspace-mcp",
+		"TAG=v0.6.2",
+		"EXPECTED_COMMIT_OID=" + commitOID,
+		"GHCR_REPO=ghcr.io/hsz1273327/workspace-mcp",
+		"STUB_GHCR_DIGEST=" + validDigest,
+	}
+
+	cases := []struct {
+		name string
+		bin  string
+		args []string
+	}{
+		{
+			name: "deny_mutable_tag_source",
+			bin:  "docker",
+			args: []string{"buildx", "imagetools", "create", "--annotation", "index:org.opencontainers.image.revision=" + commitOID, "-t", "ghcr.io/hsz1273327/workspace-mcp:latest", "ghcr.io/hsz1273327/workspace-mcp:v0.6.2"},
+		},
+		{
+			name: "deny_missing_revision_annotation",
+			bin:  "docker",
+			args: []string{"buildx", "imagetools", "create", "-t", "ghcr.io/hsz1273327/workspace-mcp:latest", "ghcr.io/hsz1273327/workspace-mcp@" + validDigest},
+		},
+		{
+			name: "deny_wrong_attestation_subject",
+			bin:  "gh",
+			args: []string{"attestation", "verify", "oci://ghcr.io/hsz1273327/workspace-mcp:v0.6.2", "--repo", "hsz1273327/workspace-mcp", "--signer-workflow", "hsz1273327/workspace-mcp/.github/workflows/docker-release.yaml", "--source-ref", "refs/tags/v0.6.2", "--source-digest", commitOID, "--deny-self-hosted-runners"},
+		},
+		{
+			name: "deny_missing_source_ref_flag",
+			bin:  "gh",
+			args: []string{"attestation", "verify", "oci://ghcr.io/hsz1273327/workspace-mcp@" + validDigest, "--repo", "hsz1273327/workspace-mcp", "--signer-workflow", "hsz1273327/workspace-mcp/.github/workflows/docker-release.yaml", "--source-digest", commitOID, "--deny-self-hosted-runners"},
+		},
+		{
+			name: "deny_missing_signer_workflow_flag",
+			bin:  "gh",
+			args: []string{"attestation", "verify", "oci://ghcr.io/hsz1273327/workspace-mcp@" + validDigest, "--repo", "hsz1273327/workspace-mcp", "--source-ref", "refs/tags/v0.6.2", "--source-digest", commitOID, "--deny-self-hosted-runners"},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command(filepath.Join(binDir, tc.bin), tc.args...)
+			cmd.Env = baseEnv
+			if out, err := cmd.CombinedOutput(); err == nil {
+				t.Fatalf("expected stub to reject %v, got success:\n%s", tc.args, out)
 			}
 		})
 	}

@@ -30,6 +30,8 @@ jobs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
+        # Per GitHub Actions release event docs, GITHUB_SHA is the last commit
+        # in the tagged release (and GITHUB_REF is refs/tags/<tag_name>).
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
@@ -163,6 +165,8 @@ jobs:
       cancel-in-progress: false
     steps:
       - name: Checkout
+        # Per GitHub Actions release event docs, GITHUB_SHA is the last commit
+        # in the tagged release (and GITHUB_REF is refs/tags/<tag_name>).
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
