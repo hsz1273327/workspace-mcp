@@ -2,7 +2,10 @@ name: Release Multi-Arch Docker Image
 
 on:
   release:
-    types: [published]
+    # Why: Subscribe to both published and released so promoting a prerelease to
+    # stable triggers :latest promotion without rebuilding or overwriting the
+    # already-published immutable :TAG image.
+    types: [published, released]
 
 # Why: Key workflow-level concurrency by release tag so concurrent releases never
 # cancel queued immutable version builds, while :latest promotion is serialized in
@@ -18,10 +21,33 @@ permissions:
 jobs:
   docker:
     name: Build & Push (linux/amd64, linux/arm64)
+    if: ${{ github.event.action == 'published' }}
     runs-on: ubuntu-latest
+    outputs:
+      digest: ${{ steps.build.outputs.digest }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Verify Checkout Matches Release Tag
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$TAG" == *..* ]] || [[ "$TAG" == */ ]] || [[ "$TAG" == *//* ]]; then
+            echo "Invalid release tag name: ${TAG}" >&2
+            exit 1
+          fi
+          git fetch --no-tags --force --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          HEAD_OID="$(git rev-parse --verify HEAD^{commit})"
+          TAG_OID="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          if [ "$HEAD_OID" != "$TAG_OID" ]; then
+            echo "Checkout HEAD (${HEAD_OID}) does not match refs/tags/${TAG}^{commit} (${TAG_OID})" >&2
+            exit 1
+          fi
+          echo "Verified HEAD == refs/tags/${TAG}^{commit} (${HEAD_OID})"
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3
@@ -44,6 +70,7 @@ jobs:
           DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOK: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
+          set -euo pipefail
           REPO_LOWER="$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
           TAGS="ghcr.io/${REPO_LOWER}:${TAG}"
           if [ -n "$DOCKERHUB_USER" ] && [ -n "$DOCKERHUB_TOK" ]; then
@@ -63,6 +90,7 @@ jobs:
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
       - name: Build and Push
+        id: build
         uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
         with:
           context: .
@@ -74,10 +102,31 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Verify Published Manifest Digest
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "Build did not produce a valid immutable manifest digest: ${DIGEST}" >&2
+            exit 1
+          fi
+          echo "Published immutable manifest digest: ${DIGEST}"
+
   promote-latest:
     name: Promote :latest Tag
     needs: docker
-    if: ${{ github.event.release.prerelease != true }}
+    # Why: Run on published only after docker succeeds, and on released (prerelease
+    # promoted to stable) when docker is intentionally skipped so :TAG is never rebuilt.
+    if: >-
+      ${{
+        !cancelled() &&
+        github.event.release.prerelease != true &&
+        (
+          (github.event.action == 'published' && needs.docker.result == 'success') ||
+          (github.event.action == 'released' && needs.docker.result == 'skipped')
+        )
+      }}
     runs-on: ubuntu-latest
     # Why: Serialize :latest tag updates and verify against the GitHub Releases API
     # that this tag is still the newest stable release before promoting :latest,
@@ -95,6 +144,11 @@ jobs:
           DOCKERHUB_USER: ${{ secrets.DOCKERHUB_USERNAME }}
           DOCKERHUB_TOK: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
+          set -euo pipefail
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$TAG" == *..* ]] || [[ "$TAG" == */ ]] || [[ "$TAG" == *//* ]]; then
+            echo "Invalid release tag name: ${TAG}" >&2
+            exit 1
+          fi
           LATEST_TAG="$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name')"
           echo "Current latest stable release: ${LATEST_TAG}, this release: ${TAG}"
           if [ "$LATEST_TAG" = "$TAG" ]; then
@@ -131,15 +185,43 @@ jobs:
           username: ${{ secrets.DOCKERHUB_USERNAME }}
           password: ${{ secrets.DOCKERHUB_TOKEN }}
 
-      - name: Retag Multi-Arch Manifest as :latest
+      - name: Resolve & Promote Immutable Digest as :latest
         if: steps.latest_check.outputs.should_promote == 'true'
         env:
+          ACTION: ${{ github.event.action }}
           TAG: ${{ github.event.release.tag_name }}
+          EXPECTED_DIGEST: ${{ needs.docker.outputs.digest }}
           GHCR_REPO: ${{ steps.latest_check.outputs.ghcr_repo }}
           HAS_DOCKERHUB: ${{ steps.latest_check.outputs.has_dockerhub }}
           DOCKERHUB_REPO: ${{ steps.latest_check.outputs.dockerhub_repo }}
         run: |
-          docker buildx imagetools create -t "${GHCR_REPO}:latest" "${GHCR_REPO}:${TAG}"
+          set -euo pipefail
+          if [ "$ACTION" = "published" ]; then
+            if [[ ! "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Missing or invalid immutable digest from docker job: ${EXPECTED_DIGEST}" >&2
+              exit 1
+            fi
+          fi
+
+          resolve_and_promote_digest() {
+            local repo="$1"
+            local tag="$2"
+            local expected="$3"
+            local digest
+            digest="$(docker buildx imagetools inspect "${repo}:${tag}" --format '{{.Manifest.Digest}}')"
+            if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Failed to resolve valid immutable manifest digest for ${repo}:${tag}: ${digest}" >&2
+              exit 1
+            fi
+            if [ -n "$expected" ] && [ "$digest" != "$expected" ]; then
+              echo "Resolved digest for ${repo}:${tag} (${digest}) does not match built digest (${expected})" >&2
+              exit 1
+            fi
+            echo "Promoting ${repo}@${digest} -> ${repo}:latest"
+            docker buildx imagetools create -t "${repo}:latest" "${repo}@${digest}"
+          }
+
+          resolve_and_promote_digest "${GHCR_REPO}" "${TAG}" "${EXPECTED_DIGEST}"
           if [ "$HAS_DOCKERHUB" = "true" ]; then
-            docker buildx imagetools create -t "${DOCKERHUB_REPO}:latest" "${DOCKERHUB_REPO}:${TAG}"
+            resolve_and_promote_digest "${DOCKERHUB_REPO}" "${TAG}" "${EXPECTED_DIGEST}"
           fi
