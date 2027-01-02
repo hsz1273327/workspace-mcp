@@ -286,7 +286,7 @@ func resolveReleaseCommitOID(ctx context.Context, repoRoot, resolvedDir string, 
 
 	oid, found, err := resolveLocalCommitOIDStrict(ctx, repoRoot, resolvedDir, cmdEnv, ref)
 	if err != nil {
-		return "", "", fmt.Errorf("git release policy gate: resolve commit for ref %q: %w", ref, err)
+		return "", "", wrapErrCode(errcode.ExecFailed, "git release policy commit resolution failed", fmt.Errorf("git release policy gate: resolve commit for ref %q: %w", ref, err))
 	}
 	if !found {
 		if trimmedTag != "" && strings.TrimSpace(targetRef) == "" {
@@ -304,7 +304,7 @@ func resolveReleaseCommitOID(ctx context.Context, repoRoot, resolvedDir string, 
 		tagRef := "refs/tags/" + trimmedTag
 		tagOID, tagFound, tagErr := resolveLocalCommitOIDStrict(ctx, repoRoot, resolvedDir, cmdEnv, tagRef)
 		if tagErr != nil {
-			return "", "", fmt.Errorf("git release policy gate: check existing local tag %q: %w", tagRef, tagErr)
+			return "", "", wrapErrCode(errcode.ExecFailed, "git release policy local tag check failed", fmt.Errorf("git release policy gate: check existing local tag %q: %w", tagRef, tagErr))
 		}
 		if tagFound && tagOID != oid {
 			return "", "", errcode.Newf(
@@ -332,13 +332,13 @@ func hasOriginRemote(ctx context.Context, repoRoot, resolvedDir string, cmdEnv [
 	out, err := procutil.OutputWithContext(ctx, cmd)
 	if err != nil {
 		if ctx != nil && ctx.Err() != nil {
-			return false, ctx.Err()
+			return false, wrapErrCode(errcode.ExecFailed, "git remote.origin.url check canceled", ctx.Err())
 		}
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
 			return false, nil
 		}
-		return false, fmt.Errorf("check remote.origin.url: %w", err)
+		return false, wrapErrCode(errcode.ExecFailed, "git remote.origin.url check failed", fmt.Errorf("check remote.origin.url: %w", err))
 	}
 	return strings.TrimSpace(string(out)) != "", nil
 }
@@ -365,9 +365,9 @@ func resolveRemoteTargetSpec(ctx context.Context, repoRoot, resolvedDir string, 
 	out, err := procutil.OutputWithContext(ctx, cmd)
 	if err != nil {
 		if ctx != nil && ctx.Err() != nil {
-			return "", nil, false, ctx.Err()
+			return "", nil, false, wrapErrCode(errcode.ExecFailed, "git release policy target classification canceled", ctx.Err())
 		}
-		return "", nil, false, fmt.Errorf("git release policy gate: classify target ref %q: %w", targetRef, err)
+		return "", nil, false, wrapErrCode(errcode.ExecFailed, "git release policy target classification failed", fmt.Errorf("git release policy gate: classify target ref %q: %w", targetRef, err))
 	}
 	symbolic := strings.TrimSpace(string(out))
 	switch {
@@ -398,7 +398,7 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 	trimmedTarget := strings.TrimSpace(targetRef)
 	hasOrigin, err := hasOriginRemote(ctx, repoRoot, resolvedDir, cmdEnv)
 	if err != nil {
-		return fmt.Errorf("git release policy gate: %w", err)
+		return wrapErrCode(errcode.ExecFailed, "git release policy origin check failed", fmt.Errorf("git release policy gate: %w", err))
 	}
 	//Why: create_release publishes to a remote forge via --repo <slug> even when the local
 	// clone has no origin remote; skipping remote verification would fail open and allow
@@ -411,7 +411,7 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 		)
 	}
 	if lsRemoteFn == nil {
-		return fmt.Errorf("git release policy gate: remote ref verifier unavailable for origin")
+		return errcode.New(errcode.PolicyBlocked, "git release policy gate: remote ref verifier unavailable for origin")
 	}
 
 	tagRef := "refs/tags/" + trimmedTag
@@ -430,7 +430,7 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 	}
 	remoteRefs, err := lsRemoteFn(ctx, queryRefs...)
 	if err != nil {
-		return fmt.Errorf("git release policy gate: verify remote refs on origin before release: %w", err)
+		return wrapErrCode(errcode.UpstreamError, "git release policy remote ref check failed", fmt.Errorf("git release policy gate: verify remote refs on origin before release: %w", err))
 	}
 
 	remoteTagOID := remoteRefs[peeledTagRef]

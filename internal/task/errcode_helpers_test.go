@@ -4,11 +4,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
+	wsruntime "github.com/hsz1273327/workspace-mcp/internal/runtime"
+	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
 func TestWrapErrCodePreservesSentinelsAndStaticMessage(t *testing.T) {
@@ -107,5 +114,144 @@ func TestValidateGitRemoteURLNeverLeaksCredentials(t *testing.T) {
 	_, _, err := ApplyCheckpointUpdate("## Checkpoints\n- [ ] [dev] step\n", 99, "", "done")
 	if code, ok := errcode.CodeOf(err); !ok || code != errcode.InvalidParams {
 		t.Fatalf("ApplyCheckpointUpdate out-of-range CodeOf = (%q, %v), want (%q, true)", code, ok, errcode.InvalidParams)
+	}
+}
+
+func TestExecGitLsRemoteBoundedTypedErrors(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub test on unix")
+	}
+	binDir := t.TempDir()
+	gitStub := filepath.Join(binDir, "git")
+	script := `#!/bin/sh
+case "$TEST_GIT_MODE" in
+  timeout)
+    sleep 5
+    ;;
+  stderr_fail)
+    echo "fatal: ghp_SECRET_LS_REMOTE_ERR" >&2
+    exit 128
+    ;;
+esac
+exit 0
+`
+	if err := os.WriteFile(gitStub, []byte(script), 0o755); err != nil {
+		t.Fatalf("write git stub: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	workDir := t.TempDir()
+
+	t.Run("timeout", func(t *testing.T) {
+		t.Setenv("TEST_GIT_MODE", "timeout")
+		_, err := execGitLsRemoteBounded(context.Background(), workDir, []string{"ls-remote", "origin"}, os.Environ(), nil, 80*time.Millisecond)
+		if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecTimeout {
+			t.Fatalf("timeout CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.ExecTimeout, err)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("timeout error must preserve context.DeadlineExceeded: %v", err)
+		}
+	})
+
+	t.Run("canceled", func(t *testing.T) {
+		t.Setenv("TEST_GIT_MODE", "timeout")
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		_, err := execGitLsRemoteBounded(ctx, workDir, []string{"ls-remote", "origin"}, os.Environ(), nil, 2*time.Second)
+		if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecFailed {
+			t.Fatalf("canceled CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.ExecFailed, err)
+		}
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled error must preserve context.Canceled: %v", err)
+		}
+	})
+
+	t.Run("stderr_failure", func(t *testing.T) {
+		t.Setenv("TEST_GIT_MODE", "stderr_fail")
+		_, err := execGitLsRemoteBounded(context.Background(), workDir, []string{"ls-remote", "origin"}, os.Environ(), nil, 2*time.Second)
+		var ec *errcode.Error
+		if !errors.As(err, &ec) || ec.Code != errcode.UpstreamError {
+			t.Fatalf("stderr failure errcode = %v, want %q; err=%v", ec, errcode.UpstreamError, err)
+		}
+		if strings.Contains(ec.Message, "ghp_SECRET_LS_REMOTE_ERR") {
+			t.Fatalf("stderr leaked into errcode.Error.Message: %q", ec.Message)
+		}
+		var exitErr *exec.ExitError
+		if !errors.As(err, &exitErr) {
+			t.Fatalf("stderr failure must preserve *exec.ExitError cause: %v", err)
+		}
+	})
+}
+
+func TestGitReleasePolicyTypedErrorMappings(t *testing.T) {
+	repoDir := t.TempDir()
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repoDir
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
+		}
+	}
+	runGit("init")
+	runGit("remote", "add", "origin", "https://github.com/org/repo.git")
+
+	err := verifyRemoteReleaseAlignment(context.Background(), repoDir, repoDir, os.Environ(), "", "v1.0.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nil)
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.PolicyBlocked {
+		t.Fatalf("nil lsRemoteFn CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.PolicyBlocked, err)
+	}
+
+	err = verifyRemoteReleaseAlignment(context.Background(), repoDir, repoDir, os.Environ(), "", "v1.0.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", func(context.Context, ...string) (map[string]string, error) {
+		return map[string]string{"refs/tags/v1.0.0": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, nil
+	})
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.PolicyBlocked {
+		t.Fatalf("tag mismatch CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.PolicyBlocked, err)
+	}
+
+	_, _, err = resolveReleaseCommitOID(context.Background(), repoDir, repoDir, os.Environ(), "nonexistent-ref-xyz", "v1.0.0")
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.InvalidParams {
+		t.Fatalf("unresolved target ref CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.InvalidParams, err)
+	}
+}
+
+func TestWorkflowIssueCloseDuplicateCommentTimeoutReturnsExecTimeout(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell stub test on unix")
+	}
+	proj := "github.com/org/repo"
+	wsRoot := t.TempDir()
+	repoDir := filepath.Join(wsRoot, filepath.FromSlash(proj))
+	if err := os.MkdirAll(repoDir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	guard, err := security.NewPathGuard(wsRoot, config.AllowlistFromSlice([]string{proj}))
+	if err != nil {
+		t.Fatalf("NewPathGuard: %v", err)
+	}
+	mgr := NewManager(guard, wsruntime.NewRouter(wsruntime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 8192, nil), Limits{
+		DefaultSyncTimeout: 150 * time.Millisecond,
+		MaxSyncTimeout:     1 * time.Second,
+		Sandbox:            security.SandboxConfig{Mode: security.SandboxOff},
+	})
+	t.Cleanup(mgr.Shutdown)
+
+	binDir := t.TempDir()
+	ghStub := filepath.Join(binDir, "gh")
+	script := "#!/bin/sh\nif [ \"$1\" = \"issue\" ] && [ \"$2\" = \"comment\" ]; then\n  sleep 5\nfi\necho \"closed\"\nexit 0\n"
+	if err := os.WriteFile(ghStub, []byte(script), 0o755); err != nil {
+		t.Fatalf("write gh stub: %v", err)
+	}
+	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	_, err = mgr.workflowIssueClose(context.Background(), proj, repoDir, ForgePlatformGitHub, ForgeWorkflowRequest{
+		IssueNumber: 42,
+		Reason:      "duplicate",
+		DuplicateOf: 10,
+		Body:        "Duplicate of #10",
+	})
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecTimeout {
+		t.Fatalf("duplicate comment timeout CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.ExecTimeout, err)
+	}
+	if !strings.Contains(err.Error(), "closed as duplicate, but posting comment timed out") {
+		t.Fatalf("unexpected duplicate comment timeout message: %v", err)
 	}
 }
