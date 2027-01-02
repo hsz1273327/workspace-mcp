@@ -401,3 +401,267 @@ func TestValidateGLTFNonIndexedResidueAndOverflowGuards(t *testing.T) {
 		})
 	}
 }
+
+func buildTestGLBWithBinData(jsonBody, bin []byte) []byte {
+	paddedJSON := append([]byte(nil), jsonBody...)
+	for len(paddedJSON)%4 != 0 {
+		paddedJSON = append(paddedJSON, ' ')
+	}
+	paddedBin := append([]byte(nil), bin...)
+	for len(paddedBin)%4 != 0 {
+		paddedBin = append(paddedBin, 0)
+	}
+	total := 12 + 8 + len(paddedJSON) + 8 + len(paddedBin)
+	buf := make([]byte, total)
+	binary.LittleEndian.PutUint32(buf[0:4], glbMagic)
+	binary.LittleEndian.PutUint32(buf[4:8], 2)
+	binary.LittleEndian.PutUint32(buf[8:12], uint32(total))
+	binary.LittleEndian.PutUint32(buf[12:16], uint32(len(paddedJSON)))
+	binary.LittleEndian.PutUint32(buf[16:20], glbChunkJSON)
+	copy(buf[20:], paddedJSON)
+	binOff := 20 + len(paddedJSON)
+	binary.LittleEndian.PutUint32(buf[binOff:binOff+4], uint32(len(paddedBin)))
+	binary.LittleEndian.PutUint32(buf[binOff+4:binOff+8], glbChunkBIN)
+	copy(buf[binOff+8:], paddedBin)
+	return buf
+}
+
+func TestValidateGLTFIndicesComponentTypeAndBounds(t *testing.T) {
+	makeIndexedGLB := func(posType string, posCount, posBytes, idxCompType int, idxType string, idxCount, idxStride int, idxBytes []byte) []byte {
+		bin := make([]byte, posBytes+len(idxBytes))
+		copy(bin[posBytes:], idxBytes)
+		strideField := ""
+		if idxStride > 0 {
+			strideField = fmt.Sprintf(`,"byteStride":%d`, idxStride)
+		}
+		jsonDoc := fmt.Sprintf(
+			`{"asset":{"version":"2.0"},"buffers":[{"byteLength":%d}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":%d},{"buffer":0,"byteOffset":%d,"byteLength":%d%s}],"accessors":[{"bufferView":0,"componentType":5126,"type":%q,"count":%d},{"bufferView":1,"componentType":%d,"type":%q,"count":%d}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}`,
+			len(bin), posBytes, posBytes, len(idxBytes), strideField, posType, posCount, idxCompType, idxType, idxCount,
+		)
+		return buildTestGLBWithBinData([]byte(jsonDoc), bin)
+	}
+
+	u16Bytes := func(vals ...uint16) []byte {
+		b := make([]byte, len(vals)*2)
+		for i, v := range vals {
+			binary.LittleEndian.PutUint16(b[i*2:i*2+2], v)
+		}
+		return b
+	}
+	u32Bytes := func(vals ...uint32) []byte {
+		b := make([]byte, len(vals)*4)
+		for i, v := range vals {
+			binary.LittleEndian.PutUint32(b[i*4:i*4+4], v)
+		}
+		return b
+	}
+	stridedU16 := make([]byte, 12) // stride 4, 3 indices: 0, 1, 2
+	binary.LittleEndian.PutUint16(stridedU16[0:2], 0)
+	binary.LittleEndian.PutUint16(stridedU16[4:6], 1)
+	binary.LittleEndian.PutUint16(stridedU16[8:10], 2)
+
+	// Standalone .gltf with base64 data URI (whitespace + unpadded) and percent-encoded data URI.
+	makeIndexedGLTF := func(idxURI string, idxLen int) []byte {
+		posURI := zeroDataURI(36)
+		return []byte(fmt.Sprintf(
+			`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36},{"uri":%q,"byteLength":%d}],"bufferViews":[{"buffer":0,"byteLength":36},{"buffer":1,"byteLength":%d}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3},{"bufferView":1,"componentType":5121,"type":"SCALAR","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}`,
+			posURI, idxURI, idxLen, idxLen,
+		))
+	}
+	b64ValidIdx := "data:application/octet-stream;base64, A A E C " // [0, 1, 2] with whitespace, unpadded
+	b64OOBIdx := "data:application/octet-stream;base64," + base64.StdEncoding.EncodeToString([]byte{0, 1, 3})
+	pctValidIdx := "data:application/octet-stream,%00%01%02"
+	pctOOBIdx := "data:application/octet-stream,%00%01%03"
+	uri36 := zeroDataURI(36)
+	indicesNullFallback := []byte(fmt.Sprintf(
+		`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":null}]}]}`,
+		uri36,
+	))
+	indicesOutOfRangeFallback := []byte(fmt.Sprintf(
+		`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":99}]}]}`,
+		uri36,
+	))
+	indicesNullBufferView := []byte(fmt.Sprintf(
+		`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3},{"bufferView":null,"componentType":5123,"type":"SCALAR","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}`,
+		uri36,
+	))
+
+	cases := []struct {
+		name    string
+		file    string
+		data    []byte
+		wantErr bool
+	}{
+		// Allow cases
+		{"u8_in_bounds", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5121, "SCALAR", 3, 0, []byte{0, 1, 2}), false},
+		{"u16_in_bounds", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5123, "SCALAR", 3, 0, u16Bytes(0, 1, 2)), false},
+		{"u16_strided_in_bounds", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5123, "SCALAR", 3, 4, stridedU16), false},
+		{"u32_in_bounds", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5125, "SCALAR", 3, 0, u32Bytes(0, 1, 2)), false},
+		{"vec4_floor_in_bounds", "a.glb", makeIndexedGLB("VEC4", 2, 32, 5121, "SCALAR", 3, 0, []byte{0, 1, 1}), false},
+		{"gltf_base64_in_bounds", "a.gltf", makeIndexedGLTF(b64ValidIdx, 3), false},
+		{"gltf_percent_in_bounds", "a.gltf", makeIndexedGLTF(pctValidIdx, 3), false},
+		{"indices_null_fallback_non_indexed", "a.gltf", indicesNullFallback, false},
+		{"indices_out_of_range_fallback_non_indexed", "a.gltf", indicesOutOfRangeFallback, false},
+		// Deny cases: componentType / type
+		{"i8_signed_rejected", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5120, "SCALAR", 3, 0, []byte{0, 1, 2}), true},
+		{"i16_signed_rejected", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5122, "SCALAR", 3, 0, u16Bytes(0, 1, 2)), true},
+		{"f32_float_rejected", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5126, "SCALAR", 3, 0, u32Bytes(0, 0, 0)), true},
+		{"unknown_component_type_rejected", "a.glb", makeIndexedGLB("VEC3", 3, 36, 9999, "SCALAR", 3, 0, u16Bytes(0, 1, 2)), true},
+		{"non_scalar_indices_rejected", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5121, "VEC3", 3, 0, make([]byte, 9)), true},
+		// Deny cases: out-of-bounds index values
+		{"u8_oob", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5121, "SCALAR", 3, 0, []byte{0, 1, 3}), true},
+		{"u16_oob", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5123, "SCALAR", 3, 0, u16Bytes(0, 1, 3)), true},
+		{"u32_high_bit_oob", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5125, "SCALAR", 3, 0, u32Bytes(0, 1, 0xFFFFFFFF)), true},
+		{"trailing_fourth_index_oob", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5121, "SCALAR", 4, 0, []byte{0, 1, 2, 99}), true},
+		{"vec4_floor_oob", "a.glb", makeIndexedGLB("VEC4", 2, 32, 5121, "SCALAR", 3, 0, []byte{0, 1, 2}), true},
+		{"gltf_base64_oob", "a.gltf", makeIndexedGLTF(b64OOBIdx, 3), true},
+		{"gltf_percent_oob", "a.gltf", makeIndexedGLTF(pctOOBIdx, 3), true},
+		{"indices_null_buffer_view_rejected", "a.gltf", indicesNullBufferView, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateSelfContained(tc.file, tc.data)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateSelfContained(%s): err=%v, wantErr=%v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateGLTFNullMetadataParity(t *testing.T) {
+	uri36 := zeroDataURI(36)
+	cases := []struct {
+		name    string
+		json    string
+		wantErr bool
+	}{
+		{
+			name:    "mode_omitted_allowed",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`, uri36),
+			wantErr: false,
+		},
+		{
+			name:    "mode_4_allowed",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"mode":4,"attributes":{"POSITION":0}}]}]}`, uri36),
+			wantErr: false,
+		},
+		{
+			name:    "mode_null_skipped_yields_no_triangles",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"mode":null,"attributes":{"POSITION":0}}]}]}`, uri36),
+			wantErr: true,
+		},
+		{
+			name:    "mode_null_alongside_valid_prim_allowed",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"mode":null,"attributes":{"POSITION":0}},{"attributes":{"POSITION":0}}]}]}`, uri36),
+			wantErr: false,
+		},
+		{
+			name:    "count_missing_rejected",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3"}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`, uri36),
+			wantErr: true,
+		},
+		{
+			name:    "count_null_rejected",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":null}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`, uri36),
+			wantErr: true,
+		},
+		{
+			name:    "position_null_not_coerced_to_accessor_0",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":null}}]}]}`, uri36),
+			wantErr: true,
+		},
+		{
+			name:    "position_null_alongside_valid_prim_allowed",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":null}},{"attributes":{"POSITION":0}}]}]}`, uri36),
+			wantErr: false,
+		},
+		{
+			name:    "scenes_nodes_null_rejected",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}],"scene":0,"scenes":[{"nodes":[null]}]}`, uri36),
+			wantErr: true,
+		},
+		{
+			name:    "nodes_children_null_rejected",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0,"children":[null]}],"scene":0,"scenes":[{"nodes":[0]}]}`, uri36),
+			wantErr: true,
+		},
+		{
+			name:    "primitives_null_element_rejected",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[null,{"attributes":{"POSITION":0}}]}]}`, uri36),
+			wantErr: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateSelfContained("meta.gltf", []byte(tc.json))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateSelfContained(%s): err=%v, wantErr=%v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateGLTFExtensionsRequiredAllowlist(t *testing.T) {
+	uri36 := zeroDataURI(36)
+	base := func(extFields string) []byte {
+		if extFields != "" {
+			extFields = extFields + ","
+		}
+		return []byte(fmt.Sprintf(
+			`{"asset":{"version":"2.0"},%s"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}]}`,
+			extFields, uri36,
+		))
+	}
+	cases := []struct {
+		name    string
+		ext     string
+		wantErr bool
+	}{
+		{"no_extensions_allowed", ``, false},
+		{"empty_extensionsRequired_allowed", `"extensionsRequired":[]`, false},
+		{"optional_non_wasm_extensionsUsed_allowed", `"extensionsUsed":["KHR_materials_unlit"]`, false},
+		{"non_wasm_extensionsRequired_rejected", `"extensionsRequired":["KHR_materials_unlit"]`, true},
+		{"draco_extensionsRequired_rejected", `"extensionsRequired":["KHR_draco_mesh_compression"]`, true},
+		{"blank_extensionsRequired_rejected", `"extensionsRequired":["   "]`, true},
+		{"meshopt_extensionsUsed_rejected", `"extensionsUsed":["EXT_meshopt_compression"]`, true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateSelfContained("ext.gltf", base(tc.ext))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("ValidateSelfContained(%s): err=%v, wantErr=%v", tc.name, err, tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestValidateOBJAndASCIISTLTrailNewlineLineCapParity(t *testing.T) {
+	// OBJ: 4 content lines + (MaxViewerLines-4) blank lines = MaxViewerLines total lines without trailing '\n'.
+	objPrefix := "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3"
+	objPad := bytes.Repeat([]byte("\n"), MaxViewerLines-4)
+	objAtCap := make([]byte, 0, len(objPrefix)+len(objPad))
+	objAtCap = append(objAtCap, objPrefix...)
+	objAtCap = append(objAtCap, objPad...)
+	if err := ValidateSelfContained("cap_ok.obj", objAtCap); err != nil {
+		t.Fatalf("OBJ at exact MaxViewerLines (%d) without trailing newline failed: %v", MaxViewerLines, err)
+	}
+	// Appending one trailing '\n' creates MaxViewerLines+1 iterations in JS forEachLine -> must reject.
+	objOverCap := append(append([]byte(nil), objAtCap...), '\n')
+	if err := ValidateSelfContained("cap_over.obj", objOverCap); err == nil || !strings.Contains(err.Error(), "line limit") {
+		t.Fatalf("OBJ with trailing newline exceeding MaxViewerLines: got %v, want line limit error", err)
+	}
+
+	// ASCII STL: 9 content lines + (MaxViewerLines-9) blank lines = MaxViewerLines total lines without trailing '\n'.
+	stlPrefix := "solid s\nfacet normal 0 0 1\nouter loop\nvertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\nendloop\nendfacet\nendsolid s"
+	stlPad := bytes.Repeat([]byte("\n"), MaxViewerLines-9)
+	stlAtCap := make([]byte, 0, len(stlPrefix)+len(stlPad))
+	stlAtCap = append(stlAtCap, stlPrefix...)
+	stlAtCap = append(stlAtCap, stlPad...)
+	if err := ValidateSelfContained("cap_ok.stl", stlAtCap); err != nil {
+		t.Fatalf("ASCII STL at exact MaxViewerLines (%d) without trailing newline failed: %v", MaxViewerLines, err)
+	}
+	stlOverCap := append(append([]byte(nil), stlAtCap...), '\n')
+	if err := ValidateSelfContained("cap_over.stl", stlOverCap); err == nil || !strings.Contains(err.Error(), "line limit") {
+		t.Fatalf("ASCII STL with trailing newline exceeding MaxViewerLines: got %v, want line limit error", err)
+	}
+}

@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
-	"unicode/utf8"
 )
 
 const (
@@ -16,6 +14,12 @@ const (
 	glbChunkBIN  = 0x004E4942 // "BIN\0" little-endian
 	glbHeaderLen = 12
 )
+
+type gltfPrimitive struct {
+	Mode       optionalInt            `json:"mode"`
+	Indices    *int                   `json:"indices"`
+	Attributes map[string]optionalInt `json:"attributes"`
+}
 
 type gltfDocument struct {
 	Asset struct {
@@ -38,25 +42,21 @@ type gltfDocument struct {
 	} `json:"images"`
 	Accessors []struct {
 		BufferView    optionalInt `json:"bufferView"`
-		ByteOffset    int    `json:"byteOffset"`
-		ComponentType int    `json:"componentType"`
-		Type          string `json:"type"`
-		Count         int    `json:"count"`
+		ByteOffset    int         `json:"byteOffset"`
+		ComponentType int         `json:"componentType"`
+		Type          string      `json:"type"`
+		Count         optionalInt `json:"count"`
 	} `json:"accessors"`
 	Meshes []struct {
-		Primitives []struct {
-			Mode       *int           `json:"mode"`
-			Indices    *int           `json:"indices"`
-			Attributes map[string]int `json:"attributes"`
-		} `json:"primitives"`
+		Primitives []*gltfPrimitive `json:"primitives"`
 	} `json:"meshes"`
 	Nodes []struct {
-		Mesh     *int  `json:"mesh"`
-		Children []int `json:"children"`
+		Mesh     *int        `json:"mesh"`
+		Children []strictInt `json:"children"`
 	} `json:"nodes"`
 	Scene  int `json:"scene"`
 	Scenes []struct {
-		Nodes []int `json:"nodes"`
+		Nodes []strictInt `json:"nodes"`
 	} `json:"scenes"`
 }
 
@@ -90,7 +90,7 @@ func validateGLB(data []byte) error {
 	//Why: Scan subsequent chunks to capture the actual embedded BIN chunk length so
 	// buffer[0] bounds checks cannot be bypassed by inflated declared byteLength values.
 	var hasBin bool
-	var binLen int64
+	var binData []byte
 	offset := jsonEnd
 	for offset+8 <= uint64(totalLen) {
 		cLen := uint64(binary.LittleEndian.Uint32(data[offset : offset+4]))
@@ -101,17 +101,17 @@ func validateGLB(data []byte) error {
 		}
 		if cType == glbChunkBIN && !hasBin {
 			hasBin = true
-			binLen = int64(cLen)
+			binData = data[offset : offset+cLen]
 		}
 		offset += cLen
 	}
 	if offset != uint64(totalLen) {
 		return errors.New("invalid GLB: trailing bytes after chunks")
 	}
-	return validateGLTFJSON(data[20:jsonEnd], true, hasBin, binLen)
+	return validateGLTFJSON(data[20:jsonEnd], true, hasBin, binData)
 }
 
-func validateGLTFJSON(raw []byte, isGLB, hasBin bool, binLen int64) error {
+func validateGLTFJSON(raw []byte, isGLB, hasBin bool, binData []byte) error {
 	var doc gltfDocument
 	if err := json.Unmarshal(raw, &doc); err != nil {
 		return fmt.Errorf("invalid glTF JSON: %w", err)
@@ -126,11 +126,11 @@ func validateGLTFJSON(raw []byte, isGLB, hasBin bool, binLen int64) error {
 		}
 	}
 	for _, extName := range doc.ExtensionsRequired {
-		if isUnsupportedWASMExtension(extName) {
-			return fmt.Errorf("unsupported WASM compression extension %q", extName)
+		if !isSupportedRequiredGLTFExtension(extName) {
+			return fmt.Errorf("unsupported required glTF extension %q", trimECMASpaceString(extName))
 		}
 	}
-	actualBufLens, err := validateGLTFBuffers(&doc, isGLB, hasBin, binLen)
+	actualBufLens, err := validateGLTFBuffers(&doc, isGLB, hasBin, int64(len(binData)))
 	if err != nil {
 		return err
 	}
@@ -139,7 +139,7 @@ func validateGLTFJSON(raw []byte, isGLB, hasBin bool, binLen int64) error {
 			return err
 		}
 	}
-	return validateGLTFViewerCaps(&doc, actualBufLens)
+	return validateGLTFViewerCaps(&doc, actualBufLens, binData)
 }
 
 func validateGLTFBuffers(doc *gltfDocument, isGLB, hasBin bool, binLen int64) ([]int64, error) {
@@ -193,47 +193,50 @@ func validateGLTFBuffers(doc *gltfDocument, isGLB, hasBin bool, binLen int64) ([
 	return actualBufLens, nil
 }
 
-func validateGLTFViewerCaps(doc *gltfDocument, actualBufLens []int64) error {
+func validateGLTFViewerCaps(doc *gltfDocument, actualBufLens []int64, binData []byte) error {
 	for i, acc := range doc.Accessors {
-		if acc.Count < 0 || acc.Count > MaxViewerVertices {
-			return fmt.Errorf("glTF accessor[%d] count %d exceeds viewer limit %d", i, acc.Count, MaxViewerVertices)
+		if !acc.Count.Present || acc.Count.IsNull {
+			return fmt.Errorf("glTF accessor[%d] missing required integer count", i)
+		}
+		if acc.Count.Value < 0 || acc.Count.Value > MaxViewerVertices {
+			return fmt.Errorf("glTF accessor[%d] count %d exceeds viewer limit %d", i, acc.Count.Value, MaxViewerVertices)
 		}
 	}
+	decodedBufs := make([][]byte, len(doc.Buffers))
+	maxIdxCache := make(map[int]uint32)
 	totalTris := 0
 	countMeshTris := func(meshIdx int) error {
 		if meshIdx < 0 || meshIdx >= len(doc.Meshes) {
 			return nil
 		}
-		for _, prim := range doc.Meshes[meshIdx].Primitives {
-			if prim.Mode != nil && *prim.Mode != 4 {
+		for primIdx, prim := range doc.Meshes[meshIdx].Primitives {
+			if prim == nil {
+				return fmt.Errorf("glTF mesh[%d].primitives[%d] is null", meshIdx, primIdx)
+			}
+			if prim.Mode.Present && (prim.Mode.IsNull || prim.Mode.Value != 4) {
 				continue
 			}
-			posIdx, hasPos := prim.Attributes["POSITION"]
-			if !hasPos {
+			posAttr, hasPos := prim.Attributes["POSITION"]
+			if !hasPos || !posAttr.Present || posAttr.IsNull {
 				continue
 			}
-			posLen, ok, err := gltfAccessorReadableLen(doc, actualBufLens, posIdx)
+			posLayout, ok, err := resolveGLTFAccessor(doc, actualBufLens, posAttr.Value)
 			if err != nil {
 				return err
 			}
 			if !ok {
 				continue
 			}
-			//Why: Mirror viewer3d_parsers.js emitMesh exactly: JS uses floating-point
-			// count = pData.length / 3 in `for (i = 0; i + 2 < count; i += 3)`, which executes
-			// (posLen + 2) / 9 times (handling posLen % 9 == 7 or 8), while indexed draws use idxLen / 3.
+			posLen := posLayout.count * posLayout.numComp
 			var primTris int
 			if prim.Indices != nil {
-				idxLen, idxOK, idxErr := gltfAccessorReadableLen(doc, actualBufLens, *prim.Indices)
+				var idxErr error
+				primTris, idxErr = validateGLTFPrimitiveIndices(doc, actualBufLens, binData, decodedBufs, maxIdxCache, *prim.Indices, posLen)
 				if idxErr != nil {
 					return idxErr
 				}
-				if idxOK {
-					primTris = idxLen / 3
-				} else {
-					primTris = (posLen + 2) / 9
-				}
 			} else {
+				//Why: Mirror viewer3d_parsers.js emitMesh non-indexed loop `for (i = 0; i + 2 < pData.length/3; i += 3)`.
 				primTris = (posLen + 2) / 9
 			}
 			totalTris += primTris
@@ -268,7 +271,7 @@ func validateGLTFViewerCaps(doc *gltfDocument, actualBufLens []int64) error {
 			}
 		}
 		for _, child := range node.Children {
-			if err := walk(child, depth+1); err != nil {
+			if err := walk(int(child), depth+1); err != nil {
 				return err
 			}
 		}
@@ -277,7 +280,7 @@ func validateGLTFViewerCaps(doc *gltfDocument, actualBufLens []int64) error {
 	}
 	if doc.Scene >= 0 && doc.Scene < len(doc.Scenes) && len(doc.Scenes[doc.Scene].Nodes) > 0 {
 		for _, n := range doc.Scenes[doc.Scene].Nodes {
-			if err := walk(n, 0); err != nil {
+			if err := walk(int(n), 0); err != nil {
 				return err
 			}
 		}
@@ -296,6 +299,22 @@ func validateGLTFViewerCaps(doc *gltfDocument, actualBufLens []int64) error {
 	return nil
 }
 
+type strictInt int
+
+func (s *strictInt) UnmarshalJSON(data []byte) error {
+	//Why: Go encoding/json silently coerces JSON null elements in []int to 0, whereas
+	// viewer3d_parsers.js treats null node/child entries as missing; fail closed instead.
+	if strings.TrimSpace(string(data)) == "null" {
+		return errors.New("unexpected null integer in glTF metadata")
+	}
+	var v int
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*s = strictInt(v)
+	return nil
+}
+
 type optionalInt struct {
 	Present bool
 	IsNull  bool
@@ -309,6 +328,7 @@ func (o *optionalInt) UnmarshalJSON(data []byte) error {
 		o.IsNull = true
 		return nil
 	}
+	o.IsNull = false
 	var v int
 	if err := json.Unmarshal(data, &v); err != nil {
 		return err
@@ -317,32 +337,45 @@ func (o *optionalInt) UnmarshalJSON(data []byte) error {
 	return nil
 }
 
-func gltfAccessorReadableLen(doc *gltfDocument, actualBufLens []int64, idx int) (int, bool, error) {
+type gltfAccessorLayout struct {
+	bufIdx      int
+	startOffset int64
+	stride      int
+	compType    int
+	compSize    int
+	numComp     int
+	count       int
+}
+
+func resolveGLTFAccessor(doc *gltfDocument, actualBufLens []int64, idx int) (gltfAccessorLayout, bool, error) {
 	if idx < 0 || idx >= len(doc.Accessors) {
-		return 0, false, nil
+		return gltfAccessorLayout{}, false, nil
 	}
 	acc := doc.Accessors[idx]
 	//Why: Match viewer3d_parsers.js where absent bufferView (undefined) is skipped
 	// while explicit JSON null throws "glTF accessor references missing bufferView".
 	if !acc.BufferView.Present {
-		return 0, false, nil
+		return gltfAccessorLayout{}, false, nil
 	}
 	if acc.BufferView.IsNull {
-		return 0, false, fmt.Errorf("glTF accessor[%d] references null bufferView", idx)
+		return gltfAccessorLayout{}, false, fmt.Errorf("glTF accessor[%d] references null bufferView", idx)
+	}
+	if !acc.Count.Present || acc.Count.IsNull || acc.Count.Value < 0 || acc.Count.Value > MaxViewerVertices {
+		return gltfAccessorLayout{}, false, fmt.Errorf("glTF accessor[%d] count out of safe bounds", idx)
 	}
 	bvIdx := acc.BufferView.Value
 	if bvIdx < 0 || bvIdx >= len(doc.BufferViews) {
-		return 0, false, fmt.Errorf("glTF accessor[%d] references missing bufferView %d", idx, bvIdx)
+		return gltfAccessorLayout{}, false, fmt.Errorf("glTF accessor[%d] references missing bufferView %d", idx, bvIdx)
 	}
 	bv := doc.BufferViews[bvIdx]
 	if bv.Buffer < 0 || bv.Buffer >= len(doc.Buffers) {
-		return 0, false, fmt.Errorf("glTF bufferView[%d] references missing buffer %d", bvIdx, bv.Buffer)
+		return gltfAccessorLayout{}, false, fmt.Errorf("glTF bufferView[%d] references missing buffer %d", bvIdx, bv.Buffer)
 	}
 	if bv.ByteOffset < 0 || acc.ByteOffset < 0 || bv.ByteStride < 0 {
-		return 0, false, fmt.Errorf("glTF accessor[%d] has negative byte offset or stride", idx)
+		return gltfAccessorLayout{}, false, fmt.Errorf("glTF accessor[%d] has negative byte offset or stride", idx)
 	}
 	if bv.ByteLength <= 0 || doc.Buffers[bv.Buffer].ByteLength <= 0 {
-		return 0, false, fmt.Errorf("glTF accessor[%d] references non-positive bufferView/buffer byteLength", idx)
+		return gltfAccessorLayout{}, false, fmt.Errorf("glTF accessor[%d] references non-positive bufferView/buffer byteLength", idx)
 	}
 	var compSize int
 	switch acc.ComponentType {
@@ -353,7 +386,7 @@ func gltfAccessorReadableLen(doc *gltfDocument, actualBufLens []int64, idx int) 
 	case 5125, 5126:
 		compSize = 4
 	default:
-		return 0, false, nil
+		return gltfAccessorLayout{}, false, nil
 	}
 	var numComp int
 	switch acc.Type {
@@ -366,26 +399,27 @@ func gltfAccessorReadableLen(doc *gltfDocument, actualBufLens []int64, idx int) 
 	case "VEC4":
 		numComp = 4
 	default:
-		return 0, false, nil
+		return gltfAccessorLayout{}, false, nil
 	}
 	elemBytes := numComp * compSize
 	stride := bv.ByteStride
 	if stride == 0 {
 		stride = elemBytes
 	} else if stride < elemBytes {
-		return 0, false, fmt.Errorf("glTF bufferView[%d] byteStride %d smaller than element size %d", bvIdx, stride, elemBytes)
+		return gltfAccessorLayout{}, false, fmt.Errorf("glTF bufferView[%d] byteStride %d smaller than element size %d", bvIdx, stride, elemBytes)
 	}
 	if acc.ByteOffset > bv.ByteLength {
-		return 0, false, fmt.Errorf("glTF accessor[%d] exceeds bufferView[%d] byteLength", idx, bvIdx)
+		return gltfAccessorLayout{}, false, fmt.Errorf("glTF accessor[%d] exceeds bufferView[%d] byteLength", idx, bvIdx)
 	}
 	availBV := int64(bv.ByteLength - acc.ByteOffset)
+	count := acc.Count.Value
 	var reqBytes int64
-	if acc.Count > 0 {
+	if count > 0 {
 		//Why: Guard multiplication before computing reqBytes so huge byteStride values cannot wrap int64.
-		if int64(elemBytes) > availBV || (acc.Count > 1 && int64(stride) > (availBV-int64(elemBytes))/int64(acc.Count-1)) {
-			return 0, false, fmt.Errorf("glTF accessor[%d] exceeds bufferView[%d] byteLength", idx, bvIdx)
+		if int64(elemBytes) > availBV || (count > 1 && int64(stride) > (availBV-int64(elemBytes))/int64(count-1)) {
+			return gltfAccessorLayout{}, false, fmt.Errorf("glTF accessor[%d] exceeds bufferView[%d] byteLength", idx, bvIdx)
 		}
-		reqBytes = int64(acc.Count-1)*int64(stride) + int64(elemBytes)
+		reqBytes = int64(count-1)*int64(stride) + int64(elemBytes)
 	}
 	bufLen := int64(doc.Buffers[bv.Buffer].ByteLength)
 	if bv.Buffer < len(actualBufLens) && actualBufLens[bv.Buffer] < bufLen {
@@ -393,67 +427,31 @@ func gltfAccessorReadableLen(doc *gltfDocument, actualBufLens []int64, idx int) 
 	}
 	if int64(bv.ByteOffset) > bufLen || int64(acc.ByteOffset) > bufLen-int64(bv.ByteOffset) ||
 		reqBytes > bufLen-int64(bv.ByteOffset)-int64(acc.ByteOffset) {
-		return 0, false, fmt.Errorf("glTF accessor[%d] exceeds buffer[%d] byteLength", idx, bv.Buffer)
+		return gltfAccessorLayout{}, false, fmt.Errorf("glTF accessor[%d] exceeds buffer[%d] byteLength", idx, bv.Buffer)
 	}
-	return acc.Count * numComp, true, nil
+	return gltfAccessorLayout{
+		bufIdx:      bv.Buffer,
+		startOffset: int64(bv.ByteOffset) + int64(acc.ByteOffset),
+		stride:      stride,
+		compType:    acc.ComponentType,
+		compSize:    compSize,
+		numComp:     numComp,
+		count:       count,
+	}, true, nil
 }
 
-func dataURIDecodedLen(uri string) (int64, error) {
-	comma := strings.IndexByte(uri, ',')
-	if comma < 0 {
-		return 0, errors.New("malformed data: URI (missing comma)")
+// supportedRequiredGLTFExtensions is the explicit allowlist of glTF 2.0
+// extensionsRequired entries supported by the zero-CDN browser viewer.
+// Currently empty: any required extension fails closed.
+var supportedRequiredGLTFExtensions = map[string]struct{}{}
+
+func isSupportedRequiredGLTFExtension(extName string) bool {
+	trimmed := trimECMASpaceString(extName)
+	if trimmed == "" {
+		return false
 	}
-	meta := strings.ToLower(uri[5:comma])
-	payload := uri[comma+1:]
-	if strings.Contains(meta, ";base64") {
-		//Why: Compute decoded base64 byte length in a single zero-alloc pass matching
-		// browser WHATWG atob() (ignores ASCII whitespace, validates alphabet/padding).
-		var n, pad int64
-		for i := 0; i < len(payload); i++ {
-			c := payload[i]
-			switch {
-			case c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r':
-				continue
-			case c == '=':
-				pad++
-				if pad > 2 {
-					return 0, errors.New("invalid base64 padding in data: URI")
-				}
-				n++
-			case (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/':
-				if pad > 0 {
-					return 0, errors.New("invalid base64 character after padding in data: URI")
-				}
-				n++
-			default:
-				return 0, errors.New("invalid base64 character in data: URI")
-			}
-		}
-		if n == 0 {
-			return 0, nil
-		}
-		if pad > 0 {
-			if n%4 != 0 {
-				return 0, errors.New("invalid base64 padded length in data: URI")
-			}
-			return (n/4)*3 - pad, nil
-		}
-		switch n % 4 {
-		case 0:
-			return (n / 4) * 3, nil
-		case 2:
-			return (n/4)*3 + 1, nil
-		case 3:
-			return (n/4)*3 + 2, nil
-		default:
-			return 0, errors.New("invalid base64 length in data: URI")
-		}
-	}
-	decoded, err := url.PathUnescape(payload)
-	if err != nil || !utf8.ValidString(decoded) {
-		return 0, errors.New("invalid percent-encoded data: URI")
-	}
-	return int64(len(decoded)), nil
+	_, ok := supportedRequiredGLTFExtensions[trimmed]
+	return ok
 }
 
 func isUnsupportedWASMExtension(extName string) bool {

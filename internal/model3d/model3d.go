@@ -63,7 +63,8 @@ func IsViewerSupported(filename string) bool {
 // viewer-cap contract for 3D viewer artifacts:
 //   - .glb / .gltf: glTF 2.x only, no external buffer/image URIs (standalone .gltf
 //     requires data: URIs on every buffer; GLB allows omitted URI only on buffer[0]),
-//     no WASM compression extensions (Draco / Meshopt), and bounded buffers/accessors/nodes.
+//     strict extensionsRequired allowlist (currently empty), no WASM compression
+//     extensions (Draco / Meshopt) in extensionsUsed, and bounded buffers/accessors/indices/nodes.
 //   - .obj: rejects mtllib directives (including Unicode-whitespace prefixes) and
 //     enforces viewer line/vertex/triangle limits.
 //   - .stl: requires valid non-empty ASCII or binary STL payload with 1..MaxViewerTriangles.
@@ -77,7 +78,7 @@ func ValidateSelfContained(filename string, data []byte) error {
 	case ".glb":
 		return validateGLB(data)
 	case ".gltf":
-		return validateGLTFJSON(data, false, false, 0)
+		return validateGLTFJSON(data, false, false, nil)
 	case ".obj":
 		return validateOBJ(data)
 	case ".stl":
@@ -92,12 +93,13 @@ func ValidateSelfContained(filename string, data []byte) error {
 func validateOBJ(data []byte) error {
 	//Why: Stream lines in-place via bytes.IndexByte + Unicode-aware zero-alloc trimming
 	// so newline-heavy OBJs cannot amplify memory and Unicode-whitespace mtllib cannot bypass.
+	// Count trailing empty segment after a final '\n' to match viewer3d_parsers.js forEachLine.
 	rem := data
 	lineNum := 0
 	verts := 0
 	normals := 0
 	triangles := 0
-	for len(rem) > 0 {
+	for hasMore := true; hasMore; {
 		lineNum++
 		if lineNum > MaxViewerLines {
 			return fmt.Errorf("OBJ exceeds viewer line limit %d", MaxViewerLines)
@@ -108,7 +110,7 @@ func validateOBJ(data []byte) error {
 			rem = rem[idx+1:]
 		} else {
 			line = rem
-			rem = nil
+			hasMore = false
 		}
 		trimmed := trimECMASpace(line)
 		if len(trimmed) == 0 || trimmed[0] == '#' {
@@ -270,7 +272,8 @@ func validateASCIISTL(data []byte) error {
 	lines := 0
 	sawSolid := false
 	vertexLines := 0
-	for len(rem) > 0 {
+	//Why: Count trailing empty segment after a final '\n' to match viewer3d_parsers.js forEachLine.
+	for hasMore := true; hasMore; {
 		lines++
 		if lines > MaxViewerLines {
 			return fmt.Errorf("ASCII STL exceeds viewer line limit %d", MaxViewerLines)
@@ -281,7 +284,7 @@ func validateASCIISTL(data []byte) error {
 			rem = rem[idx+1:]
 		} else {
 			line = rem
-			rem = nil
+			hasMore = false
 		}
 		trimmed := trimECMASpace(line)
 		if len(trimmed) == 0 {
