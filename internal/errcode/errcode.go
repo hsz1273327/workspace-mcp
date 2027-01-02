@@ -21,19 +21,49 @@ const (
 
 	// Queue / lifecycle errors.
 	ServerShuttingDown Code = "server_shutting_down"
-	RepoBusy           Code = "repo_busy"
-	QueueFull          Code = "queue_full"
-	QueueTimeout       Code = "queue_timeout"
-	ExecTimeout        Code = "exec_timeout"
-	TaskKilled         Code = "task_killed"
+	// Reserved: classified in MCP audit mapping; no active producer yet.
+	RepoBusy  Code = "repo_busy"
+	QueueFull Code = "queue_full"
+	// Reserved: classified in MCP audit mapping; no active producer yet.
+	QueueTimeout Code = "queue_timeout"
+	// Reserved: classified in MCP audit mapping; no active producer yet.
+	ExecTimeout Code = "exec_timeout"
+	// Reserved: classified in MCP audit mapping; no active producer yet.
+	TaskKilled Code = "task_killed"
 
 	// Parameter / execution / publishing errors.
-	InvalidParams        Code = "invalid_params"
-	ExecFailed           Code = "exec_failed"
+	InvalidParams Code = "invalid_params"
+	ExecFailed    Code = "exec_failed"
+	// Reserved: classified in MCP audit mapping; no active producer yet.
 	IsolationUnavailable Code = "isolation_unavailable"
 	InvalidArtifact      Code = "invalid_artifact"
 	PublishConflict      Code = "publish_conflict"
 )
+
+// All returns every declared stable error code in canonical order so audit
+// classifiers and wire-format tests can assert exhaustiveness.
+func All() []Code {
+	return []Code{
+		UpstreamUnreachable,
+		UpstreamTimeout,
+		ResponseTooLarge,
+		RedirectBlocked,
+		MissingSecretEnv,
+		UnsupportedContentEncoding,
+		UpstreamDecompressionFailed,
+		ServerShuttingDown,
+		RepoBusy,
+		QueueFull,
+		QueueTimeout,
+		ExecTimeout,
+		TaskKilled,
+		InvalidParams,
+		ExecFailed,
+		IsolationUnavailable,
+		InvalidArtifact,
+		PublishConflict,
+	}
+}
 
 // Error pairs a stable Code with a sanitized user-facing message and optional
 // underlying cause for Go errors.Is / errors.As inspection.

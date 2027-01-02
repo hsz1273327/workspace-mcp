@@ -70,3 +70,12 @@ func TestErrcodeToolResultNeverLeaksRawCause(t *testing.T) {
 		})
 	}
 }
+
+func TestClassifyErrCodeExhaustiveOverAllCodes(t *testing.T) {
+	for _, code := range errcode.All() {
+		cat, reason, ok := classifyErrCode(code)
+		if !ok || cat == "" || reason == "" {
+			t.Fatalf("classifyErrCode(%q) = (%q, %q, %v); want classified", code, cat, reason, ok)
+		}
+	}
+}

@@ -99,6 +99,9 @@ func NewRedisStore(opts RedisOptions) (*RedisStore, error) {
 	if err != nil {
 		return nil, fmt.Errorf("parse redis url: %w", err)
 	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return nil, errors.New("redis url must not contain query parameters or fragments")
+	}
 
 	var useTLS bool
 	switch strings.ToLower(u.Scheme) {

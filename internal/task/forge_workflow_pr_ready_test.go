@@ -5,6 +5,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -19,8 +20,8 @@ func setupPRReadyTestManager(t *testing.T, ghExit, teaExit string) (*Manager, st
 	binDir := t.TempDir()
 	ghLog := filepath.Join(binDir, "gh.args")
 	teaLog := filepath.Join(binDir, "tea.args")
-	ghScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + ghLog + "\necho \"marked ready\"\nexit " + ghExit + "\n"
-	teaScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + teaLog + "\necho \"marked ready\"\nexit " + teaExit + "\n"
+	ghScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + shellSingleQuote(ghLog) + "\necho \"marked ready\"\nexit " + ghExit + "\n"
+	teaScript := "#!/bin/sh\nprintf '%s\\n' \"$*\" >> " + shellSingleQuote(teaLog) + "\necho \"marked ready\"\nexit " + teaExit + "\n"
 	if err := os.WriteFile(filepath.Join(binDir, "gh"), []byte(ghScript), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -126,7 +127,8 @@ func TestForgeWorkflowPRReadyTeaCLIContract(t *testing.T) {
 	if err != nil {
 		t.Fatalf("tea pulls edit --help failed: %v\n%s", err, string(out))
 	}
-	if !strings.Contains(string(out), "--ready") {
-		t.Fatalf("tea pulls edit --help does not advertise --ready flag:\n%s", string(out))
+	readyFlagPattern := regexp.MustCompile(`(?m)^\s*(?:-[A-Za-z],\s*)?--ready(?:\s|$)`)
+	if !readyFlagPattern.Match(out) {
+		t.Fatalf("tea pulls edit --help does not declare boolean --ready flag:\n%s", string(out))
 	}
 }
