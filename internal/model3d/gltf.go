@@ -5,9 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net/url"
 	"strings"
-	"unicode/utf8"
 )
 
 const (
@@ -16,6 +14,12 @@ const (
 	glbChunkBIN  = 0x004E4942 // "BIN\0" little-endian
 	glbHeaderLen = 12
 )
+
+type gltfPrimitive struct {
+	Mode       optionalInt            `json:"mode"`
+	Indices    *int                   `json:"indices"`
+	Attributes map[string]optionalInt `json:"attributes"`
+}
 
 type gltfDocument struct {
 	Asset struct {
@@ -44,19 +48,15 @@ type gltfDocument struct {
 		Count         optionalInt `json:"count"`
 	} `json:"accessors"`
 	Meshes []struct {
-		Primitives []struct {
-			Mode       optionalInt            `json:"mode"`
-			Indices    *int                   `json:"indices"`
-			Attributes map[string]optionalInt `json:"attributes"`
-		} `json:"primitives"`
+		Primitives []*gltfPrimitive `json:"primitives"`
 	} `json:"meshes"`
 	Nodes []struct {
-		Mesh     *int  `json:"mesh"`
-		Children []int `json:"children"`
+		Mesh     *int        `json:"mesh"`
+		Children []strictInt `json:"children"`
 	} `json:"nodes"`
 	Scene  int `json:"scene"`
 	Scenes []struct {
-		Nodes []int `json:"nodes"`
+		Nodes []strictInt `json:"nodes"`
 	} `json:"scenes"`
 }
 
@@ -209,7 +209,10 @@ func validateGLTFViewerCaps(doc *gltfDocument, actualBufLens []int64, binData []
 		if meshIdx < 0 || meshIdx >= len(doc.Meshes) {
 			return nil
 		}
-		for _, prim := range doc.Meshes[meshIdx].Primitives {
+		for primIdx, prim := range doc.Meshes[meshIdx].Primitives {
+			if prim == nil {
+				return fmt.Errorf("glTF mesh[%d].primitives[%d] is null", meshIdx, primIdx)
+			}
 			if prim.Mode.Present && (prim.Mode.IsNull || prim.Mode.Value != 4) {
 				continue
 			}
@@ -268,7 +271,7 @@ func validateGLTFViewerCaps(doc *gltfDocument, actualBufLens []int64, binData []
 			}
 		}
 		for _, child := range node.Children {
-			if err := walk(child, depth+1); err != nil {
+			if err := walk(int(child), depth+1); err != nil {
 				return err
 			}
 		}
@@ -277,7 +280,7 @@ func validateGLTFViewerCaps(doc *gltfDocument, actualBufLens []int64, binData []
 	}
 	if doc.Scene >= 0 && doc.Scene < len(doc.Scenes) && len(doc.Scenes[doc.Scene].Nodes) > 0 {
 		for _, n := range doc.Scenes[doc.Scene].Nodes {
-			if err := walk(n, 0); err != nil {
+			if err := walk(int(n), 0); err != nil {
 				return err
 			}
 		}
@@ -293,6 +296,22 @@ func validateGLTFViewerCaps(doc *gltfDocument, actualBufLens []int64, binData []
 	if totalTris == 0 {
 		return errors.New("glTF/GLB contains no triangle primitives")
 	}
+	return nil
+}
+
+type strictInt int
+
+func (s *strictInt) UnmarshalJSON(data []byte) error {
+	//Why: Go encoding/json silently coerces JSON null elements in []int to 0, whereas
+	// viewer3d_parsers.js treats null node/child entries as missing; fail closed instead.
+	if strings.TrimSpace(string(data)) == "null" {
+		return errors.New("unexpected null integer in glTF metadata")
+	}
+	var v int
+	if err := json.Unmarshal(data, &v); err != nil {
+		return err
+	}
+	*s = strictInt(v)
 	return nil
 }
 
@@ -419,64 +438,6 @@ func resolveGLTFAccessor(doc *gltfDocument, actualBufLens []int64, idx int) (glt
 		numComp:     numComp,
 		count:       count,
 	}, true, nil
-}
-
-func dataURIDecodedLen(uri string) (int64, error) {
-	comma := strings.IndexByte(uri, ',')
-	if comma < 0 {
-		return 0, errors.New("malformed data: URI (missing comma)")
-	}
-	meta := strings.ToLower(uri[5:comma])
-	payload := uri[comma+1:]
-	if strings.Contains(meta, ";base64") {
-		//Why: Compute decoded base64 byte length in a single zero-alloc pass matching
-		// browser WHATWG atob() (ignores ASCII whitespace, validates alphabet/padding).
-		var n, pad int64
-		for i := 0; i < len(payload); i++ {
-			c := payload[i]
-			switch {
-			case c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r':
-				continue
-			case c == '=':
-				pad++
-				if pad > 2 {
-					return 0, errors.New("invalid base64 padding in data: URI")
-				}
-				n++
-			case (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/':
-				if pad > 0 {
-					return 0, errors.New("invalid base64 character after padding in data: URI")
-				}
-				n++
-			default:
-				return 0, errors.New("invalid base64 character in data: URI")
-			}
-		}
-		if n == 0 {
-			return 0, nil
-		}
-		if pad > 0 {
-			if n%4 != 0 {
-				return 0, errors.New("invalid base64 padded length in data: URI")
-			}
-			return (n/4)*3 - pad, nil
-		}
-		switch n % 4 {
-		case 0:
-			return (n / 4) * 3, nil
-		case 2:
-			return (n/4)*3 + 1, nil
-		case 3:
-			return (n/4)*3 + 2, nil
-		default:
-			return 0, errors.New("invalid base64 length in data: URI")
-		}
-	}
-	decoded, err := url.PathUnescape(payload)
-	if err != nil || !utf8.ValidString(decoded) {
-		return 0, errors.New("invalid percent-encoded data: URI")
-	}
-	return int64(len(decoded)), nil
 }
 
 // supportedRequiredGLTFExtensions is the explicit allowlist of glTF 2.0

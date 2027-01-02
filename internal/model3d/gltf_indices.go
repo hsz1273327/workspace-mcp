@@ -96,26 +96,88 @@ func gltfBufferBytes(doc *gltfDocument, binData []byte, decodedBufs [][]byte, bu
 	return decoded, nil
 }
 
-func decodeDataURI(uri string) ([]byte, error) {
+func parseDataURIParts(uri string) (isBase64 bool, payload string, err error) {
 	comma := strings.IndexByte(uri, ',')
 	if comma < 0 {
-		return nil, errors.New("malformed data: URI (missing comma)")
+		return false, "", errors.New("malformed data: URI (missing comma)")
 	}
 	meta := strings.ToLower(uri[5:comma])
-	payload := uri[comma+1:]
-	if strings.Contains(meta, ";base64") {
-		clean := make([]byte, 0, len(payload))
-		for i := 0; i < len(payload); i++ {
-			c := payload[i]
-			if c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r' {
-				continue
+	return strings.Contains(meta, ";base64"), uri[comma+1:], nil
+}
+
+func isATOBWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\f' || c == '\r'
+}
+
+// inspectBase64ATOB validates a base64 payload under browser WHATWG atob() rules
+// in a single zero-alloc pass, returning decoded byte length, stripped ASCII
+// length, and whether '=' padding is present.
+func inspectBase64ATOB(payload string) (decodedLen int64, cleanLen int, hasPad bool, err error) {
+	//Why: Browser WHATWG atob() strips ASCII whitespace (including \f) and accepts
+	// both padded and unpadded base64; validating once here keeps length checks
+	// zero-alloc and guarantees dataURIDecodedLen and decodeDataURI cannot drift.
+	var n, pad int64
+	for i := 0; i < len(payload); i++ {
+		c := payload[i]
+		switch {
+		case isATOBWhitespace(c):
+			continue
+		case c == '=':
+			pad++
+			if pad > 2 {
+				return 0, 0, false, errors.New("invalid base64 padding in data: URI")
 			}
-			clean = append(clean, c)
+			n++
+		case (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/':
+			if pad > 0 {
+				return 0, 0, false, errors.New("invalid base64 character after padding in data: URI")
+			}
+			n++
+		default:
+			return 0, 0, false, errors.New("invalid base64 character in data: URI")
 		}
-		if len(clean) == 0 {
+	}
+	if n == 0 {
+		return 0, 0, false, nil
+	}
+	if pad > 0 {
+		if n%4 != 0 {
+			return 0, 0, false, errors.New("invalid base64 padded length in data: URI")
+		}
+		return (n/4)*3 - pad, int(n), true, nil
+	}
+	switch n % 4 {
+	case 0:
+		return (n / 4) * 3, int(n), false, nil
+	case 2:
+		return (n/4)*3 + 1, int(n), false, nil
+	case 3:
+		return (n/4)*3 + 2, int(n), false, nil
+	default:
+		return 0, 0, false, errors.New("invalid base64 length in data: URI")
+	}
+}
+
+func decodeDataURI(uri string) ([]byte, error) {
+	isBase64, payload, err := parseDataURIParts(uri)
+	if err != nil {
+		return nil, err
+	}
+	if isBase64 {
+		_, cleanLen, hasPad, err := inspectBase64ATOB(payload)
+		if err != nil {
+			return nil, err
+		}
+		if cleanLen == 0 {
 			return nil, nil
 		}
-		if clean[len(clean)-1] == '=' {
+		clean := make([]byte, 0, cleanLen)
+		for i := 0; i < len(payload); i++ {
+			if !isATOBWhitespace(payload[i]) {
+				clean = append(clean, payload[i])
+			}
+		}
+		if hasPad {
 			return base64.StdEncoding.DecodeString(string(clean))
 		}
 		return base64.RawStdEncoding.DecodeString(string(clean))
@@ -125,4 +187,20 @@ func decodeDataURI(uri string) ([]byte, error) {
 		return nil, errors.New("invalid percent-encoded data: URI")
 	}
 	return []byte(decoded), nil
+}
+
+func dataURIDecodedLen(uri string) (int64, error) {
+	isBase64, payload, err := parseDataURIParts(uri)
+	if err != nil {
+		return 0, err
+	}
+	if isBase64 {
+		decodedLen, _, _, err := inspectBase64ATOB(payload)
+		return decodedLen, err
+	}
+	decoded, err := url.PathUnescape(payload)
+	if err != nil || !utf8.ValidString(decoded) {
+		return 0, errors.New("invalid percent-encoded data: URI")
+	}
+	return int64(len(decoded)), nil
 }

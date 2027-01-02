@@ -472,6 +472,19 @@ func TestValidateGLTFIndicesComponentTypeAndBounds(t *testing.T) {
 	b64OOBIdx := "data:application/octet-stream;base64," + base64.StdEncoding.EncodeToString([]byte{0, 1, 3})
 	pctValidIdx := "data:application/octet-stream,%00%01%02"
 	pctOOBIdx := "data:application/octet-stream,%00%01%03"
+	uri36 := zeroDataURI(36)
+	indicesNullFallback := []byte(fmt.Sprintf(
+		`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":null}]}]}`,
+		uri36,
+	))
+	indicesOutOfRangeFallback := []byte(fmt.Sprintf(
+		`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":99}]}]}`,
+		uri36,
+	))
+	indicesNullBufferView := []byte(fmt.Sprintf(
+		`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3},{"bufferView":null,"componentType":5123,"type":"SCALAR","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0},"indices":1}]}]}`,
+		uri36,
+	))
 
 	cases := []struct {
 		name    string
@@ -487,6 +500,8 @@ func TestValidateGLTFIndicesComponentTypeAndBounds(t *testing.T) {
 		{"vec4_floor_in_bounds", "a.glb", makeIndexedGLB("VEC4", 2, 32, 5121, "SCALAR", 3, 0, []byte{0, 1, 1}), false},
 		{"gltf_base64_in_bounds", "a.gltf", makeIndexedGLTF(b64ValidIdx, 3), false},
 		{"gltf_percent_in_bounds", "a.gltf", makeIndexedGLTF(pctValidIdx, 3), false},
+		{"indices_null_fallback_non_indexed", "a.gltf", indicesNullFallback, false},
+		{"indices_out_of_range_fallback_non_indexed", "a.gltf", indicesOutOfRangeFallback, false},
 		// Deny cases: componentType / type
 		{"i8_signed_rejected", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5120, "SCALAR", 3, 0, []byte{0, 1, 2}), true},
 		{"i16_signed_rejected", "a.glb", makeIndexedGLB("VEC3", 3, 36, 5122, "SCALAR", 3, 0, u16Bytes(0, 1, 2)), true},
@@ -501,6 +516,7 @@ func TestValidateGLTFIndicesComponentTypeAndBounds(t *testing.T) {
 		{"vec4_floor_oob", "a.glb", makeIndexedGLB("VEC4", 2, 32, 5121, "SCALAR", 3, 0, []byte{0, 1, 2}), true},
 		{"gltf_base64_oob", "a.gltf", makeIndexedGLTF(b64OOBIdx, 3), true},
 		{"gltf_percent_oob", "a.gltf", makeIndexedGLTF(pctOOBIdx, 3), true},
+		{"indices_null_buffer_view_rejected", "a.gltf", indicesNullBufferView, true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -558,6 +574,21 @@ func TestValidateGLTFNullMetadataParity(t *testing.T) {
 			name:    "position_null_alongside_valid_prim_allowed",
 			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":null}},{"attributes":{"POSITION":0}}]}]}`, uri36),
 			wantErr: false,
+		},
+		{
+			name:    "scenes_nodes_null_rejected",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0}],"scene":0,"scenes":[{"nodes":[null]}]}`, uri36),
+			wantErr: true,
+		},
+		{
+			name:    "nodes_children_null_rejected",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":[{"mesh":0,"children":[null]}],"scene":0,"scenes":[{"nodes":[0]}]}`, uri36),
+			wantErr: true,
+		},
+		{
+			name:    "primitives_null_element_rejected",
+			json:    fmt.Sprintf(`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[null,{"attributes":{"POSITION":0}}]}]}`, uri36),
+			wantErr: true,
 		},
 	}
 	for _, tc := range cases {
