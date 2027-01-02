@@ -221,10 +221,12 @@ exit 0
 
 func TestGitReleasePolicyTypedErrorMappings(t *testing.T) {
 	repoDir := t.TempDir()
+	env := sanitizedTestEnv()
 	runGit := func(args ...string) {
 		t.Helper()
 		cmd := exec.Command("git", args...)
 		cmd.Dir = repoDir
+		cmd.Env = env
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("git %v failed: %v\n%s", args, err, string(out))
 		}
@@ -232,19 +234,19 @@ func TestGitReleasePolicyTypedErrorMappings(t *testing.T) {
 	runGit("init")
 	runGit("remote", "add", "origin", "https://github.com/org/repo.git")
 
-	err := verifyRemoteReleaseAlignment(context.Background(), repoDir, repoDir, os.Environ(), "", "v1.0.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nil)
+	err := verifyRemoteReleaseAlignment(context.Background(), repoDir, repoDir, env, "", "v1.0.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nil)
 	if code, ok := errcode.CodeOf(err); !ok || code != errcode.PolicyBlocked {
 		t.Fatalf("nil lsRemoteFn CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.PolicyBlocked, err)
 	}
 
-	err = verifyRemoteReleaseAlignment(context.Background(), repoDir, repoDir, os.Environ(), "", "v1.0.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", func(context.Context, ...string) (map[string]string, error) {
+	err = verifyRemoteReleaseAlignment(context.Background(), repoDir, repoDir, env, "", "v1.0.0", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", func(context.Context, ...string) (map[string]string, error) {
 		return map[string]string{"refs/tags/v1.0.0": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"}, nil
 	})
 	if code, ok := errcode.CodeOf(err); !ok || code != errcode.PolicyBlocked {
 		t.Fatalf("tag mismatch CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.PolicyBlocked, err)
 	}
 
-	_, _, err = resolveReleaseCommitOID(context.Background(), repoDir, repoDir, os.Environ(), "nonexistent-ref-xyz", "v1.0.0")
+	_, _, err = resolveReleaseCommitOID(context.Background(), repoDir, repoDir, env, "nonexistent-ref-xyz", "v1.0.0")
 	if code, ok := errcode.CodeOf(err); !ok || code != errcode.InvalidParams {
 		t.Fatalf("unresolved target ref CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.InvalidParams, err)
 	}
@@ -254,26 +256,26 @@ func TestGitReleasePolicyTypedErrorMappings(t *testing.T) {
 		t.Fatalf("invalid ref syntax CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.InvalidParams, err)
 	}
 
-	_, _, err = listGitTreeFiles(context.Background(), t.TempDir(), "", os.Environ(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	_, _, err = listGitTreeFiles(context.Background(), t.TempDir(), "", env, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecFailed {
 		t.Fatalf("unopenable repo listGitTreeFiles CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.ExecFailed, err)
 	}
 
 	canceledCtx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, err = listGitTreeFiles(canceledCtx, repoDir, "", os.Environ(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	_, _, err = listGitTreeFiles(canceledCtx, repoDir, "", env, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecFailed || !errors.Is(err, context.Canceled) {
 		t.Fatalf("canceled listGitTreeFiles = (%q, %v, %v), want ExecFailed + Canceled", code, ok, err)
 	}
 
 	expiredCtx, expiredCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
 	defer expiredCancel()
-	err = checkReleaseBilingualDocs(expiredCtx, repoDir, repoDir, os.Environ(), "HEAD", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nil, nil, effectiveGitCommitPolicy{checkBilingualLinks: true})
+	err = checkReleaseBilingualDocs(expiredCtx, repoDir, repoDir, env, "HEAD", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nil, nil, effectiveGitCommitPolicy{checkBilingualLinks: true})
 	if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecTimeout || !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("expired checkReleaseBilingualDocs = (%q, %v, %v), want ExecTimeout + DeadlineExceeded", code, ok, err)
 	}
 
-	err = checkReleaseBilingualDocs(context.Background(), t.TempDir(), "", os.Environ(), "HEAD", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", []string{"README.md"}, map[string]string{"README.md": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, effectiveGitCommitPolicy{checkBilingualLinks: true})
+	err = checkReleaseBilingualDocs(context.Background(), t.TempDir(), "", env, "HEAD", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", []string{"README.md"}, map[string]string{"README.md": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, effectiveGitCommitPolicy{checkBilingualLinks: true})
 	if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecFailed {
 		t.Fatalf("unopenable repo checkReleaseBilingualDocs CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.ExecFailed, err)
 	}
@@ -288,12 +290,13 @@ func TestGitReleasePolicyTypedErrorMappings(t *testing.T) {
 	runGit("commit", "-m", "init")
 	headCmd := exec.Command("git", "rev-parse", "HEAD")
 	headCmd.Dir = repoDir
+	headCmd.Env = env
 	headOut, headErr := headCmd.Output()
 	if headErr != nil {
 		t.Fatalf("git rev-parse HEAD: %v", headErr)
 	}
 	runGit("update-ref", "refs/custom/release", strings.TrimSpace(string(headOut)))
-	if _, _, _, err := resolveRemoteTargetSpec(context.Background(), repoDir, repoDir, os.Environ(), "refs/custom/release", "v1.0.0"); err == nil {
+	if _, _, _, err := resolveRemoteTargetSpec(context.Background(), repoDir, repoDir, env, "refs/custom/release", "v1.0.0"); err == nil {
 		t.Fatalf("expected PolicyBlocked for unsupported target namespace")
 	} else if code, ok := errcode.CodeOf(err); !ok || code != errcode.PolicyBlocked {
 		t.Fatalf("unsupported namespace CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.PolicyBlocked, err)
@@ -315,15 +318,15 @@ func TestWorkflowIssueCloseDuplicateCommentTimeoutReturnsExecTimeout(t *testing.
 		t.Fatalf("NewPathGuard: %v", err)
 	}
 	mgr := NewManager(guard, wsruntime.NewRouter(wsruntime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 8192, nil), Limits{
-		DefaultSyncTimeout: 600 * time.Millisecond,
-		MaxSyncTimeout:     2 * time.Second,
+		DefaultSyncTimeout: 1500 * time.Millisecond,
+		MaxSyncTimeout:     3 * time.Second,
 		Sandbox:            security.SandboxConfig{Mode: security.SandboxOff},
 	})
 	t.Cleanup(mgr.Shutdown)
 
 	binDir := t.TempDir()
 	ghStub := filepath.Join(binDir, "gh")
-	script := "#!/bin/sh\nif [ \"$1\" = \"issue\" ] && [ \"$2\" = \"comment\" ]; then\n  sleep 5\nfi\necho \"closed\"\nexit 0\n"
+	script := "#!/bin/sh\nif [ \"$1\" = \"issue\" ] && [ \"$2\" = \"comment\" ]; then\n  sleep 10\nfi\necho \"closed\"\nexit 0\n"
 	if err := os.WriteFile(ghStub, []byte(script), 0o755); err != nil {
 		t.Fatalf("write gh stub: %v", err)
 	}
