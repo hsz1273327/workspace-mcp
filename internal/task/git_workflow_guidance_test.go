@@ -428,6 +428,31 @@ func TestGitWorkflowGuidanceConfirmationModes(t *testing.T) {
 		t.Fatalf("feature/ auto_run branch_create mismatch:\ngot:  %q\nwant: %q", res.WorkflowGuidance, wantFeatureAuto)
 	}
 
+	for _, tc := range []struct {
+		branch string
+		want   string
+	}{
+		{"fix/auto-demo", workflow.FixBranchCreateGuidance + " " + workflow.ConfirmationPolicyAutoRun + " " + workflow.FixBranchSwitchGuidance + " Design docs: v0.6.0.md."},
+		{"doc/auto-demo", workflow.DocBranchCreateGuidance + " " + workflow.ConfirmationPolicyAutoRun + " " + workflow.DocBranchSwitchGuidance},
+		{"assets/auto-demo", workflow.AssetsBranchCreateGuidance + " " + workflow.ConfirmationPolicyAutoRun + " " + workflow.AssetsBranchSwitchGuidance},
+	} {
+		res, err = autoMgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+			Action:  "branch_create",
+			Project: proj,
+			WorkDir: proj,
+			Branch:  tc.branch,
+		})
+		if err != nil {
+			t.Fatalf("branch_create %s: %v", tc.branch, err)
+		}
+		if res.ExitCode != 0 || res.WorkflowGuidance != tc.want {
+			t.Fatalf("%s auto_run branch_create mismatch:\ngot:  %q\nwant: %q", tc.branch, res.WorkflowGuidance, tc.want)
+		}
+		if strings.Contains(res.WorkflowGuidance, "confirm target") || strings.Contains(res.WorkflowGuidance, "before coding or editing files, pause") {
+			t.Fatalf("%s auto_run branch_create leaked unconditional confirmation wording: %q", tc.branch, res.WorkflowGuidance)
+		}
+	}
+
 	res, err = autoMgr.RunGitWorkflow(ctx, GitWorkflowRequest{
 		Action:  "branch_create",
 		Project: proj,

@@ -383,10 +383,8 @@ func validateExecutionConfig(exec ExecutionConfig, srv ServerConfig) error {
 	if exec.WorkflowGuidance.ReviewLessonReminderInterval < 0 {
 		return errors.New("execution.workflow_guidance.review_lesson_reminder_interval cannot be negative")
 	}
-	if exec.WorkflowGuidance.ConfirmationMode != "" {
-		if _, ok := workflow.ParseConfirmationMode(exec.WorkflowGuidance.ConfirmationMode); !ok {
-			return fmt.Errorf("invalid execution.workflow_guidance.confirmation_mode %q (must be %q or %q)", exec.WorkflowGuidance.ConfirmationMode, workflow.ConfirmationModeOwnerCheck, workflow.ConfirmationModeAutoRun)
-		}
+	if _, ok := workflow.ParseConfirmationMode(exec.WorkflowGuidance.ConfirmationMode); !ok {
+		return fmt.Errorf("invalid execution.workflow_guidance.confirmation_mode %q (must be %q or %q)", exec.WorkflowGuidance.ConfirmationMode, workflow.ConfirmationModeOwnerCheck, workflow.ConfirmationModeAutoRun)
 	}
 	sandboxMode := strings.ToLower(strings.TrimSpace(exec.Sandbox.Mode))
 	switch sandboxMode {

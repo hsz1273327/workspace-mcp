@@ -709,6 +709,12 @@ func TestBuildBranchGuidanceForActionWithMode_TwoTierAndImmutableHardGates(t *te
 		if !strings.Contains(gotAuto, ConfirmationPolicyAutoRun) || strings.Contains(gotAuto, ConfirmationPolicyOwnerCheck) {
 			t.Fatalf("%s auto_run create mismatch: %q", branch, gotAuto)
 		}
+		// auto_run OnCreate copy must not contain unconditional Owner-confirmation mandates.
+		for _, forbidden := range []string{"with the Owner; align", "asking the Owner's preference", "confirm target", "context from the Owner"} {
+			if strings.Contains(gotAuto, forbidden) {
+				t.Fatalf("%s auto_run create contains contradictory unconditional confirmation wording %q: %q", branch, forbidden, gotAuto)
+			}
+		}
 		// Unknown/empty mode fails safe to owner_check.
 		gotFallback := BuildBranchGuidanceForActionWithMode(branch, ActionBranchCreate, repo, ConfirmationMode("bogus"))
 		if gotFallback != gotOwner {
@@ -731,8 +737,8 @@ func TestBuildBranchGuidanceForActionWithMode_TwoTierAndImmutableHardGates(t *te
 		"ReviewBranchSwitchGuidance": ReviewBranchSwitchGuidance,
 		"FullReviewGuidanceClosure":  FullReviewGuidanceClosure,
 	} {
-		if !strings.Contains(text, "explicit Owner approval") || !strings.Contains(text, "wait for Owner approval before merge") {
-			t.Errorf("%s missing immutable Owner-approval hard gates: %q", name, text)
+		if !strings.Contains(text, "explicit Owner approval") || !strings.Contains(text, "wait for Owner approval before merge or release") {
+			t.Errorf("%s missing immutable Owner-approval hard gates (split/merge/release): %q", name, text)
 		}
 	}
 

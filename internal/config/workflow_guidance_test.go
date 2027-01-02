@@ -100,15 +100,17 @@ execution:
 			t.Fatalf("expected invalid confirmation_mode %q to fail validation", badMode)
 		}
 	}
-	// Explicit whitespace-only YAML confirmation_mode must also fail closed.
+	// Explicit empty or whitespace-only YAML confirmation_mode must also fail closed.
 	t.Setenv("WORKSPACE_MCP_WORKFLOW_GUIDANCE_CONFIRMATION_MODE", "")
-	rawBlankMode := raw + "    confirmation_mode: \"   \"\n"
-	blankModePath := filepath.Join(dir, "config-blank-mode.yaml")
-	if err := os.WriteFile(blankModePath, []byte(rawBlankMode), 0o600); err != nil {
-		t.Fatalf("write blank confirmation_mode config: %v", err)
-	}
-	if _, err := Load(blankModePath); err == nil {
-		t.Fatalf("expected whitespace-only YAML confirmation_mode to fail validation")
+	for i, badYAMLMode := range []string{`""`, `"   "`} {
+		rawBadMode := raw + "    confirmation_mode: " + badYAMLMode + "\n"
+		badModePath := filepath.Join(dir, "config-bad-mode-"+string(rune('0'+i))+".yaml")
+		if err := os.WriteFile(badModePath, []byte(rawBadMode), 0o600); err != nil {
+			t.Fatalf("write bad confirmation_mode config (%s): %v", badYAMLMode, err)
+		}
+		if _, err := Load(badModePath); err == nil {
+			t.Fatalf("expected YAML confirmation_mode %s to fail validation", badYAMLMode)
+		}
 	}
 
 	t.Setenv("WORKSPACE_MCP_WORKFLOW_GUIDANCE_CONFIRMATION_MODE", "auto_run")
