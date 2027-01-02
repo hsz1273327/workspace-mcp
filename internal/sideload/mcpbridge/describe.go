@@ -9,6 +9,8 @@ import (
 )
 
 const (
+	// MaxDirectDescriptionRunes caps non-compact direct-mode tool descriptions to bound tools/list size.
+	MaxDirectDescriptionRunes = 4096
 	// MaxDirectCompactRunes caps direct-mode tool descriptions when compact_descriptions=true.
 	MaxDirectCompactRunes = 200
 	// MaxActionSummaryRunes caps per-action summary strings in describe output.
@@ -21,12 +23,12 @@ const (
 	describeGuidanceFooter = `Use action="describe" (optionally with target_action) for full documentation and input schemas.`
 )
 
-// FormatDirectDescription returns the full trimmed description or a bounded
-// first-paragraph summary when compact is true.
+// FormatDirectDescription returns a bounded trimmed description (capped at
+// MaxDirectDescriptionRunes) or a compact first-paragraph summary when compact is true.
 func FormatDirectDescription(desc string, compact bool) string {
 	trimmed := strings.TrimSpace(desc)
 	if !compact {
-		return trimmed
+		return truncateRunes(trimmed, MaxDirectDescriptionRunes)
 	}
 	return firstParagraphSummary(trimmed, MaxDirectCompactRunes)
 }

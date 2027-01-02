@@ -19,6 +19,7 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/preview"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/sideload/mcpbridge"
 	"github.com/hsz1273327/workspace-mcp/internal/subagent"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
 	"github.com/hsz1273327/workspace-mcp/internal/workflow"
@@ -28,6 +29,7 @@ import (
 var version = "dev"
 
 func main() {
+	mcpbridge.DefaultClientVersion = version
 	if security.MaybeRunLandlockHelper() {
 		return
 	}

@@ -170,10 +170,8 @@ func Default() *Config {
 // clampDerivedBGWaitDefaults preserves backward compatibility for existing configs
 // that set server.write_timeout <= 60s without explicitly configuring bg_wait timeouts.
 func clampDerivedBGWaitDefaults(cfg *Config, meta configLoadMeta) {
-	if cfg.Server.WriteTimeout.Duration <= 0 || meta.explicitMaxBGWaitTimeout {
-		return
-	}
-	if cfg.Execution.MaxBGWaitTimeout.Duration >= cfg.Server.WriteTimeout.Duration {
+	if cfg.Server.WriteTimeout.Duration > 0 && !meta.explicitMaxBGWaitTimeout &&
+		cfg.Execution.MaxBGWaitTimeout.Duration >= cfg.Server.WriteTimeout.Duration {
 		clamped := cfg.Server.WriteTimeout.Duration - time.Second
 		if clamped <= 0 {
 			clamped = cfg.Server.WriteTimeout.Duration / 2
@@ -182,7 +180,8 @@ func clampDerivedBGWaitDefaults(cfg *Config, meta configLoadMeta) {
 			cfg.Execution.MaxBGWaitTimeout = Duration{Duration: clamped}
 		}
 	}
-	if !meta.explicitDefaultBGWaitTimeout && cfg.Execution.DefaultBGWaitTimeout.Duration > cfg.Execution.MaxBGWaitTimeout.Duration {
+	if !meta.explicitDefaultBGWaitTimeout && cfg.Execution.MaxBGWaitTimeout.Duration > 0 &&
+		cfg.Execution.DefaultBGWaitTimeout.Duration > cfg.Execution.MaxBGWaitTimeout.Duration {
 		cfg.Execution.DefaultBGWaitTimeout = cfg.Execution.MaxBGWaitTimeout
 	}
 }

@@ -24,14 +24,14 @@ type bridgeRoundTripper struct {
 	maxResponseBytes int64
 }
 
-func newBridgeHTTPClient(cfg ServerConfig) (*http.Client, *redact.Redactor, error) {
+func newBridgeHTTPClient(cfg ServerConfig) (*http.Client, *httpx.Client, *redact.Redactor, error) {
 	maxResp := cfg.MaxResponseBytes
 	if maxResp <= 0 {
 		maxResp = defaultMaxResponseBytes
 	}
 	baseURL, err := netguard.ValidateSideloadBaseURL(cfg.URL, cfg.AllowPrivateDNS)
 	if err != nil {
-		return nil, nil, errcode.Wrap(errcode.InvalidParams, "invalid sideload MCP URL", err)
+		return nil, nil, nil, errcode.Wrap(errcode.InvalidParams, "invalid sideload MCP URL", err)
 	}
 	hc, err := httpx.NewClient(httpx.ClientConfig{
 		BaseURL:          cfg.URL,
@@ -43,11 +43,11 @@ func newBridgeHTTPClient(cfg ServerConfig) (*http.Client, *redact.Redactor, erro
 		ResolveIPs:       cfg.ResolveIPs,
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	hdrs, redactor, err := hc.PrepareHeaders(cfg.Headers, cfg.HeadersEnv)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	//Why: httpx sets Accept-Encoding: gzip, deflate for its own decompressor, whereas
 	// StreamableClientTransport reads resp.Body directly with DisableCompression=true.
@@ -62,7 +62,7 @@ func newBridgeHTTPClient(cfg ServerConfig) (*http.Client, *redact.Redactor, erro
 		headers:          hdrs,
 		maxResponseBytes: maxResp,
 	}
-	return stdClient, redactor, nil
+	return stdClient, hc, redactor, nil
 }
 
 func (rt *bridgeRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
@@ -112,11 +112,17 @@ func (b *boundedReadCloser) Read(p []byte) (int, error) {
 		//Why: Probe one byte into a scratch buffer so callers never receive bytes
 		// beyond max_response_bytes before observing ResponseTooLarge.
 		var probe [1]byte
-		n, err := b.rc.Read(probe[:])
-		if n > 0 {
-			return 0, errcode.Newf(errcode.ResponseTooLarge, "upstream MCP response exceeds limit of %d bytes", b.limit)
+		const maxZeroReads = 16
+		for i := 0; i < maxZeroReads; i++ {
+			n, err := b.rc.Read(probe[:])
+			if n > 0 {
+				return 0, errcode.Newf(errcode.ResponseTooLarge, "upstream MCP response exceeds limit of %d bytes", b.limit)
+			}
+			if err != nil {
+				return 0, err
+			}
 		}
-		return 0, err
+		return 0, io.ErrNoProgress
 	}
 	remaining := b.limit - b.read
 	if int64(len(p)) > remaining {

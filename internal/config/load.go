@@ -59,19 +59,24 @@ func LoadBytes(raw []byte, format string) (*RuntimePlan, error) {
 	if len(raw) > MaxConfigBytes {
 		return nil, fmt.Errorf("config payload exceeds maximum size of %d bytes", MaxConfigBytes)
 	}
+	normFormat := strings.ToLower(strings.TrimSpace(format))
+	switch normFormat {
+	case "", "yaml", "yml", "json":
+	default:
+		return nil, fmt.Errorf("unsupported config format %q (expected yaml or json)", format)
+	}
+
 	cfg := Default()
 	var meta configLoadMeta
 
 	if len(bytes.TrimSpace(raw)) > 0 {
 		var canonical []byte
 		var err error
-		switch strings.ToLower(strings.TrimSpace(format)) {
+		switch normFormat {
 		case "json":
 			canonical, meta, err = strictJSONToCanonical(raw)
 		case "", "yaml", "yml":
 			canonical, meta, err = strictYAMLToCanonical(raw)
-		default:
-			return nil, fmt.Errorf("unsupported config format %q (expected yaml or json)", format)
 		}
 		if err != nil {
 			return nil, err
@@ -107,11 +112,14 @@ func isSchemaSubtreePath(path []string) bool {
 	if len(path) < 6 {
 		return false
 	}
-	if path[0] != "sideload" || path[1] != "custom_api_tools" || path[2] != "[]" ||
-		path[3] != "endpoints" || path[4] != "[]" {
+	if !strings.EqualFold(path[0], "sideload") ||
+		!strings.EqualFold(path[1], "custom_api_tools") ||
+		path[2] != "[]" ||
+		!strings.EqualFold(path[3], "endpoints") ||
+		path[4] != "[]" {
 		return false
 	}
-	switch path[5] {
+	switch strings.ToLower(path[5]) {
 	case "path_schema", "query_schema", "body_schema", "response_schema":
 		return true
 	default:

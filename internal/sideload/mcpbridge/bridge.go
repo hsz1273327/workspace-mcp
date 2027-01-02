@@ -27,7 +27,12 @@ const (
 	defaultMaxConcurrent = 4
 	defaultMaxEventSize  = 1 * 1024 * 1024
 	maxListToolPages     = 100
+	maxDiscoveredTools   = 1000
 )
+
+// DefaultClientVersion is reported in the MCP client Implementation header when
+// ServerConfig.ClientVersion is empty. main overrides this with the build version.
+var DefaultClientVersion = "dev"
 
 // errExposedCollision marks colliding exposed tool names so Start always
 // fails fast regardless of whether a server is marked required=false.
@@ -52,6 +57,7 @@ type ServerConfig struct {
 	AllowRedirects      bool
 	AllowPrivateDNS     bool
 	MaxResponseBytes    int64
+	ClientVersion       string
 	EnvLookup           func(string) (string, bool)
 	ResolveIPs          func(ctx context.Context, host string) ([]netip.Addr, error)
 }
@@ -119,12 +125,13 @@ type StartupWarning struct {
 }
 
 type serverConn struct {
-	name     string
-	timeout  time.Duration
-	sem      chan struct{}
-	session  *mcp.ClientSession
-	redactor *redact.Redactor
-	allowed  map[string]DiscoveredTool
+	name      string
+	timeout   time.Duration
+	sem       chan struct{}
+	session   *mcp.ClientSession
+	httpxCli  *httpx.Client
+	redactor  *redact.Redactor
+	allowed   map[string]DiscoveredTool
 }
 
 // Bridge manages connected downstream Streamable HTTP MCP servers and proxies
@@ -280,14 +287,21 @@ func connectAndDiscover(ctx context.Context, cfg ServerConfig) (*serverConn, Dis
 		}
 	}
 
-	httpClient, redactor, err := newBridgeHTTPClient(cfg)
+	httpClient, hc, redactor, err := newBridgeHTTPClient(cfg)
 	if err != nil {
 		return nil, DiscoveredServer{}, err
 	}
 
+	clientVersion := strings.TrimSpace(cfg.ClientVersion)
+	if clientVersion == "" {
+		clientVersion = strings.TrimSpace(DefaultClientVersion)
+	}
+	if clientVersion == "" {
+		clientVersion = "dev"
+	}
 	client := mcp.NewClient(&mcp.Implementation{
 		Name:    "workspace-mcp",
-		Version: "0.6.0",
+		Version: clientVersion,
 	}, nil)
 	//Why: DisableStandaloneSSE avoids holding open idle GET SSE streams because discovery
 	// is strictly one-shot at startup and CallTool invocations are request-response.
@@ -305,18 +319,21 @@ func connectAndDiscover(ctx context.Context, cfg ServerConfig) (*serverConn, Dis
 
 	session, err := client.Connect(startupCtx, transport, nil)
 	if err != nil {
+		hc.CloseIdleConnections()
 		return nil, DiscoveredServer{}, classifyTransportError(err, ctx, startupCtx, nil, redactor)
 	}
 
 	remoteTools, err := listAllTools(startupCtx, session)
 	if err != nil {
 		_ = session.Close()
+		hc.CloseIdleConnections()
 		return nil, DiscoveredServer{}, classifyTransportError(err, ctx, startupCtx, nil, redactor)
 	}
 
 	discovered, allowedMap, err := filterAndClassifyTools(cfg, prefix, exposeMode, remoteTools, redactor)
 	if err != nil {
 		_ = session.Close()
+		hc.CloseIdleConnections()
 		return nil, DiscoveredServer{}, err
 	}
 
@@ -341,6 +358,7 @@ func connectAndDiscover(ctx context.Context, cfg ServerConfig) (*serverConn, Dis
 		timeout:  timeout,
 		sem:      make(chan struct{}, maxConc),
 		session:  session,
+		httpxCli: hc,
 		redactor: redactor,
 		allowed:  allowedMap,
 	}, ds, nil
@@ -353,6 +371,9 @@ func listAllTools(ctx context.Context, session *mcp.ClientSession) ([]*mcp.Tool,
 		res, err := session.ListTools(ctx, &mcp.ListToolsParams{Cursor: cursor})
 		if err != nil {
 			return nil, err
+		}
+		if len(all)+len(res.Tools) > maxDiscoveredTools {
+			return nil, fmt.Errorf("exceeded maximum %d discovered tools across pages", maxDiscoveredTools)
 		}
 		all = append(all, res.Tools...)
 		if res.NextCursor == "" {
@@ -493,17 +514,31 @@ func sanitizeAnnotations(src *mcp.ToolAnnotations, readOnly bool) *mcp.ToolAnnot
 	return out
 }
 
-// Tools returns a defensive sorted copy of all startup-discovered tools.
+func cloneDiscoveredTool(t DiscoveredTool) DiscoveredTool {
+	cp := t
+	cp.NormalizedInputSchema = bytes.Clone(t.NormalizedInputSchema)
+	if t.Annotations != nil {
+		ann := *t.Annotations
+		cp.Annotations = &ann
+	}
+	return cp
+}
+
+// Tools returns a sorted copy of all startup-discovered tools (cloning slice,
+// normalized schema bytes, and annotation structs; CompiledSchema and SDK
+// InputSchema/OutputSchema remain immutable shared metadata).
 func (b *Bridge) Tools() []DiscoveredTool {
 	if b == nil || len(b.tools) == 0 {
 		return nil
 	}
 	out := make([]DiscoveredTool, len(b.tools))
-	copy(out, b.tools)
+	for i, t := range b.tools {
+		out[i] = cloneDiscoveredTool(t)
+	}
 	return out
 }
 
-// Servers returns a defensive sorted copy of all connected downstream servers.
+// Servers returns a sorted copy of all connected downstream servers and their actions.
 func (b *Bridge) Servers() []DiscoveredServer {
 	if b == nil || len(b.serverList) == 0 {
 		return nil
@@ -512,7 +547,9 @@ func (b *Bridge) Servers() []DiscoveredServer {
 	for i, s := range b.serverList {
 		cp := s
 		cp.Actions = make([]DiscoveredTool, len(s.Actions))
-		copy(cp.Actions, s.Actions)
+		for j, act := range s.Actions {
+			cp.Actions[j] = cloneDiscoveredTool(act)
+		}
 		out[i] = cp
 	}
 	return out
@@ -685,6 +722,11 @@ func (b *Bridge) CloseContext(ctx context.Context) error {
 				}()
 			}
 			wg.Wait()
+			for _, sc := range b.servers {
+				if sc.httpxCli != nil {
+					sc.httpxCli.CloseIdleConnections()
+				}
+			}
 			b.closeErr = errors.Join(errs...)
 		}()
 	}

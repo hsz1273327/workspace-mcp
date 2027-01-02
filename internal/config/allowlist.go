@@ -147,9 +147,16 @@ func (a *StringAllowlist) UnmarshalJSON(data []byte) error {
 	if trimmed == "null" {
 		return fmt.Errorf("allowlist cannot be null; omit the key for unrestricted or use [] for deny-all")
 	}
-	var items []string
-	if err := json.Unmarshal(data, &items); err != nil {
+	var rawItems []*string
+	if err := json.Unmarshal(data, &rawItems); err != nil {
 		return err
+	}
+	items := make([]string, 0, len(rawItems))
+	for i, elem := range rawItems {
+		if elem == nil {
+			return fmt.Errorf("allowlist entry [%d] cannot be null", i)
+		}
+		items = append(items, *elem)
 	}
 	*a = AllowlistFromSlice(items)
 	return nil
@@ -177,9 +184,16 @@ func (a *StringAllowlist) UnmarshalYAML(value *yaml.Node) error {
 	if value.Kind == yaml.ScalarNode && value.Tag == "!!null" {
 		return fmt.Errorf("allowlist cannot be null; omit the key for unrestricted or use [] for deny-all")
 	}
-	var items []string
-	if err := value.Decode(&items); err != nil {
+	var rawItems []*string
+	if err := value.Decode(&rawItems); err != nil {
 		return err
+	}
+	items := make([]string, 0, len(rawItems))
+	for i, elem := range rawItems {
+		if elem == nil {
+			return fmt.Errorf("allowlist entry [%d] cannot be null", i)
+		}
+		items = append(items, *elem)
 	}
 	*a = AllowlistFromSlice(items)
 	return nil
