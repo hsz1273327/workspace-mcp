@@ -762,3 +762,26 @@ func TestBuildBranchGuidanceForActionWithMode_TwoTierAndImmutableHardGates(t *te
 		t.Errorf("AssetsBranchSwitchGuidance missing Owner signoff gate: %q", AssetsBranchSwitchGuidance)
 	}
 }
+
+func TestDiscoverDesignDocsOverflowAndUppercaseSuffix(t *testing.T) {
+	repo := t.TempDir()
+	designDir := filepath.Join(repo, "docs", "design")
+	if err := os.MkdirAll(designDir, 0o755); err != nil {
+		t.Fatalf("mkdir design: %v", err)
+	}
+	for i := 0; i < MaxDesignDocs+2; i++ {
+		ext := ".md"
+		if i == 0 {
+			ext = ".MD"
+		}
+		name := fmt.Sprintf("doc-%02d%s", i, ext)
+		if err := os.WriteFile(filepath.Join(designDir, name), []byte("body"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+	}
+	got := BuildBranchGuidance("feature/demo", repo)
+	wantPrefix := fmt.Sprintf("Design docs (%d/%d):", MaxDesignDocs, MaxDesignDocs+2)
+	if !strings.Contains(got, wantPrefix) || !strings.Contains(got, "doc-00.MD") {
+		t.Fatalf("expected %q and doc-00.MD in guidance, got %q", wantPrefix, got)
+	}
+}

@@ -66,17 +66,16 @@ func ValidateHeaderValue(val string) error {
 // NormalizeHeaderMap validates header names with nameValidator, rejects
 // case-insensitive duplicate keys, and returns canonical MIME header keys.
 func NormalizeHeaderMap(headers map[string]string, nameValidator func(string) error) (map[string]string, error) {
+	if nameValidator == nil {
+		return nil, fmt.Errorf("netguard: header name validator is required")
+	}
 	if len(headers) == 0 {
 		return nil, nil
 	}
 	out := make(map[string]string, len(headers))
 	seenLower := make(map[string]string, len(headers))
 	for k, v := range headers {
-		if nameValidator != nil {
-			if err := nameValidator(k); err != nil {
-				return nil, err
-			}
-		} else if err := validateHeaderToken(k); err != nil {
+		if err := nameValidator(k); err != nil {
 			return nil, err
 		}
 		lower := strings.ToLower(k)

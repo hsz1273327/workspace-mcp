@@ -2,9 +2,12 @@ package toolmeta
 
 import (
 	"fmt"
+	"regexp"
 	"sort"
 	"strings"
 )
+
+var toolNamePattern = regexp.MustCompile(`^[a-z][a-z0-9_]{1,63}$`)
 
 // Domain classifies which authorization domain owns a tool.
 type Domain uint8
@@ -53,7 +56,8 @@ func (c AccessClass) String() string {
 }
 
 // ReadOnlyHint reports whether the MCP ReadOnlyHint annotation should be true.
-// Only strictly read-only tools advertise ReadOnlyHint=true.
+// Only strictly read-only tools (AccessReadOnly) advertise ReadOnlyHint=true;
+// AccessMixed, AccessWrite, and AccessClassUnknown all return false.
 func (c AccessClass) ReadOnlyHint() bool {
 	return c == AccessReadOnly
 }
@@ -98,17 +102,7 @@ type ToolSpec struct {
 // ValidateToolName enforces the global canonical tool naming invariant:
 // ^[a-z][a-z0-9_]{1,63}$ (2 to 64 ASCII lowercase alphanumeric/underscore chars).
 func ValidateToolName(name string) error {
-	if len(name) < 2 || len(name) > 64 {
-		return fmt.Errorf("invalid tool name %q: must match ^[a-z][a-z0-9_]{1,63}$", name)
-	}
-	if name[0] < 'a' || name[0] > 'z' {
-		return fmt.Errorf("invalid tool name %q: must match ^[a-z][a-z0-9_]{1,63}$", name)
-	}
-	for i := 1; i < len(name); i++ {
-		c := name[i]
-		if (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' {
-			continue
-		}
+	if !toolNamePattern.MatchString(name) {
 		return fmt.Errorf("invalid tool name %q: must match ^[a-z][a-z0-9_]{1,63}$", name)
 	}
 	return nil
@@ -186,6 +180,12 @@ func BuildCatalog(specs []ToolSpec) (*Catalog, error) {
 		}
 		if sp.Gate == GateUnknown || sp.Gate > GateCustomAPI {
 			return nil, fmt.Errorf("tool %q has invalid feature gate %d", sp.Name, sp.Gate)
+		}
+		if sp.Domain == DomainSideload && sp.Gate != GateCustomAPI {
+			return nil, fmt.Errorf("sideload tool %q must use GateCustomAPI", sp.Name)
+		}
+		if sp.Domain == DomainBuiltin && sp.Gate == GateCustomAPI {
+			return nil, fmt.Errorf("builtin tool %q must not use GateCustomAPI", sp.Name)
 		}
 		if _, dup := byName[sp.Name]; dup {
 			return nil, fmt.Errorf("duplicate tool name %q in catalog", sp.Name)

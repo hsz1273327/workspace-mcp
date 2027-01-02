@@ -100,8 +100,8 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 		return nil, fmt.Errorf("invalid email from address %q: %w", cfg.From, err)
 	}
 	fromEnvelope := canonicalEnvelopeAddr(parsedFrom.Address)
-	if len(fromEnvelope) > 320 {
-		return nil, fmt.Errorf("email from address %q exceeds RFC 5321 320-octet limit", fromEnvelope)
+	if len(fromEnvelope) > 254 {
+		return nil, fmt.Errorf("email from address %q exceeds RFC 5321 254-octet limit", fromEnvelope)
 	}
 	toAddrs := make([]string, 0, len(cfg.To))
 	for _, rcpt := range cfg.To {
@@ -110,8 +110,8 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 			return nil, fmt.Errorf("invalid email recipient address %q: %w", rcpt, err)
 		}
 		rcptEnvelope := canonicalEnvelopeAddr(parsedRcpt.Address)
-		if len(rcptEnvelope) > 320 {
-			return nil, fmt.Errorf("email recipient address %q exceeds RFC 5321 320-octet limit", rcptEnvelope)
+		if len(rcptEnvelope) > 254 {
+			return nil, fmt.Errorf("email recipient address %q exceeds RFC 5321 254-octet limit", rcptEnvelope)
 		}
 		toAddrs = append(toAddrs, rcptEnvelope)
 	}
@@ -145,6 +145,8 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 	}
 	if cfg.SMTPPort <= 0 {
 		cfg.SMTPPort = 587
+	} else if cfg.SMTPPort > 65535 {
+		return nil, fmt.Errorf("smtp_port %d exceeds maximum 65535", cfg.SMTPPort)
 	}
 	if cfg.SendTimeout.Duration <= 0 {
 		cfg.SendTimeout.Duration = 15 * time.Second
@@ -152,11 +154,13 @@ func NewEmailNotifier(cfg config.EmailNotificationConfig) (*EmailNotifier, error
 
 	statuses := make(map[string]struct{}, len(cfg.OnStatuses))
 	for _, s := range cfg.OnStatuses {
+		normalized := strings.ToLower(strings.TrimSpace(s))
+		if normalized == "" {
+			return nil, errors.New("email on_statuses entries must not be empty")
+		}
 		//Why: Config validation accepts case-insensitive on_statuses values, so normalize
 		// to lowercase here to match lowercase runtime task statuses.
-		if normalized := strings.ToLower(strings.TrimSpace(s)); normalized != "" {
-			statuses[normalized] = struct{}{}
-		}
+		statuses[normalized] = struct{}{}
 	}
 
 	return &EmailNotifier{

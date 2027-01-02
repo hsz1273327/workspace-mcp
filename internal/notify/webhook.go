@@ -97,11 +97,13 @@ func NewWebhookNotifier(cfg config.WebhookNotificationConfig) (*WebhookNotifier,
 
 	statuses := make(map[string]struct{}, len(cfg.OnStatuses))
 	for _, s := range cfg.OnStatuses {
+		normalized := strings.ToLower(strings.TrimSpace(s))
+		if normalized == "" {
+			return nil, errors.New("webhook on_statuses entries must not be empty")
+		}
 		//Why: Config validation accepts case-insensitive on_statuses values, so normalize
 		// to lowercase here to match lowercase runtime task statuses.
-		if normalized := strings.ToLower(strings.TrimSpace(s)); normalized != "" {
-			statuses[normalized] = struct{}{}
-		}
+		statuses[normalized] = struct{}{}
 	}
 
 	return &WebhookNotifier{
@@ -139,10 +141,7 @@ func (n *WebhookNotifier) NotifyTaskCompleted(ctx context.Context, event TaskCom
 		}
 	}
 
-	cmdPreview := strings.TrimSpace(event.Command)
-	if runes := []rune(cmdPreview); len(runes) > maxCommandPreviewChars {
-		cmdPreview = string(runes[:maxCommandPreviewChars]) + "..."
-	}
+	cmdPreview := truncateUTF8Prefix(strings.TrimSpace(event.Command), maxCommandPreviewChars)
 
 	tail := truncateWebhookUTF8(event.OutputTail, maxWebhookOutputTailBytes)
 	durationMs := event.FinishedAt.Sub(event.StartedAt).Milliseconds()
@@ -418,7 +417,10 @@ func lowerPercentHex(s string) string {
 }
 
 func truncateWebhookUTF8(s string, maxBytes int) string {
-	if maxBytes <= 0 || len(s) <= maxBytes {
+	if maxBytes <= 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
 		return s
 	}
 	const suffix = "\n... [truncated]"

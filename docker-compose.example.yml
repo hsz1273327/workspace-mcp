@@ -105,6 +105,7 @@ services:
     pids_limit: 512
     security_opt:
       - no-new-privileges:true
+    # Healthcheck probes /healthz on port 8080; keep server.listen_addr on :8080 inside the container.
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:8080/healthz"]
       interval: 30s

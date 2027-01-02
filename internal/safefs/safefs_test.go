@@ -190,3 +190,27 @@ func TestOpenPinnedSubdirTrackedInfoRecordsCreatedDirOnPostMkdirFailure(t *testi
 		t.Fatalf("expected created slice to record newly created dir 'fresh' with FileInfo, got %+v", created)
 	}
 }
+
+func TestRemoveEmptyDirsVerifiedInRoot(t *testing.T) {
+	baseDir := t.TempDir()
+	baseRoot, err := os.OpenRoot(baseDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = baseRoot.Close() }()
+
+	sub, created, err := OpenPinnedSubdirTrackedInfo(baseRoot, "a/b/c")
+	if err != nil {
+		t.Fatalf("OpenPinnedSubdirTrackedInfo: %v", err)
+	}
+	_ = sub.Close()
+	if len(created) != 3 {
+		t.Fatalf("expected 3 created dirs, got %d", len(created))
+	}
+	if err := RemoveEmptyDirsVerifiedInRoot(baseRoot, created); err != nil {
+		t.Fatalf("RemoveEmptyDirsVerifiedInRoot: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "a")); !os.IsNotExist(err) {
+		t.Fatalf("expected created directory tree 'a' to be removed, stat err=%v", err)
+	}
+}

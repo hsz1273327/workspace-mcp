@@ -48,7 +48,8 @@ func IsPublicHTTPSBaseURL(raw string) bool {
 
 // ValidateEndpointPath validates an endpoint template path (e.g. "/v1/items/{id}")
 // against the strict ASCII static-path allowlist (no '%', no traversal, no empty
-// segments, and only [A-Za-z0-9_-]+ placeholders).
+// segments, and only [A-Za-z0-9_-]+ placeholders). An empty endpointPath is
+// permitted and resolves to the base URL's own path in JoinEndpointPath.
 func ValidateEndpointPath(endpointPath string) error {
 	//Why: JoinEndpointPath normalizes with path.Clean, which strips trailing
 	// slashes; rejecting non-root trailing slashes at validation time prevents
@@ -167,14 +168,27 @@ func WithinBasePath(basePath, targetPath string) bool {
 
 var internalListenerCGNATPrefix = netip.MustParsePrefix("100.64.0.0/10")
 
+var internalListenerMetadataPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("100.100.100.200/32"), // Alibaba Cloud metadata
+	netip.MustParsePrefix("168.63.129.16/32"),   // Azure wireserver / metadata
+	netip.MustParsePrefix("fd00:ec2::/64"),      // AWS EC2 IPv6 metadata / DNS
+	netip.MustParsePrefix("fd20:ce::/64"),       // Oracle / cloud IPv6 metadata
+}
+
 // IsInternalListenerIP reports whether addr is a loopback (127.0.0.0/8, ::1),
 // private (RFC1918, ULA fc00::/7), or CGNAT/Tailscale (100.64.0.0/10) IP address
-// permitted for isolated internal-listener binds, source IPs, and HTTP origins.
+// permitted for isolated internal-listener binds, source IPs, and HTTP origins,
+// excluding cloud metadata endpoints.
 func IsInternalListenerIP(addr netip.Addr) bool {
 	if !addr.IsValid() {
 		return false
 	}
 	addr = addr.Unmap().WithZone("")
+	for _, p := range internalListenerMetadataPrefixes {
+		if p.Contains(addr) {
+			return false
+		}
+	}
 	return addr.IsLoopback() || addr.IsPrivate() || internalListenerCGNATPrefix.Contains(addr)
 }
 

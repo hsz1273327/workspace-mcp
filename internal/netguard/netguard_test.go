@@ -133,9 +133,24 @@ func TestHeadersAndOrigins(t *testing.T) {
 	if err := ValidateSecretHeaderName("Authorization"); err != nil {
 		t.Fatalf("expected Authorization allowed for secret headers: %v", err)
 	}
-	for _, bad := range []string{"Host", "Content-Length", "Transfer-Encoding", "Connection", "Proxy-Authorization", "TE", "Upgrade"} {
+	for _, good := range []string{"Accept", "Accept-Language", "User-Agent", "X-Request-Id"} {
+		if err := ValidateStaticHeaderName(good); err != nil {
+			t.Errorf("expected static header %q allowed: %v", good, err)
+		}
+	}
+	for _, bad := range []string{"Host", "Content-Length", "Transfer-Encoding", "Connection", "Keep-Alive", "Trailer", "Expect", "Proxy-Connection", "Proxy-Authenticate", "Proxy-Authorization", "TE", "Upgrade"} {
 		if err := ValidateSecretHeaderName(bad); err == nil {
 			t.Errorf("expected reserved header %q rejected", bad)
+		}
+	}
+	for _, meta := range []string{"http://100.100.100.200", "http://168.63.129.16", "http://[fd00:ec2::254]", "http://[fd20:ce::254]"} {
+		if _, err := InternalStrictOrigin(meta); err == nil {
+			t.Errorf("expected metadata internal origin %q rejected", meta)
+		}
+	}
+	for _, ok := range []string{"http://127.0.0.1:8080", "http://10.0.0.1:8080", "http://100.64.0.1:8080"} {
+		if _, err := InternalStrictOrigin(ok); err != nil {
+			t.Errorf("expected private/CGNAT internal origin %q allowed: %v", ok, err)
 		}
 	}
 	if err := ValidateHeaderValue("ok\r\nX-Injected: 1"); err == nil {
@@ -459,6 +474,9 @@ func TestValidateEndpointPathTrailingSlashAndBaseURL(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ValidateSideloadBaseURL trailing slash: %v", err)
 	}
+	if err := ValidateEndpointPath(""); err != nil {
+		t.Fatalf("expected ValidateEndpointPath(\"\") to allow empty path: %v", err)
+	}
 	if err := ValidateEndpointPath("/items/"); err == nil {
 		t.Fatalf("expected ValidateEndpointPath(/items/) to reject trailing slash")
 	}
@@ -472,5 +490,17 @@ func TestValidateEndpointPathTrailingSlashAndBaseURL(t *testing.T) {
 	gotRoot, err := JoinEndpointPath(base, "/", nil)
 	if err != nil || gotRoot.Path != "/api" {
 		t.Fatalf("JoinEndpointPath(/) = (%v, %v), want /api", gotRoot, err)
+	}
+	if _, err := NormalizeHeaderMap(map[string]string{"Accept": "application/json"}, nil); err == nil {
+		t.Fatalf("expected NormalizeHeaderMap with nil validator to fail closed")
+	}
+	if _, err := NormalizeHeaderMap(nil, nil); err == nil {
+		t.Fatalf("expected NormalizeHeaderMap(nil, nil) to fail closed")
+	}
+	if err := ValidateHeaderValue("ok\tvalue"); err != nil {
+		t.Fatalf("expected horizontal tab in header value to be allowed: %v", err)
+	}
+	if err := ValidateHeaderValue("bad\r\nvalue"); err == nil {
+		t.Fatalf("expected CRLF in header value to be rejected")
 	}
 }

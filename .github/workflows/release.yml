@@ -18,6 +18,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Verify Checkout Matches Release Tag
         env:
@@ -26,6 +27,10 @@ jobs:
           set -euo pipefail
           if [ -z "$TAG" ] || [[ "$TAG" == -* ]] || ! git check-ref-format "refs/tags/${TAG}"; then
             echo "Invalid git release tag name: ${TAG}" >&2
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "Release tag is not a valid archive/OCI tag: ${TAG}" >&2
             exit 1
           fi
           git fetch --no-tags --force --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"

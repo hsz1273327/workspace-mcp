@@ -30,6 +30,10 @@ workspaces.yml
 .env.*
 !.env.example
 
+# Default Compose host paths (may hold user repos or OAuth credentials)
+/workspaces/
+/rclone-config/
+
 # Runtime logs & temporary files
 /logs/
 /tmp/

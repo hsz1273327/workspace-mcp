@@ -8,8 +8,9 @@ import (
 	"runtime"
 )
 
-// OpenRegularNoFollow opens a regular file inside a pinned parent os.Root while
-// rejecting symlinks, non-regular files, and concurrent swaps.
+// OpenRegularNoFollow opens an identity-verified regular file inside a pinned
+// parent os.Root on non-Unix platforms (where O_NOFOLLOW is unavailable) while
+// rejecting symlinks, non-regular files, and concurrent file-identity swaps.
 func OpenRegularNoFollow(filePath string) (*os.File, os.FileInfo, error) {
 	root, base, err := openParentPinnedForStandalone(filePath)
 	if err != nil {

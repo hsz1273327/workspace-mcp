@@ -67,7 +67,9 @@ func All() []Code {
 }
 
 // Error pairs a stable Code with a sanitized user-facing message and optional
-// underlying cause for Go errors.Is / errors.As inspection.
+// underlying cause for Go errors.Is / errors.As inspection. Callers are
+// responsible for ensuring Message contains only sanitized, secret-free text
+// suitable for returning to clients.
 type Error struct {
 	Code    Code
 	Message string
@@ -111,10 +113,18 @@ func (e *Error) Unwrap() error {
 }
 
 // CodeOf extracts the stable Code from err if it wraps an *Error.
+// If an outer *Error carries an empty Code, continue unwrapping so a deeper
+// coded *Error is still surfaced.
 func CodeOf(err error) (Code, bool) {
-	var target *Error
-	if errors.As(err, &target) && target != nil && target.Code != "" {
-		return target.Code, true
+	for cur := err; cur != nil; {
+		var target *Error
+		if !errors.As(cur, &target) || target == nil {
+			return "", false
+		}
+		if target.Code != "" {
+			return target.Code, true
+		}
+		cur = target.Unwrap()
 	}
 	return "", false
 }

@@ -98,8 +98,8 @@ func gltfBufferBytes(doc *gltfDocument, binData []byte, decodedBufs [][]byte, bu
 
 func parseDataURIParts(uri string) (isBase64 bool, payload string, err error) {
 	comma := strings.IndexByte(uri, ',')
-	if comma < 0 {
-		return false, "", errors.New("malformed data: URI (missing comma)")
+	if len(uri) < 5 || !strings.EqualFold(uri[:5], "data:") || comma < 5 {
+		return false, "", errors.New("malformed data: URI (missing data: prefix or comma)")
 	}
 	meta := strings.ToLower(uri[5:comma])
 	return strings.Contains(meta, ";base64"), uri[comma+1:], nil
