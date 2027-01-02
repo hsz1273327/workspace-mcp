@@ -313,6 +313,13 @@ func TestLinuxPidfdUsableRetriesEINTRAndAvoidsPermanentTransientNegativeCache(t 
 				linuxClonePidfdUsableFn = probeLinuxClonePidfdUsable
 			},
 		},
+		{
+			name: "waitid_EINTR_retry_cap_exhausted",
+			setup: func() {
+				pidfdOpenFn = openStubFD
+				waitidPidfdFn = func(int) error { return unix.EINTR }
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			linuxPidfdProbeState.Store(int32(pidfdStateUnknown))
@@ -330,6 +337,7 @@ func TestLinuxPidfdUsableRetriesEINTRAndAvoidsPermanentTransientNegativeCache(t 
 			}
 			// Restore healthy hooks; subsequent call must recover to true.
 			pidfdOpenFn = openStubFD
+			waitidPidfdFn = func(int) error { return unix.ECHILD }
 			resolveTrueBinaryFn = origResolve
 			procSelfHasPidfdForPIDFn = origProcSelf
 			probeProcessKernelHandleFn = origProbeHandle

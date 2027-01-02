@@ -61,12 +61,12 @@ func retryProbeEINTR(fn func() error) error {
 }
 
 func resolveTrueBinary() (string, error) {
-	for _, candidate := range []string{"/usr/bin/true", "/bin/true"} {
-		if info, err := os.Stat(candidate); err == nil && !info.IsDir() && info.Mode()&0o111 != 0 {
-			return candidate, nil
+	for _, candidate := range []string{"/usr/bin/true", "/bin/true", "true"} {
+		if p, err := exec.LookPath(candidate); err == nil {
+			return p, nil
 		}
 	}
-	return exec.LookPath("true")
+	return "", exec.ErrNotFound
 }
 
 func probeLinuxPidfdOutcome() pidfdProbeState {
