@@ -166,6 +166,29 @@ exit 0
 		}
 	})
 
+	t.Run("non_positive_timeout", func(t *testing.T) {
+		_, err := execGitLsRemoteBounded(context.Background(), workDir, []string{"ls-remote", "origin"}, os.Environ(), nil, 0)
+		if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecTimeout {
+			t.Fatalf("timeout<=0 CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.ExecTimeout, err)
+		}
+		if !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("timeout<=0 error must preserve context.DeadlineExceeded: %v", err)
+		}
+	})
+
+	t.Run("start_failure_classified_as_exec_failed", func(t *testing.T) {
+		badBinDir := t.TempDir()
+		badGit := filepath.Join(badBinDir, "git")
+		if err := os.WriteFile(badGit, []byte("#!/nonexistent/interpreter/for/test\n"), 0o755); err != nil {
+			t.Fatalf("write bad-shebang git stub: %v", err)
+		}
+		t.Setenv("PATH", badBinDir)
+		_, err := execGitLsRemoteBounded(context.Background(), workDir, []string{"ls-remote", "origin"}, os.Environ(), nil, 2*time.Second)
+		if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecFailed {
+			t.Fatalf("local cmd.Start failure CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.ExecFailed, err)
+		}
+	})
+
 	t.Run("canceled", func(t *testing.T) {
 		t.Setenv("TEST_GIT_MODE", "timeout")
 		ctx, cancel := context.WithCancel(context.Background())
@@ -224,6 +247,51 @@ func TestGitReleasePolicyTypedErrorMappings(t *testing.T) {
 	_, _, err = resolveReleaseCommitOID(context.Background(), repoDir, repoDir, os.Environ(), "nonexistent-ref-xyz", "v1.0.0")
 	if code, ok := errcode.CodeOf(err); !ok || code != errcode.InvalidParams {
 		t.Fatalf("unresolved target ref CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.InvalidParams, err)
+	}
+
+	_, _, err = listGitTreeFiles(context.Background(), t.TempDir(), "", os.Environ(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecFailed {
+		t.Fatalf("unopenable repo listGitTreeFiles CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.ExecFailed, err)
+	}
+
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	_, _, err = listGitTreeFiles(canceledCtx, repoDir, "", os.Environ(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecFailed || !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled listGitTreeFiles = (%q, %v, %v), want ExecFailed + Canceled", code, ok, err)
+	}
+
+	expiredCtx, expiredCancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+	defer expiredCancel()
+	err = checkReleaseBilingualDocs(expiredCtx, repoDir, repoDir, os.Environ(), "HEAD", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", nil, nil, effectiveGitCommitPolicy{checkBilingualLinks: true})
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecTimeout || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expired checkReleaseBilingualDocs = (%q, %v, %v), want ExecTimeout + DeadlineExceeded", code, ok, err)
+	}
+
+	err = checkReleaseBilingualDocs(context.Background(), t.TempDir(), "", os.Environ(), "HEAD", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", []string{"README.md"}, map[string]string{"README.md": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}, effectiveGitCommitPolicy{checkBilingualLinks: true})
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecFailed {
+		t.Fatalf("unopenable repo checkReleaseBilingualDocs CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.ExecFailed, err)
+	}
+
+	// Unsupported symbolic namespace (e.g. refs/custom/foo) must return PolicyBlocked.
+	runGit("config", "user.email", "test@example.com")
+	runGit("config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(repoDir, "README.md"), []byte("# test\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+	headCmd := exec.Command("git", "rev-parse", "HEAD")
+	headCmd.Dir = repoDir
+	headOut, headErr := headCmd.Output()
+	if headErr != nil {
+		t.Fatalf("git rev-parse HEAD: %v", headErr)
+	}
+	runGit("update-ref", "refs/custom/release", strings.TrimSpace(string(headOut)))
+	if _, _, _, err := resolveRemoteTargetSpec(context.Background(), repoDir, repoDir, os.Environ(), "refs/custom/release", "v1.0.0"); err == nil {
+		t.Fatalf("expected PolicyBlocked for unsupported target namespace")
+	} else if code, ok := errcode.CodeOf(err); !ok || code != errcode.PolicyBlocked {
+		t.Fatalf("unsupported namespace CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.PolicyBlocked, err)
 	}
 }
 

@@ -140,13 +140,10 @@ func execGitLsRemoteBounded(ctx context.Context, resolvedDir string, finalArgs, 
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
 	procutil.ConfigureManagedProcessGroup(cmd)
-	var waitErr error
-	var timedOut bool
 	if startErr := cmd.Start(); startErr != nil {
-		waitErr = startErr
-	} else {
-		waitErr, timedOut = procutil.WaitWithContext(lsCtx, cmd, nil, nil)
+		return nil, wrapErrCode(errcode.ExecFailed, "git ls-remote origin start failed", startErr)
 	}
+	waitErr, timedOut := procutil.WaitWithContext(lsCtx, cmd, nil, nil)
 	if baseCtx.Err() != nil {
 		return nil, wrapErrCode(errcode.ExecFailed, "git ls-remote canceled", baseCtx.Err())
 	}
@@ -182,7 +179,7 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 	//Why: Guard against nested-repository work_dir bypass where resolvedDir points to a
 	// subdirectory with its own .git while repoRoot is the outer repository.
 	if err := ensureSameGitTopLevel(ctx, repoRoot, resolvedDir, cmdEnv); err != nil {
-		return ValidatedReleaseTarget{}, fmt.Errorf("git release policy gate: %w", err)
+		return ValidatedReleaseTarget{}, wrapErrCode(errcode.ExecFailed, "git release policy top-level check failed", fmt.Errorf("git release policy gate: %w", err))
 	}
 
 	displayRef, commitOID, err := resolveReleaseCommitOID(ctx, repoRoot, resolvedDir, cmdEnv, targetRef, tag)
@@ -196,7 +193,7 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 	if eff.blockReleaseWithDesignDocs || eff.requireBilingualParity || eff.checkBilingualLinks {
 		treeFiles, treeOIDs, err := listGitTreeFiles(ctx, repoRoot, resolvedDir, cmdEnv, commitOID)
 		if err != nil {
-			return ValidatedReleaseTarget{}, fmt.Errorf("git release policy gate: inspect target tree %q (%s): %w", displayRef, commitOID, err)
+			return ValidatedReleaseTarget{}, wrapErrCode(errcode.ExecFailed, "git release policy tree inspection failed", fmt.Errorf("git release policy gate: inspect target tree %q (%s): %w", displayRef, commitOID, err))
 		}
 
 		// 1. Retired docs/design/*.md cleanup gate at tag/release time.
@@ -524,19 +521,19 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 
 func listGitTreeFiles(ctx context.Context, repoRoot, _ string, _ []string, commitOID string) ([]string, map[string]string, error) {
 	if ctx != nil && ctx.Err() != nil {
-		return nil, nil, ctx.Err()
+		return nil, nil, wrapErrCode(errcode.ExecFailed, "git release policy tree inspection canceled", ctx.Err())
 	}
 	repo, err := openGoGitRepo(repoRoot)
 	if err != nil {
-		return nil, nil, fmt.Errorf("open git repo for tree %q: %w", commitOID, err)
+		return nil, nil, wrapErrCode(errcode.ExecFailed, "git release policy repo open failed", fmt.Errorf("open git repo for tree %q: %w", commitOID, err))
 	}
 	commit, err := repo.CommitObject(plumbing.NewHash(commitOID))
 	if err != nil {
-		return nil, nil, fmt.Errorf("load commit %q: %w", commitOID, err)
+		return nil, nil, wrapErrCode(errcode.ExecFailed, "git release policy commit load failed", fmt.Errorf("load commit %q: %w", commitOID, err))
 	}
 	tree, err := commit.Tree()
 	if err != nil {
-		return nil, nil, fmt.Errorf("load tree %q: %w", commitOID, err)
+		return nil, nil, wrapErrCode(errcode.ExecFailed, "git release policy tree load failed", fmt.Errorf("load tree %q: %w", commitOID, err))
 	}
 	var files []string
 	fileOIDs := make(map[string]string)
@@ -544,7 +541,7 @@ func listGitTreeFiles(ctx context.Context, repoRoot, _ string, _ []string, commi
 	defer iter.Close()
 	err = iter.ForEach(func(f *object.File) error {
 		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
+			return wrapErrCode(errcode.ExecFailed, "git release policy tree inspection canceled", ctx.Err())
 		}
 		//Why: Accept only regular file blobs (100644/100755) so symlinks (120000) and
 		// gitlinks (160000) cannot satisfy release-tree bilingual or link checks.
@@ -554,13 +551,13 @@ func listGitTreeFiles(ctx context.Context, repoRoot, _ string, _ []string, commi
 		p := filepath.ToSlash(f.Name)
 		files = append(files, p)
 		if len(files) > maxReleaseTreeEntries {
-			return fmt.Errorf("git tree %q exceeded max entries (%d)", commitOID, maxReleaseTreeEntries)
+			return errcode.Newf(errcode.PolicyBlocked, "git tree %q exceeded max entries (%d)", commitOID, maxReleaseTreeEntries)
 		}
 		fileOIDs[p] = f.Hash.String()
 		return nil
 	})
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, wrapErrCode(errcode.ExecFailed, "git release policy tree walk failed", err)
 	}
 	return files, fileOIDs, nil
 }
@@ -618,13 +615,13 @@ func bilingualRequiredBase(relPath string) (string, bool) {
 
 func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string, cmdEnv []string, displayRef, commitOID string, treeFiles []string, treeOIDs map[string]string, eff effectiveGitCommitPolicy) error {
 	if ctx != nil && ctx.Err() != nil {
-		return ctx.Err()
+		return wrapErrCode(errcode.ExecFailed, "git release policy bilingual check canceled", ctx.Err())
 	}
 	lowerTreeMap := make(map[string]string, len(treeFiles))
 	var bilingualDocs []string
 	for _, f := range treeFiles {
 		if ctx != nil && ctx.Err() != nil {
-			return ctx.Err()
+			return wrapErrCode(errcode.ExecFailed, "git release policy bilingual check canceled", ctx.Err())
 		}
 		lowerTreeMap[strings.ToLower(f)] = f
 		//Why: Milestone contracts under docs/design/*.md are internal single-language specs
@@ -639,7 +636,7 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 		var missing []string
 		for _, f := range bilingualDocs {
 			if ctx != nil && ctx.Err() != nil {
-				return ctx.Err()
+				return wrapErrCode(errcode.ExecFailed, "git release policy bilingual check canceled", ctx.Err())
 			}
 			if base, ok := bilingualRequiredBase(f); ok {
 				if _, exists := lowerTreeMap[strings.ToLower(base)]; !exists {
@@ -658,7 +655,7 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 		}
 		repo, err := openGoGitRepo(repoRoot)
 		if err != nil {
-			return fmt.Errorf("git release policy gate: open repo for ref %q: %w", displayRef, err)
+			return wrapErrCode(errcode.ExecFailed, "git release policy repo open failed", fmt.Errorf("git release policy gate: open repo for ref %q: %w", displayRef, err))
 		}
 		treeSrc := &gitTreeDocSource{
 			ctx:      ctx,
@@ -669,11 +666,11 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 		var missingSwitchers []string
 		for _, f := range bilingualDocs {
 			if ctx != nil && ctx.Err() != nil {
-				return ctx.Err()
+				return wrapErrCode(errcode.ExecFailed, "git release policy bilingual check canceled", ctx.Err())
 			}
 			validTargets, badLinks, err := inspectTopRelativeMarkdownLinks(treeSrc, f)
 			if err != nil {
-				return fmt.Errorf("git release policy gate: check links in %q: %w", f, err)
+				return wrapErrCode(errcode.ExecFailed, "git release policy link inspection failed", fmt.Errorf("git release policy gate: check links in %q: %w", f, err))
 			}
 			for _, bl := range badLinks {
 				broken = append(broken, fmt.Sprintf("%s -> %s", f, bl))
