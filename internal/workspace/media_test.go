@@ -22,7 +22,7 @@ func TestValidateAudioBytesMagicDetection(t *testing.T) {
 		{name: "mp3_frame", data: []byte{0xFF, 0xFB, 0x90, 0x64}, wantMIME: "audio/mpeg"},
 		{name: "aac_adts", data: []byte{0xFF, 0xF1, 0x50, 0x80}, wantMIME: "audio/aac"},
 		{name: "m4a", data: []byte("\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00"), wantMIME: "audio/mp4"},
-		{name: "webm", data: []byte{0x1A, 0x45, 0xDF, 0xA3, 0x9F, 0x42}, wantMIME: "audio/webm"},
+		{name: "webm", data: []byte{0x1A, 0x45, 0xDF, 0xA3, 0x87, 0x42, 0x82, 0x84, 'w', 'e', 'b', 'm'}, wantMIME: "audio/webm"},
 	}
 
 	for _, tc := range cases {

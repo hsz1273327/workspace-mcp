@@ -304,7 +304,7 @@ func (s *Service) ImportAsset(inboxDir, source, dest string, maxBytes int64, ove
 		Source:      filepath.ToSlash(relSrc),
 		Dest:        filepath.ToSlash(relDest),
 		Project:     project,
-		Alias:       security.WorkspaceAlias(project),
+		Alias:       s.safeAlias(project),
 		BytesCopied: written,
 		Overwritten: overwritten,
 	}, nil

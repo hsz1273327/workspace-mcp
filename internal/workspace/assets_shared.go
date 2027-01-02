@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
@@ -285,12 +286,10 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 	relParentDir := filepath.Dir(relDestCheck)
 	destBaseName := filepath.Base(relDestCheck)
 
-	if mkErr := os.MkdirAll(outboxGuard.Root(), 0o755); mkErr != nil {
-		return nil, fmt.Errorf("ensure outbox root directory: %w", mkErr)
-	}
 	//Why: Pin outbox root by descending from the filesystem/volume root segment-by-segment
-	// so an ancestor symlink swap above outboxDir cannot escape outbox confinement.
-	destRoot, err := security.OpenSafeOSRootUnderFSRoot(outboxGuard.Root())
+	// (creating any missing leaf directories via the pinned ancestor handle) so an ancestor
+	// symlink swap above outboxDir can neither escape confinement nor trigger out-of-root mkdir.
+	destRoot, err := openOrCreatePinnedOutboxRoot(outboxGuard.Root())
 	if err != nil {
 		return nil, fmt.Errorf("open outbox root for %q: %w", dest, err)
 	}
@@ -334,10 +333,47 @@ func (s *Service) ExportAsset(outboxDir, source, dest string, maxBytes int64, ov
 		Source:      filepath.ToSlash(relSrc),
 		Dest:        outboxVirtualPrefix + "/" + filepath.ToSlash(relDest),
 		Project:     project,
-		Alias:       security.WorkspaceAlias(project),
+		Alias:       s.safeAlias(project),
 		BytesCopied: written,
 		Overwritten: overwritten,
 	}, nil
+}
+
+func openOrCreatePinnedOutboxRoot(outboxRoot string) (*os.Root, error) {
+	if root, err := security.OpenSafeOSRootUnderFSRoot(outboxRoot); err == nil {
+		return root, nil
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	clean := filepath.Clean(outboxRoot)
+	cur := clean
+	for {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		if ancestorRoot, err := security.OpenSafeOSRootUnderFSRoot(parent); err == nil {
+			rel, relErr := filepath.Rel(parent, clean)
+			if relErr != nil {
+				_ = ancestorRoot.Close()
+				return nil, relErr
+			}
+			leafRoot, closeLeaf, mkErr := openOrCreateNoSymlinkParentRoot(ancestorRoot, rel)
+			if mkErr != nil {
+				_ = ancestorRoot.Close()
+				return nil, mkErr
+			}
+			if leafRoot != ancestorRoot {
+				_ = ancestorRoot.Close()
+			}
+			_ = closeLeaf
+			return leafRoot, nil
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return nil, err
+		}
+		cur = parent
+	}
+	return security.OpenSafeOSRootUnderFSRoot(clean)
 }
 
 func needsInboxVirtualPrefix(relPath string) bool {

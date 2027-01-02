@@ -22,8 +22,8 @@ import (
 )
 
 // SearchCode searches text files under dir matching the regular expression pattern.
-// When ripgrep (rg) is installed on the host, it uses rg for faster search and transparently
-// falls back to the built-in Go walker otherwise.
+// It always uses the fd-pinned built-in Go walker so symlink swaps and reserved
+// repository directories cannot escape workspace confinement.
 func (s *Service) SearchCode(dir, pattern string, maxResults int) ([]SearchMatch, error) {
 	return s.SearchCodeContext(context.Background(), dir, pattern, maxResults)
 }
@@ -49,7 +49,7 @@ func (s *Service) hasSkippedRepoSegment(absPath string) bool {
 	return false
 }
 
-// SearchCodeContext is like SearchCode but cancels the underlying search (including ripgrep)
+// SearchCodeContext is like SearchCode but cancels the pinned built-in walker
 // promptly when ctx is cancelled.
 func (s *Service) SearchCodeContext(ctx context.Context, dir, pattern string, maxResults int) ([]SearchMatch, error) {
 	if ctx == nil {
@@ -244,6 +244,9 @@ func searchSingleFile(ctx context.Context, rootFD *security.SafeRoot, root, path
 // It scopes Git's safe.directory option to the validated repository path so
 // containerized non-root deployments can inspect host-mounted repositories cleanly.
 func (s *Service) GitStatus(ctx context.Context, dir string) (*GitStatusResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	workDir, err := s.guard.ResolveDir(dir)
 	if err != nil {
 		return nil, err

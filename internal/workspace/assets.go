@@ -153,10 +153,7 @@ func (s *Service) ReadImage(target string) (*ReadImageResult, error) {
 		rel = resolved
 	}
 	project := s.guard.ProjectID(resolved)
-	alias := ""
-	if project != "" {
-		alias = security.WorkspaceAlias(project)
-	}
+	alias := s.safeAlias(project)
 
 	return &ReadImageResult{
 		Path:      filepath.ToSlash(rel),
