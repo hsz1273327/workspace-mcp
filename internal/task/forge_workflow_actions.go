@@ -2,12 +2,13 @@ package task
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/url"
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 )
 
 // Why: Explicit --json field lists omit deprecated GitHub classic Projects fields
@@ -46,7 +47,7 @@ func (m *Manager) forgeRepoSlug(project string) (string, error) {
 
 func (m *Manager) workflowIssueView(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.IssueNumber <= 0 {
-		return nil, errors.New("issue_view requires positive issue_number")
+		return nil, errcode.New(errcode.InvalidParams, "issue_view requires positive issue_number")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -68,7 +69,7 @@ func (m *Manager) workflowIssueView(ctx context.Context, project, resolvedDir, p
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s issue_view #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, fmt.Sprintf("issue_view #%d", req.IssueNumber), res)
 	}
 	return &ForgeWorkflowResult{
 		Action:      "issue_view",
@@ -84,14 +85,14 @@ func (m *Manager) workflowIssueView(ctx context.Context, project, resolvedDir, p
 
 func (m *Manager) workflowIssueComment(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.IssueNumber <= 0 {
-		return nil, errors.New("issue_comment requires positive issue_number")
+		return nil, errcode.New(errcode.InvalidParams, "issue_comment requires positive issue_number")
 	}
 	body := strings.TrimSpace(req.Body)
 	if body == "" {
-		return nil, errors.New("issue_comment requires non-empty body")
+		return nil, errcode.New(errcode.InvalidParams, "issue_comment requires non-empty body")
 	}
 	if strings.ContainsRune(body, 0) {
-		return nil, errors.New("issue_comment body cannot contain NUL bytes")
+		return nil, errcode.New(errcode.InvalidParams, "issue_comment body cannot contain NUL bytes")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -114,19 +115,19 @@ func (m *Manager) workflowIssueComment(ctx context.Context, project, resolvedDir
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s issue_comment #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, fmt.Sprintf("issue_comment #%d", req.IssueNumber), res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "issue_comment", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) validateIssueEditBody(ctx context.Context, project, resolvedDir, platform string, issueNumber int, body string) error {
 	if strings.ContainsRune(body, 0) {
-		return errors.New("issue_edit body cannot contain NUL bytes")
+		return errcode.New(errcode.InvalidParams, "issue_edit body cannot contain NUL bytes")
 	}
 	//Why: Prevent issue_edit from forging, checking, unchecking, or removing standardized
 	// checkpoints outside the evidence-verified check_item workflow.
 	if hasStrayCheckpointLines(body) {
-		return errors.New("issue_edit body cannot contain checkpoint lines outside the bounded checkpoint section")
+		return errcode.New(errcode.PolicyBlocked, "issue_edit body cannot contain checkpoint lines outside the bounded checkpoint section")
 	}
 	existingBody, fetchErr := m.fetchIssueBody(ctx, project, resolvedDir, platform, issueNumber)
 	if fetchErr != nil {
@@ -135,7 +136,7 @@ func (m *Manager) validateIssueEditBody(ctx context.Context, project, resolvedDi
 	oldCPs := ParseIssueCheckpoints(existingBody)
 	newCPs := ParseIssueCheckpoints(body)
 	if !checkpointsEqual(oldCPs, newCPs) {
-		return errors.New("issue_edit cannot add, remove, or modify standardized checkpoints (use check_item with verified evidence instead)")
+		return errcode.New(errcode.PolicyBlocked, "issue_edit cannot add, remove, or modify standardized checkpoints (use check_item with verified evidence instead)")
 	}
 	return nil
 }
@@ -153,7 +154,7 @@ func normalizeIssueEditLabels(raw []string, field, platform string) ([]string, e
 		//Why: tea issues edit accepts comma-separated label lists; reject commas in individual
 		// label names so one value cannot split into unintended extra labels on Gitea.
 		if platform != ForgePlatformGitHub && strings.Contains(l, ",") {
-			return nil, fmt.Errorf("issue_edit %s %q cannot contain ',' on Gitea", field, l)
+			return nil, errcode.Newf(errcode.InvalidParams, "issue_edit %s %q cannot contain ',' on Gitea", field, l)
 		}
 		out = append(out, l)
 	}
@@ -162,7 +163,7 @@ func normalizeIssueEditLabels(raw []string, field, platform string) ([]string, e
 
 func (m *Manager) workflowIssueEdit(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.IssueNumber <= 0 {
-		return nil, errors.New("issue_edit requires positive issue_number")
+		return nil, errcode.New(errcode.InvalidParams, "issue_edit requires positive issue_number")
 	}
 	title := strings.TrimSpace(req.Title)
 	if err := validateSafeSingleLineArg(title, "title"); err != nil {
@@ -170,13 +171,13 @@ func (m *Manager) workflowIssueEdit(ctx context.Context, project, resolvedDir, p
 	}
 	ms := strings.TrimSpace(req.Milestone)
 	if ms != "" && req.RemoveMilestone {
-		return nil, errors.New("issue_edit cannot specify both milestone and remove_milestone")
+		return nil, errcode.New(errcode.InvalidParams, "issue_edit cannot specify both milestone and remove_milestone")
 	}
 	if err := validateSafeSingleLineArg(ms, "milestone"); err != nil {
 		return nil, err
 	}
 	if req.RemoveMilestone && platform != ForgePlatformGitHub {
-		return nil, errors.New("issue_edit remove_milestone is not supported on Gitea repositories")
+		return nil, errcode.New(errcode.InvalidParams, "issue_edit remove_milestone is not supported on Gitea repositories")
 	}
 	addLabels, err := normalizeIssueEditLabels(req.AddLabels, "add_label", platform)
 	if err != nil {
@@ -193,7 +194,7 @@ func (m *Manager) workflowIssueEdit(ctx context.Context, project, resolvedDir, p
 		}
 	}
 	if title == "" && body == "" && ms == "" && !req.RemoveMilestone && len(addLabels) == 0 && len(removeLabels) == 0 {
-		return nil, errors.New("issue_edit requires at least one field to update (title, body, milestone, remove_milestone, add_labels, or remove_labels)")
+		return nil, errcode.New(errcode.InvalidParams, "issue_edit requires at least one field to update (title, body, milestone, remove_milestone, add_labels, or remove_labels)")
 	}
 
 	slug, err := m.forgeRepoSlug(project)
@@ -248,18 +249,18 @@ func (m *Manager) workflowIssueEdit(ctx context.Context, project, resolvedDir, p
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s issue_edit #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, fmt.Sprintf("issue_edit #%d", req.IssueNumber), res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "issue_edit", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowIssueReopen(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.IssueNumber <= 0 {
-		return nil, errors.New("issue_reopen requires positive issue_number")
+		return nil, errcode.New(errcode.InvalidParams, "issue_reopen requires positive issue_number")
 	}
 	comment := strings.TrimSpace(req.Body)
 	if strings.ContainsRune(comment, 0) {
-		return nil, errors.New("issue_reopen body cannot contain NUL bytes")
+		return nil, errcode.New(errcode.InvalidParams, "issue_reopen body cannot contain NUL bytes")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -278,7 +279,7 @@ func (m *Manager) workflowIssueReopen(ctx context.Context, project, resolvedDir,
 		//Why: Fail closed instead of silently discarding comment on Gitea because
 		// tea issues reopen does not support a --comment flag.
 		if comment != "" {
-			return nil, errors.New("issue_reopen body comment is not supported on Gitea repositories")
+			return nil, errcode.New(errcode.InvalidParams, "issue_reopen body comment is not supported on Gitea repositories")
 		}
 		cli = "tea"
 		args = []string{"issues", "reopen", num, "--repo", slug}
@@ -288,14 +289,14 @@ func (m *Manager) workflowIssueReopen(ctx context.Context, project, resolvedDir,
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s issue_reopen #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, fmt.Sprintf("issue_reopen #%d", req.IssueNumber), res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "issue_reopen", Platform: platform, Project: project, IssueNumber: req.IssueNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.IssueNumber <= 0 {
-		return nil, errors.New("issue_close requires positive issue_number")
+		return nil, errcode.New(errcode.InvalidParams, "issue_close requires positive issue_number")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -303,17 +304,17 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 	}
 	num := strconv.Itoa(req.IssueNumber)
 	if req.DuplicateOf < 0 {
-		return nil, errors.New("issue_close duplicate_of cannot be negative")
+		return nil, errcode.New(errcode.InvalidParams, "issue_close duplicate_of cannot be negative")
 	}
 	if req.DuplicateOf > 0 && req.DuplicateOf == req.IssueNumber {
-		return nil, errors.New("issue_close duplicate_of cannot reference the same issue")
+		return nil, errcode.New(errcode.InvalidParams, "issue_close duplicate_of cannot reference the same issue")
 	}
 	var cli string
 	var args []string
 	reason := strings.ToLower(strings.TrimSpace(req.Reason))
 	comment := strings.TrimSpace(req.Body)
 	if strings.ContainsRune(comment, 0) {
-		return nil, errors.New("issue_close body cannot contain NUL bytes")
+		return nil, errcode.New(errcode.InvalidParams, "issue_close body cannot contain NUL bytes")
 	}
 	if platform == ForgePlatformGitHub {
 		cli = "gh"
@@ -333,12 +334,12 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 			}
 		} else {
 			if req.DuplicateOf > 0 {
-				return nil, errors.New("issue_close duplicate_of requires reason='duplicate'")
+				return nil, errcode.New(errcode.InvalidParams, "issue_close duplicate_of requires reason='duplicate'")
 			}
 			args = []string{"issue", "close", num, "--repo", slug}
 			if reason != "" {
 				if reason != "completed" && reason != "not planned" && reason != "not_planned" {
-					return nil, fmt.Errorf("invalid issue_close reason %q (must be 'completed', 'not planned', or 'duplicate')", req.Reason)
+					return nil, errcode.Newf(errcode.InvalidParams, "invalid issue_close reason %q (must be 'completed', 'not planned', or 'duplicate')", req.Reason)
 				}
 				if reason == "not_planned" {
 					reason = "not planned"
@@ -354,13 +355,13 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 		//Why: Fail closed instead of silently discarding reason/comment on Gitea
 		// because tea issues close does not support --reason or --comment flags.
 		if reason != "" {
-			return nil, errors.New("issue_close reason is not supported on Gitea repositories")
+			return nil, errcode.New(errcode.InvalidParams, "issue_close reason is not supported on Gitea repositories")
 		}
 		if req.DuplicateOf > 0 {
-			return nil, errors.New("issue_close duplicate_of is not supported on Gitea repositories")
+			return nil, errcode.New(errcode.InvalidParams, "issue_close duplicate_of is not supported on Gitea repositories")
 		}
 		if comment != "" {
-			return nil, errors.New("issue_close body comment is not supported on Gitea repositories")
+			return nil, errcode.New(errcode.InvalidParams, "issue_close body comment is not supported on Gitea repositories")
 		}
 		cli = "tea"
 		args = []string{"issues", "close", num, "--repo", slug}
@@ -371,7 +372,7 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s issue_close #%d failed (exit %d): %s", cli, req.IssueNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, fmt.Sprintf("issue_close #%d", req.IssueNumber), res)
 	}
 	cliOutput := strings.TrimSpace(res.Output)
 	logSource := res
@@ -381,8 +382,11 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 		if cErr != nil {
 			return nil, fmt.Errorf("issue #%d closed as duplicate, but posting comment failed (do not retry close; re-run issue_comment if needed): %w", req.IssueNumber, cErr)
 		}
+		if cRes.TimedOut {
+			return nil, fmt.Errorf("%w: issue #%d closed as duplicate, but posting comment timed out (do not retry close; re-run issue_comment if needed)", errcode.New(errcode.ExecTimeout, "forge issue comment timed out"), req.IssueNumber)
+		}
 		if cRes.ExitCode != 0 {
-			return nil, fmt.Errorf("issue #%d closed as duplicate, but posting comment failed (exit %d; do not retry close; re-run issue_comment if needed): %s", req.IssueNumber, cRes.ExitCode, strings.TrimSpace(cRes.Output))
+			return nil, wrapErrCode(errcode.UpstreamError, "forge issue comment failed", fmt.Errorf("issue #%d closed as duplicate, but posting comment failed (exit %d; do not retry close; re-run issue_comment if needed): %s", req.IssueNumber, cRes.ExitCode, strings.TrimSpace(cRes.Output)))
 		}
 		if cOut := strings.TrimSpace(cRes.Output); cOut != "" {
 			cliOutput = strings.TrimSpace(cliOutput + "\n" + cOut)
@@ -401,7 +405,7 @@ func containsIssueRef(text string, issueNum int) bool {
 
 func (m *Manager) workflowRunList(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if platform != ForgePlatformGitHub {
-		return nil, errors.New("run_list is currently supported on GitHub repositories only")
+		return nil, errcode.New(errcode.InvalidParams, "run_list is currently supported on GitHub repositories only")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -430,17 +434,17 @@ func (m *Manager) workflowRunList(ctx context.Context, project, resolvedDir, pla
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("gh run_list failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError("gh", "run_list", res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "run_list", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowRunView(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.RunID <= 0 {
-		return nil, errors.New("run_view requires positive run_id")
+		return nil, errcode.New(errcode.InvalidParams, "run_view requires positive run_id")
 	}
 	if platform != ForgePlatformGitHub {
-		return nil, errors.New("run_view is currently supported on GitHub repositories only")
+		return nil, errcode.New(errcode.InvalidParams, "run_view is currently supported on GitHub repositories only")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -455,7 +459,7 @@ func (m *Manager) workflowRunView(ctx context.Context, project, resolvedDir, pla
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("gh run_view %d failed (exit %d): %s", req.RunID, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError("gh", fmt.Sprintf("run_view %d", req.RunID), res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "run_view", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
@@ -483,7 +487,7 @@ func (m *Manager) workflowReleaseList(ctx context.Context, project, resolvedDir,
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s release_list failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, "release_list", res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "release_list", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
@@ -491,7 +495,7 @@ func (m *Manager) workflowReleaseList(ctx context.Context, project, resolvedDir,
 func (m *Manager) workflowReleaseView(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	tag := strings.TrimSpace(req.Tag)
 	if tag == "" {
-		return nil, errors.New("release_view requires non-empty tag")
+		return nil, errcode.New(errcode.InvalidParams, "release_view requires non-empty tag")
 	}
 	validTag, err := validateGitBranchOrTagName(tag, "tag")
 	if err != nil {
@@ -502,7 +506,7 @@ func (m *Manager) workflowReleaseView(ctx context.Context, project, resolvedDir,
 		return nil, err
 	}
 	if platform != ForgePlatformGitHub {
-		return nil, errors.New("release_view is currently supported on GitHub repositories only; use release_list for Gitea")
+		return nil, errcode.New(errcode.InvalidParams, "release_view is currently supported on GitHub repositories only; use release_list for Gitea")
 	}
 	args := []string{"release", "view", validTag, "--repo", slug}
 	res, err := m.execControlCLI(ctx, project, resolvedDir, "gh", args, 0, true, false)
@@ -510,14 +514,14 @@ func (m *Manager) workflowReleaseView(ctx context.Context, project, resolvedDir,
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("gh release_view %q failed (exit %d): %s", validTag, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError("gh", fmt.Sprintf("release_view %q", validTag), res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "release_view", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowAuthStatus(ctx context.Context, project, resolvedDir, platform string) (*ForgeWorkflowResult, error) {
 	if platform != ForgePlatformGitHub {
-		return nil, errors.New("auth_status is currently supported on GitHub repositories only")
+		return nil, errcode.New(errcode.InvalidParams, "auth_status is currently supported on GitHub repositories only")
 	}
 	host := extractHostFromProjectID(project)
 	args := []string{"auth", "status"}
@@ -532,7 +536,7 @@ func (m *Manager) workflowAuthStatus(ctx context.Context, project, resolvedDir, 
 	//Why: gh auth status returns exit 0 when authenticated and exit 1 when unauthenticated;
 	// any other non-zero exit (e.g. CLI/config/network error) must surface as an error.
 	if res.ExitCode != 0 && res.ExitCode != 1 {
-		return nil, fmt.Errorf("gh auth_status failed (exit %d): %s", res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError("gh", "auth_status", res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "auth_status", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }

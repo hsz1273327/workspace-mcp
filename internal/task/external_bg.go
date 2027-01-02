@@ -3,7 +3,6 @@ package task
 import (
 	"context"
 	"errors"
-	"fmt"
 	"io"
 	"log/slog"
 	"os/exec"
@@ -11,6 +10,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 )
 
@@ -235,10 +235,10 @@ func (m *Manager) StartExternalBG(opts ExternalBGOptions) (*BGTaskInfo, error) {
 				projectLabel = repoRoot
 			}
 			if m.activeLifecycle[repoRoot] > 0 {
-				return fmt.Errorf("cannot start background task for %q while a Dev Container lifecycle operation is in progress", projectLabel)
+				return errcode.Newf(errcode.RepoBusy, "cannot start background task for %q while a Dev Container lifecycle operation is in progress", projectLabel)
 			}
 			if !opts.AllowDuringScopedDispatch && m.activeScopedDispatch[repoRoot] > 0 {
-				return fmt.Errorf("cannot start background task for %q while a role-scoped subagent dispatch is active", projectLabel)
+				return errcode.Newf(errcode.RepoBusy, "cannot start background task for %q while a role-scoped subagent dispatch is active", projectLabel)
 			}
 			//Why: Explicit ReadOnly background tasks (such as async review_code after
 			// downgradeToRead()) run in isolated read-only worktrees alongside repo writers;

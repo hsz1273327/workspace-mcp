@@ -10,6 +10,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -251,7 +252,7 @@ func evaluateGitCommitPolicyWithWarnings(ctx context.Context, repoRoot, resolved
 	}
 
 	if commitHasPathspecFromFileFlag(commitArgs) {
-		return nil, fmt.Errorf("git commit policy gate blocked commit: --pathspec-from-file and --pathspec-file-nul are not allowed when commit policy is enforced")
+		return nil, errcode.New(errcode.PolicyBlocked, "git commit policy gate blocked commit: --pathspec-from-file and --pathspec-file-nul are not allowed when commit policy is enforced")
 	}
 
 	// 0. Ensure resolvedDir belongs to the canonical repository root (not a nested git repo).
@@ -325,7 +326,7 @@ func evaluateGitCommitPolicyWithWarnings(ctx context.Context, repoRoot, resolved
 			}
 		}
 		if !matched {
-			return nil, fmt.Errorf("git commit policy gate blocked commit on branch %q: branch name must start with one of %v", branch, eff.allowedBranchPrefixes)
+			return nil, errcode.Newf(errcode.PolicyBlocked, "git commit policy gate blocked commit on branch %q: branch name must start with one of %v", branch, eff.allowedBranchPrefixes)
 		}
 	}
 
@@ -342,7 +343,7 @@ func evaluateGitCommitPolicyWithWarnings(ctx context.Context, repoRoot, resolved
 			}
 		}
 		if len(nonDoc) > 0 {
-			return nil, fmt.Errorf("git commit policy gate blocked commit on documentation branch %q: non-documentation files staged: %s", branch, strings.Join(nonDoc, ", "))
+			return nil, errcode.Newf(errcode.PolicyBlocked, "git commit policy gate blocked commit on documentation branch %q: non-documentation files staged: %s", branch, strings.Join(nonDoc, ", "))
 		}
 	}
 
@@ -423,7 +424,8 @@ func checkPublicSurfaceDocAlignment(files []string, eff effectiveGitCommitPolicy
 		}
 	}
 	if !hasTrailerLine(commitMsg, eff.docsReviewedTrailer) {
-		return fmt.Errorf(
+		return errcode.Newf(
+			errcode.PolicyBlocked,
 			"git commit policy gate blocked commit: public-surface files (%s) have no matching documentation/example-config changes; either include aligned docs or add trailer %q in the commit message",
 			strings.Join(publicTouched, ", "),
 			eff.docsReviewedTrailer,
@@ -454,7 +456,8 @@ func ensureSameGitTopLevel(ctx context.Context, repoRoot, resolvedDir string, cm
 		canonRoot = evalRoot
 	}
 	if top != canonRoot {
-		return fmt.Errorf(
+		return errcode.Newf(
+			errcode.PolicyBlocked,
 			"git commit policy gate blocked commit: work_dir belongs to a nested git repository (%s) outside canonical repository root; commit policy only permits commits against the canonical workspace repository",
 			top,
 		)
@@ -559,7 +562,7 @@ func checkDesignBranchIsolation(branch string, stagedFiles []string, eff effecti
 		}
 	}
 	if len(nonDoc) > 0 {
-		return fmt.Errorf("git commit policy gate blocked commit on design branch %q: non-documentation files staged: %s", branch, strings.Join(nonDoc, ", "))
+		return errcode.Newf(errcode.PolicyBlocked, "git commit policy gate blocked commit on design branch %q: non-documentation files staged: %s", branch, strings.Join(nonDoc, ", "))
 	}
 	return nil
 }

@@ -16,6 +16,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/notify"
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
@@ -99,17 +100,17 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 	}
 
 	if !m.guard.IsProjectAllowed(projectID) {
-		return nil, fmt.Errorf("project %q is not in allowed_projects", projectID)
+		return nil, errcode.Newf(errcode.PolicyBlocked, "project %q is not in allowed_projects", projectID)
 	}
 
 	trimmedBranch := strings.TrimSpace(opts.Branch)
 	if trimmedBranch != "" {
 		if strings.HasPrefix(trimmedBranch, "-") || hasASCIIControl(trimmedBranch) || strings.ContainsAny(trimmedBranch, " \t") {
-			return nil, fmt.Errorf("invalid branch name %q", opts.Branch)
+			return nil, errcode.Newf(errcode.InvalidParams, "invalid branch name %q", opts.Branch)
 		}
 	}
 	if opts.Depth < 0 {
-		return nil, errors.New("depth cannot be negative")
+		return nil, errcode.New(errcode.InvalidParams, "depth cannot be negative")
 	}
 
 	targetDir, err := m.guard.Resolve(projectID)
@@ -136,7 +137,7 @@ func (m *Manager) CloneRepoWithOptions(ctx context.Context, opts CloneRepoOption
 	}()
 
 	if _, statErr := os.Stat(targetDir); statErr == nil {
-		return nil, fmt.Errorf("target repository %q already exists", projectID)
+		return nil, errcode.Newf(errcode.RepoBusy, "target repository %q already exists", projectID)
 	} else if !os.IsNotExist(statErr) {
 		return nil, fmt.Errorf("check target repository %q: %w", projectID, statErr)
 	}
@@ -213,7 +214,7 @@ func (m *Manager) runCloneSync(ctx context.Context, projectID, alias, cloneURL, 
 			m.NotifyMissingTool("clone_repo", projectID, missing, missingErr)
 			return nil, missingErr
 		}
-		return nil, fmt.Errorf("start git clone: %w", err)
+		return nil, wrapErrCode(errcode.ExecFailed, "start git clone failed", fmt.Errorf("start git clone: %w", err))
 	}
 
 	waitErr, timedOut := waitForCommandContext(execCtx, cmd, func() {
@@ -330,10 +331,10 @@ func acquireCloneLock(lockPath, projectID string, staleAfter time.Duration) (str
 			} else if !os.IsExist(retryErr) {
 				return "", fmt.Errorf("acquire clone lock for %q: %w", projectID, retryErr)
 			}
-			return "", fmt.Errorf("a clone for %q is already in progress", projectID)
+			return "", errcode.Newf(errcode.RepoBusy, "a clone for %q is already in progress", projectID)
 		}
 		if statErr == nil && !info.Mode().IsRegular() {
-			return "", fmt.Errorf("clone lock path %q is not a regular file", lockPath)
+			return "", errcode.Newf(errcode.PolicyBlocked, "clone lock path %q is not a regular file", lockPath)
 		}
 		if statErr == nil {
 			age := time.Since(info.ModTime())
@@ -378,7 +379,7 @@ func acquireCloneLock(lockPath, projectID string, staleAfter time.Duration) (str
 			}
 		}
 	}
-	return "", fmt.Errorf("a clone for %q is already in progress", projectID)
+	return "", errcode.Newf(errcode.RepoBusy, "a clone for %q is already in progress", projectID)
 }
 
 func releaseCloneLock(lockPath, token string) {
@@ -450,7 +451,7 @@ func (m *Manager) startCloneBG(projectID, alias, targetHost, targetDir, lockPath
 						m.NotifyMissingTool("clone_repo", projectID, missing, missingErr)
 						return missingErr
 					}
-					return fmt.Errorf("start background git clone: %w", startErr)
+					return wrapErrCode(errcode.ExecFailed, "start background git clone failed", fmt.Errorf("start background git clone: %w", startErr))
 				},
 			}, nil
 		},

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -274,10 +275,10 @@ func validateSafeSingleLineArg(val, field string) error {
 		return nil
 	}
 	if strings.HasPrefix(val, "-") {
-		return fmt.Errorf("invalid %s %q: cannot start with '-'", field, val)
+		return errcode.Newf(errcode.InvalidParams, "invalid %s %q: cannot start with '-'", field, val)
 	}
 	if strings.ContainsAny(val, "\r\n\x00") {
-		return fmt.Errorf("invalid %s: must be a single line without control characters", field)
+		return errcode.Newf(errcode.InvalidParams, "invalid %s: must be a single line without control characters", field)
 	}
 	return nil
 }
@@ -318,7 +319,7 @@ func sanitizeEvidenceID(raw string) (string, error) {
 		return "", nil
 	}
 	if strings.ContainsAny(trimmed, "\r\n\x00()") {
-		return "", errors.New("evidence_id cannot contain newlines, NUL bytes, or parentheses")
+		return "", errcode.New(errcode.InvalidParams, "evidence_id cannot contain newlines, NUL bytes, or parentheses")
 	}
 	return trimmed, nil
 }
@@ -332,10 +333,10 @@ func sanitizeEvidenceNote(raw string) (string, error) {
 		return "", nil
 	}
 	if strings.ContainsAny(trimmed, "\r\n\x00") {
-		return "", errors.New("note cannot contain newlines or NUL bytes")
+		return "", errcode.New(errcode.InvalidParams, "note cannot contain newlines or NUL bytes")
 	}
 	if strings.Contains(strings.ToLower(trimmed), "(evidence:") {
-		return "", errors.New("note cannot contain nested '(evidence:' delimiter")
+		return "", errcode.New(errcode.InvalidParams, "note cannot contain nested '(evidence:' delimiter")
 	}
 	depth := 0
 	for _, r := range trimmed {
@@ -345,12 +346,12 @@ func sanitizeEvidenceNote(raw string) (string, error) {
 		case ')':
 			depth--
 			if depth < 0 {
-				return "", errors.New("note must have balanced parentheses")
+				return "", errcode.New(errcode.InvalidParams, "note must have balanced parentheses")
 			}
 		}
 	}
 	if depth != 0 {
-		return "", errors.New("note must have balanced parentheses")
+		return "", errcode.New(errcode.InvalidParams, "note must have balanced parentheses")
 	}
 	return trimmed, nil
 }
@@ -362,7 +363,7 @@ func ApplyCheckpointUpdate(body string, itemIndex int, itemMatch, verifiedEviden
 		return "", WorkflowCheckpointState{}, err
 	}
 	if cleanEvidence == "" {
-		return "", WorkflowCheckpointState{}, errors.New("verifiedEvidence cannot be empty")
+		return "", WorkflowCheckpointState{}, errcode.New(errcode.InvalidParams, "verifiedEvidence cannot be empty")
 	}
 	verifiedEvidence = cleanEvidence
 	lines := strings.Split(body, "\n")
@@ -404,7 +405,7 @@ func ApplyCheckpointUpdate(body string, itemIndex int, itemMatch, verifiedEviden
 	}
 
 	if matchedLine < 0 {
-		return "", WorkflowCheckpointState{}, fmt.Errorf("checkpoint not found (item_index=%d item_match=%q)", itemIndex, itemMatch)
+		return "", WorkflowCheckpointState{}, errcode.Newf(errcode.InvalidParams, "checkpoint not found (item_index=%d item_match=%q)", itemIndex, itemMatch)
 	}
 
 	lines[matchedLine] = fmt.Sprintf("- [x] [%s] %s (evidence: %s)", matchedState.Kind, matchedState.Text, verifiedEvidence)
@@ -413,10 +414,10 @@ func ApplyCheckpointUpdate(body string, itemIndex int, itemMatch, verifiedEviden
 
 func (m *Manager) workflowCheckItem(ctx context.Context, project, repoRoot, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.IssueNumber <= 0 {
-		return nil, errors.New("check_item requires positive issue_number")
+		return nil, errcode.New(errcode.InvalidParams, "check_item requires positive issue_number")
 	}
 	if req.ItemIndex <= 0 && strings.TrimSpace(req.ItemMatch) == "" {
-		return nil, errors.New("check_item requires item_index (1-based) or item_match")
+		return nil, errcode.New(errcode.InvalidParams, "check_item requires item_index (1-based) or item_match")
 	}
 
 	body, err := m.fetchIssueBody(ctx, project, resolvedDir, platform, req.IssueNumber)
@@ -439,7 +440,7 @@ func (m *Manager) workflowCheckItem(ctx context.Context, project, repoRoot, reso
 		}
 	}
 	if target == nil {
-		return nil, fmt.Errorf("checkpoint not found in issue #%d (item_index=%d item_match=%q)", req.IssueNumber, req.ItemIndex, req.ItemMatch)
+		return nil, errcode.Newf(errcode.InvalidParams, "checkpoint not found in issue #%d (item_index=%d item_match=%q)", req.IssueNumber, req.ItemIndex, req.ItemMatch)
 	}
 
 	verifiedEvidence, resolvedSource, err := m.verifyCheckpointEvidence(ctx, project, repoRoot, resolvedDir, target.Kind, req.EvidenceID, req.Note, req.EvidenceSource)
@@ -470,7 +471,7 @@ func (m *Manager) workflowCheckItem(ctx context.Context, project, repoRoot, reso
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s check_item edit failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, "check_item edit", res)
 	}
 
 	if resolvedSource == EvidenceSourceControlPlane && verifiedEvidence != "" {
@@ -520,11 +521,11 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			summary = strings.TrimSpace(summary[len("external:"):])
 		}
 		if summary == "" {
-			return "", "", fmt.Errorf("evidence_source=%q requires a non-empty note or evidence_id describing the external evidence for [%s]", EvidenceSourceExternal, kind)
+			return "", "", errcode.Newf(errcode.InvalidParams, "evidence_source=%q requires a non-empty note or evidence_id describing the external evidence for [%s]", EvidenceSourceExternal, kind)
 		}
 		return "external: " + summary, EvidenceSourceExternal, nil
 	default:
-		return "", "", fmt.Errorf("invalid evidence_source %q (must be %q or %q)", evidenceSource, EvidenceSourceControlPlane, EvidenceSourceExternal)
+		return "", "", errcode.Newf(errcode.InvalidParams, "invalid evidence_source %q (must be %q or %q)", evidenceSource, EvidenceSourceControlPlane, EvidenceSourceExternal)
 	}
 
 	switch kind {
@@ -546,9 +547,9 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			}
 		}
 		if evID != "" {
-			return "", "", fmt.Errorf("no completed review_code task %q found for project %q (or pass evidence_source=%q with a traceable note/evidence_id)", evID, project, EvidenceSourceExternal)
+			return "", "", errcode.Newf(errcode.PolicyBlocked, "no completed review_code task %q found for project %q (or pass evidence_source=%q with a traceable note/evidence_id)", evID, project, EvidenceSourceExternal)
 		}
-		return "", "", fmt.Errorf("no completed review_code (rev-*) record found for project %q; run review_code first (or pass evidence_source=%q with a traceable note/evidence_id)", project, EvidenceSourceExternal)
+		return "", "", errcode.Newf(errcode.PolicyBlocked, "no completed review_code (rev-*) record found for project %q; run review_code first (or pass evidence_source=%q with a traceable note/evidence_id)", project, EvidenceSourceExternal)
 
 	case "test":
 		// Require a real completed start_bg shell task for this project (excluding clone/devcontainer/subagent/review tasks).
@@ -572,14 +573,14 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			}
 		}
 		if evID != "" {
-			return "", "", fmt.Errorf("no passing background test task %q found for project %q (or pass evidence_source=%q with a traceable note/evidence_id)", evID, project, EvidenceSourceExternal)
+			return "", "", errcode.Newf(errcode.PolicyBlocked, "no passing background test task %q found for project %q (or pass evidence_source=%q with a traceable note/evidence_id)", evID, project, EvidenceSourceExternal)
 		}
-		return "", "", fmt.Errorf("no passing background test task record found for project %q; run tests via start_bg first (or pass evidence_source=%q with a traceable note/evidence_id)", project, EvidenceSourceExternal)
+		return "", "", errcode.Newf(errcode.PolicyBlocked, "no passing background test task record found for project %q; run tests via start_bg first (or pass evidence_source=%q with a traceable note/evidence_id)", project, EvidenceSourceExternal)
 
 	case "docs":
 		// Link with #129 bilingual parity & top-link checks on staged/modified/HEAD docs.
 		if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
-			return "", "", err
+			return "", "", wrapErrCode(errcode.PolicyBlocked, "repository git config blocked", err)
 		}
 		cmdEnv := security.SetEnvPairs(security.StripAmbientGitRepoEnv(m.output.FilterEnv(os.Environ())), security.SafeGitEnvPairs())
 		staged, err := gitNameOnlyList(ctx, repoRoot, resolvedDir, cmdEnv, []string{"diff", "--cached", "--name-only", "-z"})
@@ -693,13 +694,13 @@ func (m *Manager) verifyCheckpointEvidence(ctx context.Context, project, repoRoo
 			}
 			return cleanNote, EvidenceSourceControlPlane, nil
 		}
-		return "", "", fmt.Errorf("provide evidence_id or note to record traceable evidence for [%s]", kind)
+		return "", "", errcode.Newf(errcode.PolicyBlocked, "provide evidence_id or note to record traceable evidence for [%s]", kind)
 	}
 }
 
 func (m *Manager) workflowVerifyGate(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.IssueNumber <= 0 {
-		return nil, errors.New("verify_gate requires positive issue_number")
+		return nil, errcode.New(errcode.InvalidParams, "verify_gate requires positive issue_number")
 	}
 	body, err := m.fetchIssueBody(ctx, project, resolvedDir, platform, req.IssueNumber)
 	if err != nil {

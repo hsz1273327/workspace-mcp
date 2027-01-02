@@ -2,12 +2,13 @@ package task
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 )
 
 func validateMilestoneDueOn(raw string) (string, error) {
@@ -19,7 +20,7 @@ func validateMilestoneDueOn(raw string) (string, error) {
 		return "", err
 	}
 	if _, err := time.Parse("2006-01-02", dueOn); err != nil {
-		return "", fmt.Errorf("invalid due_on %q (expected YYYY-MM-DD)", dueOn)
+		return "", errcode.Newf(errcode.InvalidParams, "invalid due_on %q (expected YYYY-MM-DD)", dueOn)
 	}
 	return dueOn, nil
 }
@@ -28,16 +29,16 @@ func (m *Manager) workflowCreateMilestone(ctx context.Context, project, resolved
 	title := strings.TrimSpace(req.Title)
 	desc := strings.TrimSpace(req.Description)
 	if title == "" {
-		return nil, errors.New("create_milestone requires non-empty title")
+		return nil, errcode.New(errcode.InvalidParams, "create_milestone requires non-empty title")
 	}
 	if err := validateSafeSingleLineArg(title, "title"); err != nil {
 		return nil, err
 	}
 	if desc == "" {
-		return nil, errors.New("create_milestone requires non-empty description")
+		return nil, errcode.New(errcode.InvalidParams, "create_milestone requires non-empty description")
 	}
 	if strings.ContainsRune(desc, 0) {
-		return nil, errors.New("create_milestone description cannot contain NUL bytes")
+		return nil, errcode.New(errcode.InvalidParams, "create_milestone description cannot contain NUL bytes")
 	}
 	dueOn, err := validateMilestoneDueOn(req.DueOn)
 	if err != nil {
@@ -75,7 +76,7 @@ func (m *Manager) workflowCreateMilestone(ctx context.Context, project, resolved
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s create_milestone failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, "create_milestone", res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:    "create_milestone",
@@ -92,7 +93,7 @@ func (m *Manager) workflowMilestoneEdit(ctx context.Context, project, resolvedDi
 	}
 	desc := strings.TrimSpace(req.Description)
 	if strings.ContainsRune(desc, 0) {
-		return nil, errors.New("milestone_edit description cannot contain NUL bytes")
+		return nil, errcode.New(errcode.InvalidParams, "milestone_edit description cannot contain NUL bytes")
 	}
 	dueOn, err := validateMilestoneDueOn(req.DueOn)
 	if err != nil {
@@ -100,17 +101,17 @@ func (m *Manager) workflowMilestoneEdit(ctx context.Context, project, resolvedDi
 	}
 	state := strings.ToLower(strings.TrimSpace(req.State))
 	if state != "" && state != "open" && state != "closed" {
-		return nil, fmt.Errorf("invalid milestone_edit state %q (must be 'open' or 'closed')", req.State)
+		return nil, errcode.Newf(errcode.InvalidParams, "invalid milestone_edit state %q (must be 'open' or 'closed')", req.State)
 	}
 	if title == "" && desc == "" && dueOn == "" && state == "" {
-		return nil, errors.New("milestone_edit requires at least one field to update (title, description, due_on, or state)")
+		return nil, errcode.New(errcode.InvalidParams, "milestone_edit requires at least one field to update (title, description, due_on, or state)")
 	}
 
 	var cli string
 	var args []string
 	if platform == ForgePlatformGitHub {
 		if req.MilestoneNumber <= 0 {
-			return nil, errors.New("milestone_edit on GitHub requires positive milestone_number (use list_milestones to look up milestone number)")
+			return nil, errcode.New(errcode.InvalidParams, "milestone_edit on GitHub requires positive milestone_number (use list_milestones to look up milestone number)")
 		}
 		owner, repo, err := splitOwnerRepo(project)
 		if err != nil {
@@ -136,11 +137,11 @@ func (m *Manager) workflowMilestoneEdit(ctx context.Context, project, resolvedDi
 		// accepts positional <milestone name> (title, not numeric ID) and has no field-edit
 		// subcommand; fail closed rather than silently dropping field updates.
 		if title != "" || desc != "" || dueOn != "" {
-			return nil, errors.New("milestone_edit on Gitea only supports state transitions ('open' or 'closed'); updating title, description, or due_on is not supported by tea CLI")
+			return nil, errcode.New(errcode.InvalidParams, "milestone_edit on Gitea only supports state transitions ('open' or 'closed'); updating title, description, or due_on is not supported by tea CLI")
 		}
 		ms := strings.TrimSpace(req.Milestone)
 		if ms == "" {
-			return nil, errors.New("milestone_edit on Gitea requires non-empty milestone title")
+			return nil, errcode.New(errcode.InvalidParams, "milestone_edit on Gitea requires non-empty milestone title")
 		}
 		if err := validateSafeSingleLineArg(ms, "milestone"); err != nil {
 			return nil, err
@@ -157,7 +158,7 @@ func (m *Manager) workflowMilestoneEdit(ctx context.Context, project, resolvedDi
 		case "closed":
 			subcmd = "close"
 		default:
-			return nil, fmt.Errorf("invalid milestone_edit state %q (must be 'open' or 'closed')", req.State)
+			return nil, errcode.Newf(errcode.InvalidParams, "invalid milestone_edit state %q (must be 'open' or 'closed')", req.State)
 		}
 		args = []string{"milestones", subcmd, "--repo", slug, ms}
 	}
@@ -167,7 +168,7 @@ func (m *Manager) workflowMilestoneEdit(ctx context.Context, project, resolvedDi
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s milestone_edit failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, "milestone_edit", res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:          "milestone_edit",
@@ -183,7 +184,7 @@ func (m *Manager) workflowMilestoneClose(ctx context.Context, project, resolvedD
 	var args []string
 	if platform == ForgePlatformGitHub {
 		if req.MilestoneNumber <= 0 {
-			return nil, errors.New("milestone_close on GitHub requires positive milestone_number (use list_milestones to look up milestone number)")
+			return nil, errcode.New(errcode.InvalidParams, "milestone_close on GitHub requires positive milestone_number (use list_milestones to look up milestone number)")
 		}
 		owner, repo, err := splitOwnerRepo(project)
 		if err != nil {
@@ -194,7 +195,7 @@ func (m *Manager) workflowMilestoneClose(ctx context.Context, project, resolvedD
 	} else {
 		ms := strings.TrimSpace(req.Milestone)
 		if ms == "" {
-			return nil, errors.New("milestone_close on Gitea requires non-empty milestone title")
+			return nil, errcode.New(errcode.InvalidParams, "milestone_close on Gitea requires non-empty milestone title")
 		}
 		if err := validateSafeSingleLineArg(ms, "milestone"); err != nil {
 			return nil, err
@@ -214,7 +215,7 @@ func (m *Manager) workflowMilestoneClose(ctx context.Context, project, resolvedD
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s milestone_close failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, "milestone_close", res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:          "milestone_close",

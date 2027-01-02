@@ -12,8 +12,16 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
+
+func assertReleaseErrCode(t *testing.T, err error, want errcode.Code) {
+	t.Helper()
+	if code, ok := errcode.CodeOf(err); !ok || code != want {
+		t.Fatalf("errcode.CodeOf(%v) = (%q, %v), want (%q, true)", err, code, ok, want)
+	}
+}
 
 func sanitizedTestEnv() []string {
 	return security.SetEnvPairs(security.StripAmbientGitRepoEnv(os.Environ()), security.SafeGitEnvPairs())
@@ -79,6 +87,7 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "retired design docs still present") || !strings.Contains(err.Error(), "docs/design/v0.7.0-contract.md") {
 			t.Fatalf("expected retired design doc block, got %v", err)
 		}
+		assertReleaseErrCode(t, err, errcode.PolicyBlocked)
 
 		// Per-project override disables design-doc block but MUST still enforce bilingual checks.
 		mustWriteRepoFile(t, repoDir, "docs/orphan.en.md", []byte("# Orphan\n"))
@@ -96,6 +105,7 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "orphan bilingual documentation") {
 			t.Fatalf("expected bilingual checks to remain active when block_release_with_design_docs=false, got %v", err)
 		}
+		assertReleaseErrCode(t, err, errcode.PolicyBlocked)
 	})
 
 	t.Run("matches docs/design and bilingual docs case-insensitively", func(t *testing.T) {
@@ -169,6 +179,7 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "orphan bilingual documentation") || !strings.Contains(err.Error(), "docs/orphan.en.md") {
 			t.Fatalf("expected orphan bilingual doc error, got %v", err)
 		}
+		assertReleaseErrCode(t, err, errcode.PolicyBlocked)
 	})
 
 	t.Run("blocks broken top-of-file relative markdown link", func(t *testing.T) {
@@ -188,6 +199,7 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "broken top-of-file relative markdown links") || !strings.Contains(err.Error(), "arch-missing.en.md") {
 			t.Fatalf("expected broken link error, got %v", err)
 		}
+		assertReleaseErrCode(t, err, errcode.PolicyBlocked)
 	})
 
 	t.Run("blocks paired bilingual doc missing top-of-file language switcher", func(t *testing.T) {
@@ -207,6 +219,7 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "missing top-of-file language switcher") || !strings.Contains(err.Error(), "README.zh-CN.md") {
 			t.Fatalf("expected missing switcher error, got %v", err)
 		}
+		assertReleaseErrCode(t, err, errcode.PolicyBlocked)
 	})
 
 	t.Run("fails closed on missing local tag, tag-vs-target conflict, and remote divergence", func(t *testing.T) {
@@ -240,6 +253,8 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 			"", "v0.6.0", env, enabledPolicy, nil,
 		); err == nil || !strings.Contains(err.Error(), "origin remote is not configured") {
 			t.Fatalf("expected fail-closed missing origin error for create_release, got %v", err)
+		} else {
+			assertReleaseErrCode(t, err, errcode.PolicyBlocked)
 		}
 
 		// Unknown local tag without explicit target MUST fail closed.
@@ -248,6 +263,8 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 			"", "v0.7.0", env, enabledPolicy, nil,
 		); err == nil || !strings.Contains(err.Error(), "local tag \"refs/tags/v0.7.0\" could not be resolved") {
 			t.Fatalf("expected fail-closed error for missing local tag, got %v", err)
+		} else {
+			assertReleaseErrCode(t, err, errcode.PolicyBlocked)
 		}
 
 		// Existing local tag v0.6.0 conflicting with explicit target master MUST fail closed.
@@ -256,6 +273,8 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 			"master", "v0.6.0", env, enabledPolicy, nil,
 		); err == nil || !strings.Contains(err.Error(), "conflicts with target") {
 			t.Fatalf("expected tag-vs-target conflict error, got %v", err)
+		} else {
+			assertReleaseErrCode(t, err, errcode.PolicyBlocked)
 		}
 
 		// Configure origin remote to exercise remote alignment checks.
@@ -270,6 +289,8 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 			"", "v0.6.0", env, enabledPolicy, divergedRemote,
 		); err == nil || !strings.Contains(err.Error(), "differs from local validated commit") {
 			t.Fatalf("expected remote tag divergence error, got %v", err)
+		} else {
+			assertReleaseErrCode(t, err, errcode.PolicyBlocked)
 		}
 
 		// 2. Tag not pushed to origin and no target specified -> blocked.
@@ -281,6 +302,8 @@ func TestEvaluateGitReleasePolicy(t *testing.T) {
 			"", "v0.6.0", env, enabledPolicy, unpushedRemote,
 		); err == nil || !strings.Contains(err.Error(), "not pushed to origin") {
 			t.Fatalf("expected unpushed tag error, got %v", err)
+		} else {
+			assertReleaseErrCode(t, err, errcode.PolicyBlocked)
 		}
 
 		// 3. Remote tag matches local validated commit (peeled annotated tag) -> passes.
@@ -863,6 +886,8 @@ func TestReleasePolicyBoundedTreeListAndBatchBlobRead(t *testing.T) {
 	t.Cleanup(func() { maxReleaseTreeEntries = origEntries })
 	if _, err := evaluateGitReleasePolicyWithEnv(context.Background(), repoDir, repoDir, "github.com/o/r", headOID, "", cmdEnv, pol, nil); err == nil || !strings.Contains(err.Error(), "exceeded max entries") {
 		t.Fatalf("expected entry-cap fail closed on listGitTreeFiles, got %v", err)
+	} else {
+		assertReleaseErrCode(t, err, errcode.PolicyBlocked)
 	}
 	maxReleaseTreeEntries = origEntries
 
@@ -872,6 +897,8 @@ func TestReleasePolicyBoundedTreeListAndBatchBlobRead(t *testing.T) {
 	t.Cleanup(func() { maxReleaseBilingualDocs = origDocs })
 	if _, err := evaluateGitReleasePolicyWithEnv(context.Background(), repoDir, repoDir, "github.com/o/r", headOID, "", cmdEnv, pol, nil); err == nil || !strings.Contains(err.Error(), "bilingual markdown document count") {
 		t.Fatalf("expected bilingual doc count cap fail closed, got %v", err)
+	} else {
+		assertReleaseErrCode(t, err, errcode.PolicyBlocked)
 	}
 	maxReleaseBilingualDocs = origDocs
 }

@@ -2,7 +2,6 @@ package mcp
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -12,6 +11,7 @@ import (
 
 	sdkmcp "github.com/modelcontextprotocol/go-sdk/mcp"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/subagent"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
@@ -55,6 +55,34 @@ type ReviewHTTPRequest struct {
 	TimeoutSec        int      `json:"timeout_sec,omitempty"`
 }
 
+func validateReviewCodeInput(input ReviewCodeInput) error {
+	mode, err := subagent.NormalizeReviewMode(input.Mode)
+	if err != nil {
+		return fmt.Errorf("%w: %w", errcode.New(errcode.InvalidParams, "invalid review mode"), err)
+	}
+	if mode != subagent.ReviewModeFull {
+		if err := subagent.ValidateGitRef(strings.TrimSpace(input.BaseRef), "base_ref"); err != nil {
+			return fmt.Errorf("%w: %w", errcode.New(errcode.InvalidParams, "invalid base_ref"), err)
+		}
+	}
+	if err := subagent.ValidateGitRef(strings.TrimSpace(input.HeadRef), "head_ref"); err != nil {
+		return fmt.Errorf("%w: %w", errcode.New(errcode.InvalidParams, "invalid head_ref"), err)
+	}
+	if _, err := subagent.ValidateReviewPaths(input.Paths); err != nil {
+		return fmt.Errorf("%w: %w", errcode.New(errcode.InvalidParams, "invalid paths"), err)
+	}
+	if _, err := subagent.ValidateReviewExcludePaths(input.ExcludePaths); err != nil {
+		return fmt.Errorf("%w: %w", errcode.New(errcode.InvalidParams, "invalid exclude_paths"), err)
+	}
+	if _, err := subagent.ValidateReviewExcludeCategories(input.ExcludeCategories); err != nil {
+		return fmt.Errorf("%w: %w", errcode.New(errcode.InvalidParams, "invalid exclude_categories"), err)
+	}
+	if _, err := subagent.NormalizeReviewMinSeverity(input.MinSeverity); err != nil {
+		return fmt.Errorf("%w: %w", errcode.New(errcode.InvalidParams, "invalid min_severity"), err)
+	}
+	return nil
+}
+
 func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *security.ClientAuthorizer) {
 	if deps.Subagent == nil || deps.Config == nil || !deps.Config.Sideload.Subagent.ReviewEnabled {
 		return
@@ -69,7 +97,7 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 			target = strings.TrimSpace(input.Project)
 		}
 		if target == "" {
-			return nil, nil, errors.New("either work_dir or project is required")
+			return nil, nil, errcode.New(errcode.InvalidParams, "either work_dir or project is required")
 		}
 
 		projectID, repoRoot, err := deps.Workspace.ResolveRepoRoot(target)
@@ -82,7 +110,7 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 				return nil, nil, projErr
 			}
 			if explicitID != projectID {
-				return nil, nil, fmt.Errorf("project %q does not match work_dir project %q", explicitID, projectID)
+				return nil, nil, errcode.Newf(errcode.InvalidParams, "project %q does not match work_dir project %q", explicitID, projectID)
 			}
 		}
 		if err := authorizeProjectID(ctx, authz, projectID); err != nil {
@@ -90,6 +118,9 @@ func registerReviewCodeTool(srv *sdkmcp.Server, deps Dependencies, authz *securi
 		}
 		if _, statErr := os.Stat(repoRoot); statErr != nil {
 			return nil, nil, fmt.Errorf("repository %q is not present locally: %w", projectID, statErr)
+		}
+		if err := validateReviewCodeInput(input); err != nil {
+			return nil, nil, err
 		}
 		//Why: Hold the exclusive repo write lock during PrepareReview (git fetch/worktree add).
 		// If PrepareReview produces an isolated detached worktree, downgrade atomically to a

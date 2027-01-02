@@ -283,6 +283,12 @@ func (m *mcpBridgeSideloadModule) makeToolHandler(dt mcpbridge.DiscoveredTool) s
 			recordAuditError(ctx, err)
 			return nil, err
 		}
+		if res != nil && res.IsError {
+			//Why: Record a typed upstream_error when the downstream MCP server returns a
+			// CallToolResult with isError=true so audit logs classify it as upstream_error
+			// rather than collapsing to internal_error while keeping res payload unchanged.
+			recordAuditError(ctx, errcode.New(errcode.UpstreamError, "upstream MCP tool returned error"))
+		}
 		return res, nil
 	}
 }

@@ -3,12 +3,12 @@ package task
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"os"
 	"strconv"
 	"strings"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -31,7 +31,7 @@ func (m *Manager) evaluateForgePRGateDirect(ctx context.Context, repoRoot, resol
 		branch := strings.TrimSpace(prHeadBranch)
 		if useLocalBranch {
 			if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
-				return err
+				return wrapErrCode(errcode.PolicyBlocked, "repository git config blocked", err)
 			}
 			cmdEnv := security.SetEnvPairs(m.output.FilterEnv(os.Environ()), security.SafeGitEnvPairs())
 			if cur, err := gitCurrentBranch(ctx, repoRoot, resolvedDir, cmdEnv); err == nil {
@@ -51,7 +51,7 @@ func (m *Manager) evaluateForgePRGateDirect(ctx context.Context, repoRoot, resol
 		issueNum = extractLinkedIssueNumber(title)
 	}
 	if issueNum == 0 {
-		return fmt.Errorf("forge workflow PR gate blocked %q: PR must link an issue (e.g. 'Closes #<number>') or be on an exempt branch prefix", action)
+		return errcode.Newf(errcode.PolicyBlocked, "forge workflow PR gate blocked %q: PR must link an issue (e.g. 'Closes #<number>') or be on an exempt branch prefix", action)
 	}
 	issueBody, err := m.fetchIssueBody(ctx, project, resolvedDir, platform, issueNum)
 	if err != nil {
@@ -69,7 +69,7 @@ func (m *Manager) evaluateForgePRGateDirect(ctx context.Context, repoRoot, resol
 		if len(gate.MissingEvidence) > 0 {
 			reasons = append(reasons, "missing evidence: "+strings.Join(gate.MissingEvidence, "; "))
 		}
-		return fmt.Errorf("forge workflow PR gate blocked %q for issue #%d: %s", action, issueNum, strings.Join(reasons, " | "))
+		return errcode.Newf(errcode.PolicyBlocked, "forge workflow PR gate blocked %q for issue #%d: %s", action, issueNum, strings.Join(reasons, " | "))
 	}
 	return nil
 }
@@ -86,7 +86,7 @@ func (m *Manager) workflowPRList(ctx context.Context, project, resolvedDir, plat
 	switch state {
 	case "open", "closed", "merged", "all":
 	default:
-		return nil, fmt.Errorf("invalid pr_list state %q (must be open, closed, merged, or all)", req.State)
+		return nil, errcode.Newf(errcode.InvalidParams, "invalid pr_list state %q (must be open, closed, merged, or all)", req.State)
 	}
 	//Why: Reuse normalizeWorkflowListLimit so negative limits fail closed consistently across all list actions.
 	limit, err := normalizeWorkflowListLimit(req.Limit)
@@ -117,10 +117,10 @@ func (m *Manager) workflowPRList(ctx context.Context, project, resolvedDir, plat
 		//Why: Fail closed instead of silently ignoring caller-supplied branch filters
 		// because tea pulls list does not support --base / --head filtering.
 		if strings.TrimSpace(req.Base) != "" {
-			return nil, errors.New("pr_list base filter is not supported on Gitea repositories")
+			return nil, errcode.New(errcode.InvalidParams, "pr_list base filter is not supported on Gitea repositories")
 		}
 		if strings.TrimSpace(req.Head) != "" {
-			return nil, errors.New("pr_list head filter is not supported on Gitea repositories")
+			return nil, errcode.New(errcode.InvalidParams, "pr_list head filter is not supported on Gitea repositories")
 		}
 		cli = "tea"
 		teaState := state
@@ -134,14 +134,14 @@ func (m *Manager) workflowPRList(ctx context.Context, project, resolvedDir, plat
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s pr_list failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, "pr_list", res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_list", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowPRView(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.PRNumber <= 0 {
-		return nil, errors.New("pr_view requires positive pr_number")
+		return nil, errcode.New(errcode.InvalidParams, "pr_view requires positive pr_number")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -163,7 +163,7 @@ func (m *Manager) workflowPRView(ctx context.Context, project, resolvedDir, plat
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s pr_view #%d failed (exit %d): %s", cli, req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, fmt.Sprintf("pr_view #%d", req.PRNumber), res)
 	}
 	return &ForgeWorkflowResult{
 		Action:    "pr_view",
@@ -180,14 +180,14 @@ func (m *Manager) workflowPRView(ctx context.Context, project, resolvedDir, plat
 func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	title := strings.TrimSpace(req.Title)
 	if title == "" {
-		return nil, errors.New("pr_create requires non-empty title")
+		return nil, errcode.New(errcode.InvalidParams, "pr_create requires non-empty title")
 	}
 	if err := validateSafeSingleLineArg(title, "title"); err != nil {
 		return nil, err
 	}
 	body := strings.TrimSpace(req.Body)
 	if strings.ContainsRune(body, 0) {
-		return nil, errors.New("pr_create body cannot contain NUL bytes")
+		return nil, errcode.New(errcode.InvalidParams, "pr_create body cannot contain NUL bytes")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -246,7 +246,7 @@ func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resol
 		//Why: Fail explicitly instead of silently dropping documented pr_create options
 		// that the Gitea tea CLI does not support (--draft).
 		if req.Draft {
-			return nil, errors.New("pr_create draft is currently supported on GitHub repositories only")
+			return nil, errcode.New(errcode.InvalidParams, "pr_create draft is currently supported on GitHub repositories only")
 		}
 		cli = "tea"
 		args = []string{"pulls", "create", "--repo", slug, "--title", title, "--description", body}
@@ -259,7 +259,7 @@ func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resol
 		if len(cleanLabels) > 0 {
 			for _, l := range cleanLabels {
 				if strings.Contains(l, ",") {
-					return nil, fmt.Errorf("pr_create label %q cannot contain ',' on Gitea", l)
+					return nil, errcode.Newf(errcode.InvalidParams, "pr_create label %q cannot contain ',' on Gitea", l)
 				}
 			}
 			args = append(args, "--labels", strings.Join(cleanLabels, ","))
@@ -270,21 +270,21 @@ func (m *Manager) workflowPRCreate(ctx context.Context, project, repoRoot, resol
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s pr_create failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, "pr_create", res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_create", Platform: platform, Project: project, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowPRComment(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.PRNumber <= 0 {
-		return nil, errors.New("pr_comment requires positive pr_number")
+		return nil, errcode.New(errcode.InvalidParams, "pr_comment requires positive pr_number")
 	}
 	body := strings.TrimSpace(req.Body)
 	if body == "" {
-		return nil, errors.New("pr_comment requires non-empty body")
+		return nil, errcode.New(errcode.InvalidParams, "pr_comment requires non-empty body")
 	}
 	if strings.ContainsRune(body, 0) {
-		return nil, errors.New("pr_comment body cannot contain NUL bytes")
+		return nil, errcode.New(errcode.InvalidParams, "pr_comment body cannot contain NUL bytes")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -307,14 +307,14 @@ func (m *Manager) workflowPRComment(ctx context.Context, project, resolvedDir, p
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s pr_comment #%d failed (exit %d): %s", cli, req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, fmt.Sprintf("pr_comment #%d", req.PRNumber), res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_comment", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowPREdit(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.PRNumber <= 0 {
-		return nil, errors.New("pr_edit requires positive pr_number")
+		return nil, errcode.New(errcode.InvalidParams, "pr_edit requires positive pr_number")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -322,7 +322,7 @@ func (m *Manager) workflowPREdit(ctx context.Context, project, resolvedDir, plat
 	}
 	num := strconv.Itoa(req.PRNumber)
 	if platform != ForgePlatformGitHub {
-		return nil, errors.New("pr_edit is currently supported on GitHub repositories only")
+		return nil, errcode.New(errcode.InvalidParams, "pr_edit is currently supported on GitHub repositories only")
 	}
 	args := []string{"pr", "edit", num, "--repo", slug}
 	changed := false
@@ -335,7 +335,7 @@ func (m *Manager) workflowPREdit(ctx context.Context, project, resolvedDir, plat
 	}
 	if body := strings.TrimSpace(req.Body); body != "" {
 		if strings.ContainsRune(body, 0) {
-			return nil, errors.New("pr_edit body cannot contain NUL bytes")
+			return nil, errcode.New(errcode.InvalidParams, "pr_edit body cannot contain NUL bytes")
 		}
 		args = append(args, "--body", body)
 		changed = true
@@ -371,21 +371,21 @@ func (m *Manager) workflowPREdit(ctx context.Context, project, resolvedDir, plat
 		changed = true
 	}
 	if !changed {
-		return nil, errors.New("pr_edit requires at least one field to update (title, body, base, add_labels, or remove_labels)")
+		return nil, errcode.New(errcode.InvalidParams, "pr_edit requires at least one field to update (title, body, base, add_labels, or remove_labels)")
 	}
 	res, err := m.execControlCLI(ctx, project, resolvedDir, "gh", args, 0, true, false)
 	if err != nil {
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("gh pr_edit #%d failed (exit %d): %s", req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError("gh", fmt.Sprintf("pr_edit #%d", req.PRNumber), res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_edit", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowPRReady(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.PRNumber <= 0 {
-		return nil, errors.New("pr_ready requires positive pr_number")
+		return nil, errcode.New(errcode.InvalidParams, "pr_ready requires positive pr_number")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -409,14 +409,14 @@ func (m *Manager) workflowPRReady(ctx context.Context, project, resolvedDir, pla
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s pr_ready #%d failed (exit %d): %s", cli, req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, fmt.Sprintf("pr_ready #%d", req.PRNumber), res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_ready", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowPRMerge(ctx context.Context, project, repoRoot, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.PRNumber <= 0 {
-		return nil, errors.New("pr_merge requires positive pr_number")
+		return nil, errcode.New(errcode.InvalidParams, "pr_merge requires positive pr_number")
 	}
 	//Why: Default to non-destructive "merge" to match the MCP schema contract
 	// (ForgeWorkflowInput.MergeMethod: "default merge; rebase is permanently unsupported").
@@ -425,8 +425,11 @@ func (m *Manager) workflowPRMerge(ctx context.Context, project, repoRoot, resolv
 		method = "merge"
 	}
 	//Why: Permanently exclude rebase merge method to match the no-rebase history policy.
+	if method == "rebase" {
+		return nil, errcode.Newf(errcode.PolicyBlocked, "invalid merge_method %q (only 'merge' or 'squash' are supported; rebase is permanently unsupported)", req.MergeMethod)
+	}
 	if method != "merge" && method != "squash" {
-		return nil, fmt.Errorf("invalid merge_method %q (only 'merge' or 'squash' are supported; rebase is permanently unsupported)", req.MergeMethod)
+		return nil, errcode.Newf(errcode.InvalidParams, "invalid merge_method %q (only 'merge' or 'squash' are supported; rebase is permanently unsupported)", req.MergeMethod)
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -456,7 +459,7 @@ func (m *Manager) workflowPRMerge(ctx context.Context, project, repoRoot, resolv
 		//Why: Fail explicitly instead of silently ignoring delete_branch on Gitea,
 		// because tea pulls merge does not expose a branch-deletion flag.
 		if req.DeleteBranch {
-			return nil, errors.New("pr_merge delete_branch is currently supported on GitHub repositories only")
+			return nil, errcode.New(errcode.InvalidParams, "pr_merge delete_branch is currently supported on GitHub repositories only")
 		}
 		cli = "tea"
 		args = []string{"pulls", "merge", num, "--repo", slug, "--style", method}
@@ -466,17 +469,17 @@ func (m *Manager) workflowPRMerge(ctx context.Context, project, repoRoot, resolv
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s pr_merge #%d failed (exit %d): %s", cli, req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, fmt.Sprintf("pr_merge #%d", req.PRNumber), res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_merge", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
 
 func (m *Manager) workflowPRChecks(ctx context.Context, project, resolvedDir, platform string, req ForgeWorkflowRequest) (*ForgeWorkflowResult, error) {
 	if req.PRNumber <= 0 {
-		return nil, errors.New("pr_checks requires positive pr_number")
+		return nil, errcode.New(errcode.InvalidParams, "pr_checks requires positive pr_number")
 	}
 	if platform != ForgePlatformGitHub {
-		return nil, errors.New("pr_checks is currently supported on GitHub repositories only")
+		return nil, errcode.New(errcode.InvalidParams, "pr_checks is currently supported on GitHub repositories only")
 	}
 	slug, err := m.forgeRepoSlug(project)
 	if err != nil {
@@ -490,7 +493,7 @@ func (m *Manager) workflowPRChecks(ctx context.Context, project, resolvedDir, pl
 	//Why: gh pr checks uses exit code 0 (passing), 1 (failing checks), and 8 (pending checks);
 	// any other non-zero exit (e.g. exit 4 auth/network failure) must fail closed as an error.
 	if res.ExitCode != 0 && res.ExitCode != 1 && res.ExitCode != 8 {
-		return nil, fmt.Errorf("gh pr_checks #%d failed (exit %d): %s", req.PRNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError("gh", fmt.Sprintf("pr_checks #%d", req.PRNumber), res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{Action: "pr_checks", Platform: platform, Project: project, PRNumber: req.PRNumber, CLIOutput: strings.TrimSpace(res.Output)}, res), nil
 }
@@ -515,12 +518,12 @@ func (m *Manager) fetchPRMetadata(ctx context.Context, project, resolvedDir, pla
 		return "", "", "", err
 	}
 	if res.ExitCode != 0 {
-		return "", "", "", fmt.Errorf("%s fetch PR #%d metadata failed (exit %d): %s", cli, prNumber, res.ExitCode, strings.TrimSpace(res.Output))
+		return "", "", "", forgeCLIError(cli, fmt.Sprintf("fetch PR #%d metadata", prNumber), res)
 	}
 	if res.Truncated {
 		//Why: Fail closed when PR metadata exceeds inline output cap so pr_merge cannot evaluate
 		// truncated JSON or partial PR text against issue-closure and exempt-branch gates.
-		return "", "", "", fmt.Errorf("%s fetch PR #%d metadata output was truncated; refusing to evaluate incomplete PR metadata", cli, prNumber)
+		return "", "", "", errcode.Newf(errcode.UpstreamError, "%s fetch PR #%d metadata output was truncated; refusing to evaluate incomplete PR metadata", cli, prNumber)
 	}
 	var payload struct {
 		Title       string          `json:"title"`
@@ -532,7 +535,7 @@ func (m *Manager) fetchPRMetadata(ctx context.Context, project, resolvedDir, pla
 	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Output)), &payload); err != nil {
 		//Why: Fail closed on unparseable CLI output instead of falling back to raw text as the PR body,
 		// preventing CLI warning noise or malformed payloads from bypassing exempt-branch or issue-linkage checks.
-		return "", "", "", fmt.Errorf("%s fetch PR #%d metadata returned invalid JSON: %w", cli, prNumber, err)
+		return "", "", "", wrapErrCode(errcode.UpstreamError, "invalid forge PR metadata JSON", fmt.Errorf("%s fetch PR #%d metadata returned invalid JSON: %w", cli, prNumber, err))
 	}
 	body := payload.Body
 	if body == "" {

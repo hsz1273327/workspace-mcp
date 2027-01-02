@@ -69,6 +69,23 @@
 | `<prefix>_<tool>`（`direct`）或 `<prefix>`（`action`） | 在 `sideload.mcp_servers[]` 中启用并于启动期发现（按规范键 `<prefix>_<action>` 受 `sideload_allowed_tools` / `denied_tools` 门控；非只读动作需经 `AuthorizeSideloadWrite` 校验） | 下游 schema（`direct`）或 `{action, arguments, target_action}`（`action`） | 透传下游 schema（`direct`）或内置 `describe` + 本地 `internal/schema` 校验自愈提示（`action`） | 通过 `internal/sideload/mcpbridge` 与 `server_mcp_bridge*.go` 代理 Streamable HTTP MCP 调用，执行双命名空间启动冲突校验、`compact_descriptions` 压缩、`httpx` SSRF/IP 锁定、全局 `execution.max_sync_tasks` + 每服务 `max_concurrent` 预算、fail-closed 写 RBAC、`action_key` 审计脱敏与优雅停机取消 |
 | `<custom_tool_name>` | 在 `sideload.custom_api_tools[]` 中声明且 `enabled` 不为 `false`（受 `sideload_allowed_tools` 门控；含非只读端点时整体按写工具经 `AuthorizeSideloadWrite` 校验） | 多端点时必填 `endpoint`（单端点可省略） | `endpoint`、`path_params`、`query`、`body` | 同步调用已配置的宿主机可达 HTTP API 端点：按启动期编译的 `path_schema`/`query_schema`/`body_schema` 校验入参，经 `httpx` 执行 SSRF/IP 锁定、密钥环境变量头注入、默认禁重定向与超时/体积上限保护，并以 `{status_code, content_type, encoding, body}` 返回全部上游 HTTP 响应（含 `4xx`/`5xx`），失败以规范 `errcode` JSON 返回 |
 
+### 结构化错误码与审计分类（`errcode` → `error_kind`）
+
+`internal/errcode` 定义全部 20 个稳定错误码（`errcode.All()`），`internal/mcp/audit_error.go` 仅基于结构化 `errcode.Code` 与显式类型哨兵将其映射为 10 类低基数审计枚举 `error_kind`（严禁对 `err.Error()` 或命令 stderr 做正则/子串分类）。`error_summary` 始终为白名单静态字面量：由 `errcode.Error` 触发的失败统一输出 `errcode:<code>`，由 RBAC 或类型哨兵触发的失败输出固定短语（如 `access denied by RBAC policy`、`blocked by workspace path policy`、`target file or directory not found`、`tool execution failed`），杜绝原始 stderr、凭据或 diff 泄漏：
+
+| 映射 `error_kind` | 对应 `errcode.Code`（`errcode.All()` 全集） | 对应类型哨兵 / RBAC 路径 | 适用生产者边界 |
+| --- | --- | --- | --- |
+| `invalid_input` | `invalid_params`、`invalid_artifact` | `security.ErrPathInvalidInput`、`workspace.ErrPatchInvalidInput`、`*syntax.Error`、`syscall.ENOTDIR`、`edit_file` + `workspace.ErrPatchParse` | `forge_workflow`、`git_workflow`、`review_code`、`run_bash`、`sideload`、产物发布等参数/正则/路径校验失败 |
+| `policy_blocked` | `policy_blocked`、`isolation_unavailable`、`redirect_blocked` | `security.ErrPathPolicyBlocked`、`workspace.ErrPatchPolicyBlocked` | PR/检查点/发布/commit 门禁、禁用 Git/CLI 操作（`rebase`、`push --force`、`.git` 路径、`gh`/`tea`）、必需隔离不可用（fail-closed）或出站重定向/路径策略拦截 |
+| `upstream_error` | `upstream_error`、`upstream_unreachable`、`response_too_large`、`unsupported_content_encoding`、`upstream_decompression_failed` | — | `gh`/`tea` CLI 非零退出或非法/截断 JSON、`git ls-remote` 上游失败、`sideload.mcp_servers` 远端工具 `isError=true`、侧载 HTTP/MCP 网络不可达或响应超限/解压失败 |
+| `conflict_busy` | `repo_busy`、`queue_full`、`publish_conflict`、`server_shutting_down`、`task_killed` | — | 仓库写锁/活跃任务冲突、并发队列已满、产物发布冲突、服务优雅停机或任务被终止（`task_killed` 预留） |
+| `timeout` | `exec_timeout`、`upstream_timeout`、`queue_timeout` | `context.DeadlineExceeded` | 本地受控 CLI/命令/锁等待超时、侧载上游调用超时或队列等待超时（`queue_timeout` 预留） |
+| `internal_error` | `exec_failed`、`missing_secret_env` | `os.ErrPermission`、`exec.ErrNotFound` 及未分类兜底 | 本地子进程启动/控制面执行异常、缺失必需密钥环境变量、宿主机 CLI 缺失或 OS 权限失败 |
+| `authz_denied` | — | RBAC 拒绝（`auditStatusDenied` / `errAccessDenied`） | 多客户端 OAuth RBAC 策略拒绝访问或越权调用写工具 |
+| `not_found` | — | `os.ErrNotExist` | 目标文件或目录不存在 |
+| `patch_parse_error` | — | `apply_patch` + `workspace.ErrPatchParse` | `apply_patch` 补丁格式非法 |
+| `patch_context_mismatch` | — | `workspace.ErrPatchContextMismatch` | `apply_patch` / `edit_file` 目标上下文不匹配 |
+
 ### Breaking Changes 迁移映射（`v0.4.5` → `v0.5.0`）
 
 | 原工具名（已移除） | 新工具及参数映射 |
