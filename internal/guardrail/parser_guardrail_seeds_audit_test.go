@@ -46,4 +46,69 @@ func MaybeRunLandlockHelper() {
 	if len(res2.violations) != 1 || res2.violations[0].Func != "helper.MaybeRunLandlockHelper" {
 		t.Fatalf("expected 1 violation for (*helper).MaybeRunLandlockHelper, got %v", res2.violations)
 	}
+
+	// Allowlisted syscall file calling syscall.ForkExec or syscall.StartProcess must be
+	// rejected, including inside MaybeRunLandlockHelper (which only exempts syscall.Exec).
+	syscallSrc := []byte(`package security
+import "syscall"
+func badSyscall() {
+	_, _ = syscall.ForkExec("/bin/sh", nil, nil)
+	_, _ = syscall.StartProcess("/bin/sh", nil, nil)
+}
+func MaybeRunLandlockHelper() {
+	_, _ = syscall.ForkExec("/bin/sh", nil, nil)
+	_, _ = syscall.StartProcess("/bin/sh", nil, nil)
+}
+`)
+	res3, err := scanSource("internal/security/landlock_linux.go", syscallSrc, opts)
+	if err != nil {
+		t.Fatalf("scanSource syscall: %v", err)
+	}
+	if len(res3.violations) != 4 {
+		t.Fatalf("expected 4 violations for syscall ForkExec/StartProcess, got %d: %v", len(res3.violations), res3.violations)
+	}
+}
+
+func TestGitPlumbingAllowlistExactSubcommandAllowAndDeny(t *testing.T) {
+	opts := scanOptions{
+		gitAllowlist: map[allowKey]gitPlumbingAllowEntry{
+			{File: "internal/subagent/review_git.go", Func: "Engine.collectFullRepoInventory"}: {
+				subcommands: []string{"ls-files"},
+				reason:      "tracked file inventory for full-repo review",
+			},
+		},
+	}
+
+	// Paired green: allowlisted function using its exact allowed subcommand + regular git commands.
+	greenSrc := []byte(`package subagent
+type Engine struct{}
+func (e *Engine) collectFullRepoInventory() []string {
+	return []string{"git", "ls-files", "-z", "status", "rev-parse"}
+}
+`)
+	greenRes, err := scanSource("internal/subagent/review_git.go", greenSrc, opts)
+	if err != nil {
+		t.Fatalf("scanSource green: %v", err)
+	}
+	if len(greenRes.violations) != 0 {
+		t.Fatalf("expected 0 violations for allowlisted ls-files, got %v", greenRes.violations)
+	}
+	if !greenRes.matchedGitAllow[allowKey{File: "internal/subagent/review_git.go", Func: "Engine.collectFullRepoInventory"}]["ls-files"] {
+		t.Fatal("expected matchedGitAllow to record ls-files")
+	}
+
+	// Paired red: same allowlisted function using a non-allowlisted plumbing subcommand must fail.
+	redSrc := []byte(`package subagent
+type Engine struct{}
+func (e *Engine) collectFullRepoInventory() []string {
+	return []string{"git", "cat-file", "ls-tree"}
+}
+`)
+	redRes, err := scanSource("internal/subagent/review_git.go", redSrc, opts)
+	if err != nil {
+		t.Fatalf("scanSource red: %v", err)
+	}
+	if len(redRes.violations) != 2 {
+		t.Fatalf("expected 2 violations for non-allowlisted cat-file/ls-tree, got %d: %v", len(redRes.violations), redRes.violations)
+	}
 }

@@ -1273,62 +1273,62 @@ func TestRepoParserGuardrails(t *testing.T) {
 	matchedImport := make(map[string]map[string]bool)
 	matchedGit := make(map[allowKey]map[string]bool)
 	matchedState := make(map[allowKey]bool)
+	scannedFiles := 0
 
-	for _, root := range []string{"cmd", "internal"} {
-		absRoot := filepath.Join(repoRoot, root)
-		if _, err := os.Stat(absRoot); os.IsNotExist(err) {
-			continue
+	err := filepath.WalkDir(repoRoot, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
 		}
-		err := filepath.WalkDir(absRoot, func(path string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			if d.IsDir() {
-				if d.Name() == "testdata" || d.Name() == "vendor" {
-					return filepath.SkipDir
-				}
-				return nil
-			}
-			if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
-				return nil
-			}
-			rel, err := filepath.Rel(repoRoot, path)
-			if err != nil {
-				return err
-			}
-			src, err := os.ReadFile(path)
-			if err != nil {
-				return err
-			}
-			res, err := scanSource(rel, src, opts)
-			if err != nil {
-				return fmt.Errorf("parse %s: %w", rel, err)
-			}
-			allViolations = append(allViolations, res.violations...)
-			for fileKey, pkgs := range res.matchedImportAllow {
-				if matchedImport[fileKey] == nil {
-					matchedImport[fileKey] = make(map[string]bool)
-				}
-				for pkg := range pkgs {
-					matchedImport[fileKey][pkg] = true
-				}
-			}
-			for k, cmds := range res.matchedGitAllow {
-				if matchedGit[k] == nil {
-					matchedGit[k] = make(map[string]bool)
-				}
-				for cmd := range cmds {
-					matchedGit[k][cmd] = true
-				}
-			}
-			for k := range res.matchedStateAllow {
-				matchedState[k] = true
+		if d.IsDir() {
+			name := d.Name()
+			if path != repoRoot && (strings.HasPrefix(name, ".") || name == "testdata" || name == "vendor" || name == "node_modules") {
+				return filepath.SkipDir
 			}
 			return nil
-		})
-		if err != nil {
-			t.Fatalf("walk %s: %v", root, err)
 		}
+		if !strings.HasSuffix(d.Name(), ".go") || strings.HasSuffix(d.Name(), "_test.go") {
+			return nil
+		}
+		rel, err := filepath.Rel(repoRoot, path)
+		if err != nil {
+			return err
+		}
+		src, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		scannedFiles++
+		res, err := scanSource(rel, src, opts)
+		if err != nil {
+			return fmt.Errorf("parse %s: %w", rel, err)
+		}
+		allViolations = append(allViolations, res.violations...)
+		for fileKey, pkgs := range res.matchedImportAllow {
+			if matchedImport[fileKey] == nil {
+				matchedImport[fileKey] = make(map[string]bool)
+			}
+			for pkg := range pkgs {
+				matchedImport[fileKey][pkg] = true
+			}
+		}
+		for k, cmds := range res.matchedGitAllow {
+			if matchedGit[k] == nil {
+				matchedGit[k] = make(map[string]bool)
+			}
+			for cmd := range cmds {
+				matchedGit[k][cmd] = true
+			}
+		}
+		for k := range res.matchedStateAllow {
+			matchedState[k] = true
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk repo: %v", err)
+	}
+	if scannedFiles == 0 {
+		t.Fatal("expected TestRepoParserGuardrails to scan at least one non-test .go file")
 	}
 
 	if len(allViolations) > 0 {

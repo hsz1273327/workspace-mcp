@@ -10,6 +10,22 @@ import (
 	"testing"
 )
 
+func lowercasePercentHexForTest(s string) string {
+	b := []byte(s)
+	for i := 0; i+2 < len(b); i++ {
+		if b[i] == '%' && isHexDigit(b[i+1]) && isHexDigit(b[i+2]) {
+			if b[i+1] >= 'A' && b[i+1] <= 'F' {
+				b[i+1] += 'a' - 'A'
+			}
+			if b[i+2] >= 'A' && b[i+2] <= 'F' {
+				b[i+2] += 'a' - 'A'
+			}
+			i += 2
+		}
+	}
+	return string(b)
+}
+
 func TestRedactorSingleLayerVariants(t *testing.T) {
 	secret := "sk-live/abc+123&=\"quoted\""
 	r := New(secret)
@@ -26,9 +42,9 @@ func TestRedactorSingleLayerVariants(t *testing.T) {
 	}{
 		{"raw", "token=" + secret + " end"},
 		{"query_escaped", "q=" + url.QueryEscape(secret)},
-		{"query_escaped_lower", "q=" + lowercasePercentHex(url.QueryEscape(secret))},
+		{"query_escaped_lower", "q=" + lowercasePercentHexForTest(url.QueryEscape(secret))},
 		{"path_escaped", "p=" + url.PathEscape(secret)},
-		{"path_escaped_lower", "p=" + lowercasePercentHex(url.PathEscape(secret))},
+		{"path_escaped_lower", "p=" + lowercasePercentHexForTest(url.PathEscape(secret))},
 		{"base64_std", "Basic " + base64.StdEncoding.EncodeToString([]byte(secret))},
 		{"base64_raw_std", "hdr=" + base64.RawStdEncoding.EncodeToString([]byte(secret))},
 		{"base64_url", "hdr=" + base64.URLEncoding.EncodeToString([]byte(secret))},
@@ -108,6 +124,22 @@ func TestRedactorLowercasePercentEncodingAndOverlappingSpans(t *testing.T) {
 	got := r.ScrubString(in)
 	if strings.Contains(got, "sk%2fLive%2bSecret") || strings.Contains(got, "Secret") {
 		t.Fatalf("lowercase percent-encoded secret leaked: %q", got)
+	}
+
+	// Mixed-case percent-hex digits (e.g. %2f with %2B, and %2F with %2b) must also be scrubbed.
+	for _, mixed := range []string{
+		"url=https://api.example.com?k=sk%2fLive%2BSecret",
+		"url=https://api.example.com?k=sk%2FLive%2bSecret",
+	} {
+		if out := r.ScrubString(mixed); strings.Contains(out, "Secret") || !strings.Contains(out, Placeholder) {
+			t.Fatalf("mixed-case percent-encoded secret leaked in %q -> %q", mixed, out)
+		}
+	}
+
+	// Literal secret characters outside %XX must remain case-sensitive.
+	wrongCase := "url=https://api.example.com?k=sk%2flive%2BSecret"
+	if out := r.ScrubString(wrongCase); out != wrongCase {
+		t.Fatalf("case-mismatched literal was scrubbed unexpectedly: got %q, want %q", out, wrongCase)
 	}
 }
 
