@@ -22,8 +22,8 @@ jobs:
           TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$TAG" == *..* ]] || [[ "$TAG" == */ ]] || [[ "$TAG" == *//* ]]; then
-            echo "Invalid release tag name: ${TAG}" >&2
+          if [ -z "$TAG" ] || [[ "$TAG" == -* ]] || ! git check-ref-format "refs/tags/${TAG}"; then
+            echo "Invalid git release tag name: ${TAG}" >&2
             exit 1
           fi
           git fetch --no-tags --force --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"

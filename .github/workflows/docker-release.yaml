@@ -2,9 +2,10 @@ name: Release Multi-Arch Docker Image
 
 on:
   release:
-    # Why: Subscribe to both published and released so promoting a prerelease to
-    # stable triggers :latest promotion without rebuilding or overwriting the
-    # already-published immutable :TAG image.
+    # Why: GitHub emits published on initial publish (including prereleases) and
+    # released on both initial stable publish and prerelease-to-stable promotion.
+    # Build :TAG only on published; promote-latest verifies the OCI revision
+    # annotation against refs/tags/$TAG^{commit} and skips if :latest already matches.
     types: [published, released]
 
 # Why: Key workflow-level concurrency by release tag so concurrent releases never
@@ -32,12 +33,17 @@ jobs:
           ref: ${{ github.sha }}
 
       - name: Verify Checkout Matches Release Tag
+        id: verify_tag
         env:
           TAG: ${{ github.event.release.tag_name }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$TAG" == *..* ]] || [[ "$TAG" == */ ]] || [[ "$TAG" == *//* ]]; then
-            echo "Invalid release tag name: ${TAG}" >&2
+          if [ -z "$TAG" ] || [[ "$TAG" == -* ]] || ! git check-ref-format "refs/tags/${TAG}"; then
+            echo "Invalid git release tag name: ${TAG}" >&2
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "Release tag is not a valid Docker/OCI tag: ${TAG}" >&2
             exit 1
           fi
           git fetch --no-tags --force --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
@@ -47,6 +53,7 @@ jobs:
             echo "Checkout HEAD (${HEAD_OID}) does not match refs/tags/${TAG}^{commit} (${TAG_OID})" >&2
             exit 1
           fi
+          echo "commit_oid=${HEAD_OID}" >> "$GITHUB_OUTPUT"
           echo "Verified HEAD == refs/tags/${TAG}^{commit} (${HEAD_OID})"
 
       - name: Set up QEMU
@@ -97,6 +104,8 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: ${{ steps.meta.outputs.tags }}
+          annotations: |
+            index:org.opencontainers.image.revision=${{ steps.verify_tag.outputs.commit_oid }}
           build-args: |
             VERSION=${{ github.event.release.tag_name }}
           cache-from: type=gha
@@ -116,8 +125,11 @@ jobs:
   promote-latest:
     name: Promote :latest Tag
     needs: docker
-    # Why: Run on published only after docker succeeds, and on released (prerelease
-    # promoted to stable) when docker is intentionally skipped so :TAG is never rebuilt.
+    # Why: Run after docker succeeds on published, and when docker is skipped on
+    # released (prerelease promoted to stable or sibling stable-publish event).
+    # Every path independently verifies HEAD == refs/tags/$TAG^{commit} and binds
+    # each registry's :TAG manifest digest to that commit OID via OCI revision
+    # annotation before idempotently updating :latest.
     if: >-
       ${{
         !cancelled() &&
@@ -135,6 +147,35 @@ jobs:
       group: docker-release-latest
       cancel-in-progress: false
     steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.sha }}
+
+      - name: Verify Release Tag Commit
+        id: verify_tag
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          if [ -z "$TAG" ] || [[ "$TAG" == -* ]] || ! git check-ref-format "refs/tags/${TAG}"; then
+            echo "Invalid git release tag name: ${TAG}" >&2
+            exit 1
+          fi
+          if [[ ! "$TAG" =~ ^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$ ]]; then
+            echo "Release tag is not a valid Docker/OCI tag: ${TAG}" >&2
+            exit 1
+          fi
+          git fetch --no-tags --force --depth=1 origin "refs/tags/${TAG}:refs/tags/${TAG}"
+          HEAD_OID="$(git rev-parse --verify HEAD^{commit})"
+          TAG_OID="$(git rev-parse --verify "refs/tags/${TAG}^{commit}")"
+          if [ "$HEAD_OID" != "$TAG_OID" ]; then
+            echo "Checkout HEAD (${HEAD_OID}) does not match refs/tags/${TAG}^{commit} (${TAG_OID})" >&2
+            exit 1
+          fi
+          echo "commit_oid=${HEAD_OID}" >> "$GITHUB_OUTPUT"
+          echo "Verified HEAD == refs/tags/${TAG}^{commit} (${HEAD_OID})"
+
       - name: Check Current Latest Stable Release
         id: latest_check
         env:
@@ -145,10 +186,6 @@ jobs:
           DOCKERHUB_TOK: ${{ secrets.DOCKERHUB_TOKEN }}
         run: |
           set -euo pipefail
-          if [[ ! "$TAG" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]] || [[ "$TAG" == *..* ]] || [[ "$TAG" == */ ]] || [[ "$TAG" == *//* ]]; then
-            echo "Invalid release tag name: ${TAG}" >&2
-            exit 1
-          fi
           LATEST_TAG="$(gh api "repos/${REPO}/releases/latest" --jq '.tag_name')"
           echo "Current latest stable release: ${LATEST_TAG}, this release: ${TAG}"
           if [ "$LATEST_TAG" = "$TAG" ]; then
@@ -191,6 +228,7 @@ jobs:
           ACTION: ${{ github.event.action }}
           TAG: ${{ github.event.release.tag_name }}
           EXPECTED_DIGEST: ${{ needs.docker.outputs.digest }}
+          EXPECTED_COMMIT_OID: ${{ steps.verify_tag.outputs.commit_oid }}
           GHCR_REPO: ${{ steps.latest_check.outputs.ghcr_repo }}
           HAS_DOCKERHUB: ${{ steps.latest_check.outputs.has_dockerhub }}
           DOCKERHUB_REPO: ${{ steps.latest_check.outputs.dockerhub_repo }}
@@ -203,25 +241,53 @@ jobs:
             fi
           fi
 
-          resolve_and_promote_digest() {
+          resolve_verified_digest() {
             local repo="$1"
             local tag="$2"
             local expected="$3"
+            local expected_oid="$4"
             local digest
+            local revision
             digest="$(docker buildx imagetools inspect "${repo}:${tag}" --format '{{.Manifest.Digest}}')"
             if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "Failed to resolve valid immutable manifest digest for ${repo}:${tag}: ${digest}" >&2
+              exit 1
+            fi
+            revision="$(docker buildx imagetools inspect "${repo}:${tag}" --format '{{index .Manifest.Annotations "org.opencontainers.image.revision"}}')"
+            if [ "$revision" != "$expected_oid" ]; then
+              echo "Manifest revision for ${repo}:${tag} (${revision}) does not match verified tag commit (${expected_oid})" >&2
               exit 1
             fi
             if [ -n "$expected" ] && [ "$digest" != "$expected" ]; then
               echo "Resolved digest for ${repo}:${tag} (${digest}) does not match built digest (${expected})" >&2
               exit 1
             fi
+            printf '%s\n' "$digest"
+          }
+
+          promote_if_changed() {
+            local repo="$1"
+            local digest="$2"
+            local current_latest=""
+            current_latest="$(docker buildx imagetools inspect "${repo}:latest" --format '{{.Manifest.Digest}}' 2>/dev/null || true)"
+            if [ "$current_latest" = "$digest" ]; then
+              echo "${repo}:latest already points to verified digest ${digest}; skipping redundant retag"
+              return 0
+            fi
             echo "Promoting ${repo}@${digest} -> ${repo}:latest"
             docker buildx imagetools create -t "${repo}:latest" "${repo}@${digest}"
           }
 
-          resolve_and_promote_digest "${GHCR_REPO}" "${TAG}" "${EXPECTED_DIGEST}"
+          GHCR_DIGEST="$(resolve_verified_digest "${GHCR_REPO}" "${TAG}" "${EXPECTED_DIGEST}" "${EXPECTED_COMMIT_OID}")"
           if [ "$HAS_DOCKERHUB" = "true" ]; then
-            resolve_and_promote_digest "${DOCKERHUB_REPO}" "${TAG}" "${EXPECTED_DIGEST}"
+            DOCKERHUB_DIGEST="$(resolve_verified_digest "${DOCKERHUB_REPO}" "${TAG}" "${EXPECTED_DIGEST}" "${EXPECTED_COMMIT_OID}")"
+            if [ "$GHCR_DIGEST" != "$DOCKERHUB_DIGEST" ]; then
+              echo "GHCR digest (${GHCR_DIGEST}) differs from Docker Hub digest (${DOCKERHUB_DIGEST}) for ${TAG}" >&2
+              exit 1
+            fi
+          fi
+
+          promote_if_changed "${GHCR_REPO}" "${GHCR_DIGEST}"
+          if [ "$HAS_DOCKERHUB" = "true" ]; then
+            promote_if_changed "${DOCKERHUB_REPO}" "${DOCKERHUB_DIGEST}"
           fi
