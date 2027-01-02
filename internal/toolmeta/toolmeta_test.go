@@ -77,6 +77,14 @@ func TestBuildCatalogRejectsInvalidAndDuplicate(t *testing.T) {
 				{Name: "bg_task", Domain: DomainSideload, Access: AccessReadOnly, Gate: GateAlways},
 			},
 		},
+		{
+			name:  "sideload tool with non-custom gate",
+			specs: []ToolSpec{{Name: "my_sideload", Domain: DomainSideload, Access: AccessReadOnly, Gate: GateAlways}},
+		},
+		{
+			name:  "builtin tool with custom api gate",
+			specs: []ToolSpec{{Name: "my_builtin", Domain: DomainBuiltin, Access: AccessReadOnly, Gate: GateCustomAPI}},
+		},
 	}
 	for _, tc := range cases {
 		if _, err := BuildCatalog(tc.specs); err == nil {
@@ -106,24 +114,54 @@ func TestEnabledSetOperations(t *testing.T) {
 }
 
 func TestBuiltinEnabledFeatureFlags(t *testing.T) {
-	flags := FeatureFlags{SharedAssets: true, Preview: false, SubagentReview: true}
+	allOff := FeatureFlags{}
+	allOn := FeatureFlags{
+		EditApplyPatch:   true,
+		EditFile:         true,
+		SharedAssets:     true,
+		Preview:          true,
+		SubagentReview:   true,
+		SubagentDispatch: true,
+	}
 	for _, sp := range BuiltInSpecs() {
-		got := BuiltinEnabled(sp, flags)
-		switch sp.Name {
-		case "shared_assets", "review_code", "list_workspaces":
-			if !got {
-				t.Fatalf("expected %q enabled", sp.Name)
+		if !BuiltinEnabled(sp, allOn) {
+			t.Fatalf("expected %q enabled when all flags are on", sp.Name)
+		}
+		if sp.Gate == GateAlways {
+			if !BuiltinEnabled(sp, allOff) {
+				t.Fatalf("expected GateAlways tool %q enabled when all flags are off", sp.Name)
 			}
-		case "create_preview_link", "dispatch_subagent":
-			if got {
-				t.Fatalf("expected %q disabled", sp.Name)
+		} else {
+			if BuiltinEnabled(sp, allOff) {
+				t.Fatalf("expected gated tool %q disabled when all flags are off", sp.Name)
 			}
 		}
 	}
-	if BuiltinEnabled(ToolSpec{Name: "custom_x", Domain: DomainSideload, Access: AccessReadOnly, Gate: GateCustomAPI}, flags) {
+	gateChecks := []struct {
+		tool  string
+		flags FeatureFlags
+	}{
+		{"apply_patch", FeatureFlags{EditApplyPatch: true}},
+		{"edit_file", FeatureFlags{EditFile: true}},
+		{"shared_assets", FeatureFlags{SharedAssets: true}},
+		{"create_preview_link", FeatureFlags{Preview: true}},
+		{"review_code", FeatureFlags{SubagentReview: true}},
+		{"dispatch_subagent", FeatureFlags{SubagentDispatch: true}},
+	}
+	cat, err := BuildCatalog(BuiltInSpecs())
+	if err != nil {
+		t.Fatalf("BuildCatalog: %v", err)
+	}
+	for _, tc := range gateChecks {
+		sp, _ := cat.Lookup(tc.tool)
+		if !BuiltinEnabled(sp, tc.flags) {
+			t.Fatalf("expected %q enabled with its dedicated flag", tc.tool)
+		}
+	}
+	if BuiltinEnabled(ToolSpec{Name: "custom_x", Domain: DomainSideload, Access: AccessReadOnly, Gate: GateCustomAPI}, allOn) {
 		t.Fatal("expected GateCustomAPI to return false in BuiltinEnabled")
 	}
-	if BuiltinEnabled(ToolSpec{Name: "unknown_x", Domain: DomainSideload, Access: AccessReadOnly, Gate: GateUnknown}, flags) {
+	if BuiltinEnabled(ToolSpec{Name: "unknown_x", Domain: DomainSideload, Access: AccessReadOnly, Gate: GateUnknown}, allOn) {
 		t.Fatal("expected GateUnknown to return false in BuiltinEnabled")
 	}
 }

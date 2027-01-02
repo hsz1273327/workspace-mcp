@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
@@ -437,13 +438,15 @@ func sanitizeFilename(raw string) string {
 	}
 	var b strings.Builder
 	b.Grow(len(base))
-	for i := 0; i < len(base); i++ {
-		c := base[i]
-		if c <= 0x1f || c == 0x7f || c == '"' || c == '\\' || c == '/' || c == ';' {
+	for _, r := range base {
+		if r == utf8.RuneError || unicode.IsControl(r) ||
+			unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Cs, r) ||
+			unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r) ||
+			r == '"' || r == '\\' || r == '/' || r == ';' {
 			b.WriteByte('_')
 			continue
 		}
-		b.WriteByte(c)
+		b.WriteRune(r)
 	}
 	out := strings.TrimSpace(b.String())
 	if out == "" || out == "." || out == ".." {

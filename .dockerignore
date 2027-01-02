@@ -1,26 +1,11 @@
-.git
-.github
-bin/
-dist/
-build/
-logs/
-tmp/
-*.log
-*.out
-*.test
-coverage.txt
-coverage.html
-config.yaml
-config.yml
-workspaces.yaml
-workspaces.yml
-*.local.yaml
-*.local.yml
-.env
-.env.*
-!.env.example
-.vscode/
-.idea/
-docs/
-README.md
-README.zh-CN.md
+# Allowlist build context: exclude everything by default so local secrets,
+# Compose-mounted directories (/workspaces, /rclone-config), and go.work
+# files never leak into Docker builds.
+*
+!go.mod
+!go.sum
+!cmd/**
+!internal/**
+!scripts/**
+**/*.local.yaml
+**/*.local.yml

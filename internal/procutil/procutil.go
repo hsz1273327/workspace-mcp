@@ -142,6 +142,9 @@ func ConfigureManagedProcessGroup(cmd *exec.Cmd) {
 // the entire process group (-pid) under reaped (creating a local ReapGuard when nil).
 // Callers should configure cmd with ConfigureManagedProcessGroup before Start so
 // os/exec's watchCtx does not race ahead of full process-group teardown.
+// Returns (err, timedOut), where timedOut is true whenever ctx cancellation
+// triggered teardown (whether ctx.Err() was DeadlineExceeded or Canceled).
+// WaitWithContext takes ownership of calling cmd.Wait().
 //
 // Ownership on bounded-fallback early return: when group signaling fails on a
 // platform without a safe leader fallback and WaitWithContext returns early
@@ -214,8 +217,12 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 							if ferr := processKillFallbackFn(cmd); ferr != nil && !errors.Is(ferr, os.ErrProcessDone) {
 								unsafeKillErr = errors.Join(kerr, ferr)
 							}
-						} else if pinErr := ownedPin.Signal(syscall.SIGKILL); pinErr != nil {
-							unsafeKillErr = errors.Join(kerr, pinErr)
+						} else if ownedPin.Pinned() {
+							if pinErr := ownedPin.Signal(syscall.SIGKILL); pinErr != nil && !errors.Is(pinErr, os.ErrProcessDone) {
+								unsafeKillErr = errors.Join(kerr, pinErr)
+							}
+						} else {
+							unsafeKillErr = kerr
 						}
 					}
 				}) && !leaderExited.Load() && cmd.Process != nil {
@@ -223,8 +230,12 @@ func WaitWithContext(ctx context.Context, cmd *exec.Cmd, reaped *ReapGuard, onCa
 						if ferr := processKillFallbackFn(cmd); ferr != nil && !errors.Is(ferr, os.ErrProcessDone) {
 							unsafeKillErr = ferr
 						}
-					} else if pinErr := ownedPin.Signal(syscall.SIGKILL); pinErr != nil {
-						unsafeKillErr = pinErr
+					} else if ownedPin.Pinned() {
+						if pinErr := ownedPin.Signal(syscall.SIGKILL); pinErr != nil && !errors.Is(pinErr, os.ErrProcessDone) {
+							unsafeKillErr = pinErr
+						}
+					} else {
+						unsafeKillErr = os.ErrProcessDone
 					}
 				}
 				if onCancel != nil {
@@ -331,6 +342,9 @@ func OutputWithContext(ctx context.Context, cmd *exec.Cmd) ([]byte, error) {
 	if cmd.Stdout != nil {
 		return nil, errors.New("exec: Stdout already set")
 	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	//Why: Use a mutex-protected buffer for stdout/stderr snapshots so even if
 	// WaitWithContext returns via the bounded fallback path while cmd.Wait() is
 	// still draining pipes, reading the snapshot never races under -race.
@@ -387,6 +401,8 @@ func (w *lockedPrefixSuffixSaver) Bytes() []byte {
 
 // prefixSuffixSaver is an io.Writer that retains the first N bytes and the last
 // N bytes written to it, matching os/exec.Cmd.Output's bounded stderr capture.
+// Provenance: mirrors unexported Go 1.25 os/exec.prefixSuffixSaver (stdlib does
+// not export an equivalent bounded prefix/suffix writer).
 type prefixSuffixSaver struct {
 	N         int
 	prefix    []byte

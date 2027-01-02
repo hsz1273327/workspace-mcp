@@ -17,7 +17,7 @@ FIRST_LINE="$(printf '%s\n' "${RAW_OUTPUT}" | head -n 1)"
 
 # Match "gh version X.Y.Z" and capture optional prerelease suffix (-rc1 etc.) to reject prereleases
 # at the exact floor, while tolerating Debian build metadata (+dfsg1-1) only for major.minor.patch parsing.
-if ! [[ "${FIRST_LINE}" =~ ^gh[[:space:]]+version[[:space:]]+([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.-]+)?([[:space:]]|$) ]]; then
+if ! [[ "${FIRST_LINE}" =~ ^gh[[:space:]]+version[[:space:]]+([0-9]+)\.([0-9]+)\.([0-9]+)(-[0-9A-Za-z.-]+)?(\+[0-9A-Za-z.~+-]+)?([[:space:]]|$) ]]; then
   echo "unable to parse gh version from: ${FIRST_LINE}" >&2
   exit 1
 fi

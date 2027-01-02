@@ -428,4 +428,39 @@ func TestWebhookRedactionHelpers(t *testing.T) {
 	if got := maxWebhookRedactionPatternLen("://bad-url"); got != len("://bad-url") {
 		t.Fatalf("maxWebhookRedactionPatternLen invalid URL mismatch: got %d", got)
 	}
+	if got := truncateWebhookUTF8("hello", 0); got != "" {
+		t.Fatalf("truncateWebhookUTF8(0) = %q, want empty", got)
+	}
+	if got := truncateWebhookUTF8("hello", -5); got != "" {
+		t.Fatalf("truncateWebhookUTF8(-5) = %q, want empty", got)
+	}
+}
+
+func TestNewWebhookNotifierValidationDenied(t *testing.T) {
+	cases := []struct {
+		name string
+		cfg  config.WebhookNotificationConfig
+	}{
+		{"disabled", config.WebhookNotificationConfig{Enabled: false, URL: "https://hooks.example.com/ok"}},
+		{"empty_url", config.WebhookNotificationConfig{Enabled: true, URL: ""}},
+		{"non_http_scheme", config.WebhookNotificationConfig{Enabled: true, URL: "ftp://hooks.example.com/ok"}},
+		{"embedded_credentials", config.WebhookNotificationConfig{Enabled: true, URL: "https://user:pass@hooks.example.com/ok"}},
+		{"missing_bearer_env", config.WebhookNotificationConfig{Enabled: true, URL: "https://hooks.example.com/ok", BearerTokenEnv: "UNSET_WH_BEARER_TEST_XYZ"}},
+		{"missing_secret_env", config.WebhookNotificationConfig{Enabled: true, URL: "https://hooks.example.com/ok", SecretEnv: "UNSET_WH_SECRET_TEST_XYZ"}},
+		{"blank_on_status", config.WebhookNotificationConfig{Enabled: true, URL: "https://hooks.example.com/ok", OnStatuses: []string{"completed", "   "}}},
+	}
+	for _, tc := range cases {
+		if _, err := NewWebhookNotifier(tc.cfg); err == nil {
+			t.Fatalf("expected NewWebhookNotifier(%s) to fail", tc.name)
+		}
+	}
+	if _, err := NewEmailNotifier(config.EmailNotificationConfig{
+		Enabled:    true,
+		SMTPHost:   "smtp.example.com",
+		From:       "bot@example.com",
+		To:         []string{"dev@example.com"},
+		OnStatuses: []string{"failed", ""},
+	}); err == nil {
+		t.Fatalf("expected NewEmailNotifier with blank on_statuses entry to fail")
+	}
 }

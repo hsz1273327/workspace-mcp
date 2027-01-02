@@ -659,6 +659,21 @@ func TestPromoteLatestGateAllowAndDeny(t *testing.T) {
 			wantAllow:      false,
 			wantCreateCall: true,
 		},
+		{
+			name: "allow_published_promotes_when_fingerprint_matches_but_rev_differs",
+			extraEnv: []string{
+				"ACTION=published", "EXPECTED_DIGEST=" + validDigest, "STUB_GHCR_DIGEST=" + validDigest,
+				"STUB_LATEST_CHILDREN=" + childDigest, "STUB_LATEST_REV=0000000000000000000000000000000000000000",
+			},
+			wantAllow:      true,
+			wantCreateCall: true,
+		},
+		{
+			name:           "deny_unknown_action_fail_closed",
+			extraEnv:       []string{"ACTION=edited", "EXPECTED_DIGEST=" + validDigest, "STUB_GHCR_DIGEST=" + validDigest},
+			wantAllow:      false,
+			wantCreateCall: false,
+		},
 	}
 
 	for _, tc := range cases {

@@ -40,6 +40,11 @@ func TestCheckGHVersionScript(t *testing.T) {
 			wantOK:   true,
 		},
 		{
+			name:     "debian_backport_tilde_build_metadata_allowed",
+			stubBody: "#!/usr/bin/env bash\necho 'gh version 2.74.0+dfsg1-1~bpo12+1 (2025-06-01)'\n",
+			wantOK:   true,
+		},
+		{
 			name:     "major_above_floor_allowed",
 			stubBody: "#!/usr/bin/env bash\necho 'gh version 3.0.0 (2026-01-01)'\n",
 			wantOK:   true,

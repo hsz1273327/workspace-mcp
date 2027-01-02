@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"log/slog"
 	"strings"
 	"testing"
@@ -17,7 +18,7 @@ func TestBuildPreviewService_FailsClosedOnEmptySigningSecretEnv(t *testing.T) {
 	t.Setenv("WORKSPACE_MCP_TEST_EMPTY_PREVIEW_SECRET", "")
 	t.Setenv("WORKSPACE_MCP_TEST_OAUTH_SECRET", "oauth-secret-must-not-be-reused-for-preview")
 
-	svc, err := buildPreviewService(cfg, slog.Default())
+	svc, err := buildPreviewService(context.Background(), cfg, slog.Default())
 	if err == nil || !strings.Contains(err.Error(), "preview.signing_secret_env") {
 		t.Fatalf("expected fail-closed error for empty preview.signing_secret_env, got svc=%v err=%v", svc, err)
 	}

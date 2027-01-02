@@ -465,33 +465,6 @@ func RemoveEmptyDirsVerifiedInRoot(baseRoot *os.Root, createdDirs []CreatedDir) 
 	return nil
 }
 
-// RemoveEmptyDirsInRoot removes empty relative directories inside an already
-// pinned baseRoot in deepest-first order without reopening baseRoot by path.
-
-func RemoveEmptyDirsInRoot(baseRoot *os.Root, createdDirs []string) {
-	if baseRoot == nil || len(createdDirs) == 0 {
-		return
-	}
-	seen := make(map[string]struct{}, len(createdDirs))
-	unique := make([]string, 0, len(createdDirs))
-	for _, d := range createdDirs {
-		if _, ok := seen[d]; !ok && d != "" && d != "." {
-			seen[d] = struct{}{}
-			unique = append(unique, d)
-		}
-	}
-	sort.Slice(unique, func(i, j int) bool {
-		di, dj := strings.Count(unique[i], "/"), strings.Count(unique[j], "/")
-		if di != dj {
-			return di > dj
-		}
-		return unique[i] > unique[j]
-	})
-	for _, rel := range unique {
-		_ = baseRoot.Remove(filepath.FromSlash(rel))
-	}
-}
-
 // OpenPinnedDir traverses or creates relDir under an already-canonicalized
 // canonicalRoot without re-resolving symlinks (rejecting any symlink swap).
 func OpenPinnedDir(canonicalRoot, relDir string) (*os.Root, string, error) {
@@ -578,9 +551,6 @@ func openParentPinnedUnderBase(baseDir, filePath string) (*os.Root, string, erro
 	segs, err := ParseSafeRelSegments(filepath.ToSlash(rel), false)
 	if err != nil {
 		_ = cur.Close()
-		return nil, "", err
-	}
-	if err != nil {
 		return nil, "", err
 	}
 	for _, seg := range segs[:len(segs)-1] {

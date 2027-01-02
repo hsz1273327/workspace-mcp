@@ -665,3 +665,77 @@ func TestValidateOBJAndASCIISTLTrailNewlineLineCapParity(t *testing.T) {
 		t.Fatalf("ASCII STL with trailing newline exceeding MaxViewerLines: got %v, want line limit error", err)
 	}
 }
+
+func TestValidateGLTFNodeDepthAndVisitCaps(t *testing.T) {
+	uri36 := zeroDataURI(36)
+	buildChain := func(count int) []byte {
+		var nodes strings.Builder
+		nodes.WriteByte('[')
+		for i := 0; i < count; i++ {
+			if i > 0 {
+				nodes.WriteByte(',')
+			}
+			if i+1 < count {
+				fmt.Fprintf(&nodes, `{"children":[%d]}`, i+1)
+			} else {
+				nodes.WriteString(`{"mesh":0}`)
+			}
+		}
+		nodes.WriteByte(']')
+		return []byte(fmt.Sprintf(
+			`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":%s,"scene":0,"scenes":[{"nodes":[0]}]}`,
+			uri36, nodes.String(),
+		))
+	}
+	// Depth starts at 0 for root node -> MaxViewerNodeDepth+1 (65) nodes reach depth 64 (allowed), 66 reach 65 (rejected).
+	if err := ValidateSelfContained("depth64.gltf", buildChain(MaxViewerNodeDepth+1)); err != nil {
+		t.Fatalf("expected chain of %d nodes (depth %d) to succeed, got %v", MaxViewerNodeDepth+1, MaxViewerNodeDepth, err)
+	}
+	if err := ValidateSelfContained("depth65.gltf", buildChain(MaxViewerNodeDepth+2)); err == nil {
+		t.Fatalf("expected chain of %d nodes (depth %d) to be rejected", MaxViewerNodeDepth+2, MaxViewerNodeDepth+1)
+	}
+
+	buildFlat := func(count int) []byte {
+		var nodes, roots strings.Builder
+		nodes.WriteByte('[')
+		roots.WriteByte('[')
+		for i := 0; i < count; i++ {
+			if i > 0 {
+				nodes.WriteByte(',')
+				roots.WriteByte(',')
+			}
+			nodes.WriteString(`{"mesh":0}`)
+			fmt.Fprintf(&roots, "%d", i)
+		}
+		nodes.WriteByte(']')
+		roots.WriteByte(']')
+		return []byte(fmt.Sprintf(
+			`{"asset":{"version":"2.0"},"buffers":[{"uri":%q,"byteLength":36}],"bufferViews":[{"buffer":0,"byteLength":36}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3}],"meshes":[{"primitives":[{"attributes":{"POSITION":0}}]}],"nodes":%s,"scene":0,"scenes":[{"nodes":%s}]}`,
+			uri36, nodes.String(), roots.String(),
+		))
+	}
+	if err := ValidateSelfContained("visits4096.gltf", buildFlat(MaxViewerNodeVisits)); err != nil {
+		t.Fatalf("expected %d node visits to succeed, got %v", MaxViewerNodeVisits, err)
+	}
+	if err := ValidateSelfContained("visits4097.gltf", buildFlat(MaxViewerNodeVisits+1)); err == nil {
+		t.Fatalf("expected %d node visits to be rejected", MaxViewerNodeVisits+1)
+	}
+}
+
+func TestValidateOBJNegativeAndZeroVertexIndices(t *testing.T) {
+	cases := []struct {
+		name    string
+		obj     string
+		wantErr bool
+	}{
+		{"negative_in_bounds", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n", false},
+		{"negative_oob", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf -4 -2 -1\n", true},
+		{"zero_index_rejected", "v 0 0 0\nv 1 0 0\nv 0 1 0\nf 0 1 2\n", true},
+	}
+	for _, tc := range cases {
+		err := ValidateSelfContained(tc.name+".obj", []byte(tc.obj))
+		if (err != nil) != tc.wantErr {
+			t.Fatalf("OBJ %s: err=%v, wantErr=%v", tc.name, err, tc.wantErr)
+		}
+	}
+}

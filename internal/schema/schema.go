@@ -184,7 +184,6 @@ func preflightInspect(raw []byte) error {
 }
 
 func inspectSchemaObject(dec *json.Decoder, depth int, ptr string, st *preflightState) error {
-	st.schemaPaths[ptr] = struct{}{}
 	if depth > MaxSchemaDepth {
 		return fmt.Errorf("schema: nesting depth exceeds maximum %d", MaxSchemaDepth)
 	}
@@ -196,6 +195,11 @@ func inspectSchemaObject(dec *json.Decoder, depth int, ptr string, st *preflight
 	if !ok || delim != '{' {
 		return fmt.Errorf("schema: expected JSON object")
 	}
+	return inspectSchemaObjectBody(dec, depth, ptr, st)
+}
+
+func inspectSchemaObjectBody(dec *json.Decoder, depth int, ptr string, st *preflightState) error {
+	st.schemaPaths[ptr] = struct{}{}
 	seen := make(map[string]struct{})
 	for dec.More() {
 		keyTok, err := dec.Token()
@@ -260,6 +264,8 @@ func inspectKeywordValue(dec *json.Decoder, key string, depth int, ptr string, s
 			return fmt.Errorf("schema: unsupported $schema dialect %q", uri)
 		}
 		return nil
+	case "type":
+		return inspectTypeKeywordValue(dec)
 	case "properties", "patternProperties", "$defs", "dependentSchemas":
 		return inspectSchemaMap(dec, depth, ptr, st)
 	case "allOf", "anyOf", "oneOf", "prefixItems":
@@ -271,10 +277,65 @@ func inspectKeywordValue(dec *json.Decoder, key string, depth int, ptr string, s
 	}
 }
 
-func inspectSchemaMap(dec *json.Decoder, depth int, ptr string, st *preflightState) error {
+func isValidJSONSchemaType(t string) bool {
+	switch t {
+	case "null", "boolean", "object", "array", "number", "string", "integer":
+		return true
+	default:
+		return false
+	}
+}
+
+func inspectTypeKeywordValue(dec *json.Decoder) error {
 	tok, err := dec.Token()
 	if err != nil {
-		return err
+		return fmt.Errorf("schema: invalid type: %w", err)
+	}
+	if s, ok := tok.(string); ok {
+		if !isValidJSONSchemaType(s) {
+			return fmt.Errorf("schema: unsupported type %q", s)
+		}
+		return nil
+	}
+	d, ok := tok.(json.Delim)
+	if !ok || d != '[' {
+		return fmt.Errorf("schema: type must be a primitive type string or array of primitive type strings")
+	}
+	seen := make(map[string]struct{})
+	for dec.More() {
+		elem, err := dec.Token()
+		if err != nil {
+			return fmt.Errorf("schema: decode type array element: %w", err)
+		}
+		s, ok := elem.(string)
+		if !ok || !isValidJSONSchemaType(s) {
+			return fmt.Errorf("schema: unsupported type %v in type array", elem)
+		}
+		if _, dup := seen[s]; dup {
+			return fmt.Errorf("schema: duplicate type %q in type array", s)
+		}
+		seen[s] = struct{}{}
+	}
+	endTok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("schema: expected closing ']' for type array: %w", err)
+	}
+	if endDelim, ok := endTok.(json.Delim); !ok || endDelim != ']' {
+		return fmt.Errorf("schema: expected closing ']' for type array")
+	}
+	if len(seen) == 0 {
+		return fmt.Errorf("schema: type array must not be empty")
+	}
+	return nil
+}
+
+func inspectSchemaMap(dec *json.Decoder, depth int, ptr string, st *preflightState) error {
+	if depth > MaxSchemaDepth {
+		return fmt.Errorf("schema: nesting depth exceeds maximum %d", MaxSchemaDepth)
+	}
+	tok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("schema: decode map: %w", err)
 	}
 	if d, ok := tok.(json.Delim); !ok || d != '{' {
 		return fmt.Errorf("schema: expected object map of subschemas")
@@ -283,7 +344,7 @@ func inspectSchemaMap(dec *json.Decoder, depth int, ptr string, st *preflightSta
 	for dec.More() {
 		kTok, err := dec.Token()
 		if err != nil {
-			return err
+			return fmt.Errorf("schema: decode property name: %w", err)
 		}
 		k, ok := kTok.(string)
 		if !ok {
@@ -297,14 +358,23 @@ func inspectSchemaMap(dec *json.Decoder, depth int, ptr string, st *preflightSta
 			return err
 		}
 	}
-	_, err = dec.Token()
-	return err
+	endTok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("schema: expected closing '}': %w", err)
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != '}' {
+		return fmt.Errorf("schema: expected closing '}'")
+	}
+	return nil
 }
 
 func inspectSchemaArray(dec *json.Decoder, depth int, ptr string, st *preflightState) error {
+	if depth > MaxSchemaDepth {
+		return fmt.Errorf("schema: nesting depth exceeds maximum %d", MaxSchemaDepth)
+	}
 	tok, err := dec.Token()
 	if err != nil {
-		return err
+		return fmt.Errorf("schema: decode array: %w", err)
 	}
 	if d, ok := tok.(json.Delim); !ok || d != '[' {
 		return fmt.Errorf("schema: expected array of subschemas")
@@ -316,8 +386,14 @@ func inspectSchemaArray(dec *json.Decoder, depth int, ptr string, st *preflightS
 		}
 		idx++
 	}
-	_, err = dec.Token()
-	return err
+	endTok, err := dec.Token()
+	if err != nil {
+		return fmt.Errorf("schema: expected closing ']': %w", err)
+	}
+	if d, ok := endTok.(json.Delim); !ok || d != ']' {
+		return fmt.Errorf("schema: expected closing ']'")
+	}
+	return nil
 }
 
 func inspectSubschemaOrBool(dec *json.Decoder, depth int, ptr string, st *preflightState) error {
@@ -326,40 +402,14 @@ func inspectSubschemaOrBool(dec *json.Decoder, depth int, ptr string, st *prefli
 	}
 	tok, err := dec.Token()
 	if err != nil {
-		return err
+		return fmt.Errorf("schema: decode subschema: %w", err)
 	}
 	if _, isBool := tok.(bool); isBool {
 		st.schemaPaths[ptr] = struct{}{}
 		return nil
 	}
 	if d, ok := tok.(json.Delim); ok && d == '{' {
-		st.schemaPaths[ptr] = struct{}{}
-		seen := make(map[string]struct{})
-		for dec.More() {
-			kTok, err := dec.Token()
-			if err != nil {
-				return err
-			}
-			k, ok := kTok.(string)
-			if !ok {
-				return fmt.Errorf("schema: expected string key")
-			}
-			if _, dup := seen[k]; dup {
-				return fmt.Errorf("schema: duplicate key %q", k)
-			}
-			seen[k] = struct{}{}
-			if _, blocked := forbiddenExternalKeywords[k]; blocked {
-				return fmt.Errorf("schema: forbidden keyword %q", k)
-			}
-			if _, allowed := allowedKeywords[k]; !allowed {
-				return fmt.Errorf("schema: unsupported keyword %q (Fail-Closed)", k)
-			}
-			if err := inspectKeywordValue(dec, k, depth+1, ptr+"/"+escapeJSONPointerToken(k), st); err != nil {
-				return err
-			}
-		}
-		_, err = dec.Token()
-		return err
+		return inspectSchemaObjectBody(dec, depth, ptr, st)
 	}
 	return fmt.Errorf("schema: subschema must be an object or boolean")
 }

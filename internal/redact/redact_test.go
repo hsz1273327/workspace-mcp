@@ -151,3 +151,29 @@ func TestRedactorAdjacentNonOverlappingSecretsStayDistinct(t *testing.T) {
 		t.Fatalf("adjacent secrets merged unexpectedly: got %q, want %q", got, want)
 	}
 }
+
+func TestRedactorBidirectionalPlaceholderSafety(t *testing.T) {
+	// Reproducer 1: variant containing the default placeholder must not be emitted.
+	r1 := New("z", "a[REDACTED]b")
+	got1 := r1.ScrubString("azb")
+	if got1 == "a[REDACTED]b" {
+		t.Fatalf("scrubbed output reproduced registered secret: %q", got1)
+	}
+	if strings.Contains(got1, "z") {
+		t.Fatalf("secret 'z' leaked in %q", got1)
+	}
+
+	// Reproducer 2: exhausting all fixed placeholders must never fall back to empty marker.
+	r2 := New("E", "*", "-", ".", "#", "\u2588", "z", "ab")
+	got2 := r2.ScrubString("azb")
+	if got2 == "ab" {
+		t.Fatalf("empty-marker fallback synthesized registered secret 'ab'")
+	}
+	if got2 == "" || strings.Contains(got2, "z") {
+		t.Fatalf("unexpected scrubbed output %q", got2)
+	}
+	var nilR *Redactor
+	if got := nilR.ScrubString("hello"); got != "hello" {
+		t.Fatalf("nil receiver mutated input: %q", got)
+	}
+}

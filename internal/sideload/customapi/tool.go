@@ -11,6 +11,7 @@ import (
 
 	"github.com/hsz1273327/workspace-mcp/internal/config"
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
+	"github.com/hsz1273327/workspace-mcp/internal/netguard"
 	"github.com/hsz1273327/workspace-mcp/internal/schema"
 	"github.com/hsz1273327/workspace-mcp/internal/sideload/httpx"
 )
@@ -211,6 +212,33 @@ func compileEndpoint(toolName string, epCfg config.CustomAPIEndpointConfig) (*co
 	if epCfg.ReadOnly != nil {
 		effRO = *epCfg.ReadOnly
 	}
+	if err := netguard.ValidateEndpointPath(epCfg.Path); err != nil {
+		return nil, errcode.Wrap(errcode.InvalidParams, fmt.Sprintf("custom API tool %q endpoint %q path", toolName, epName), err)
+	}
+	staticHeaders, err := netguard.NormalizeHeaderMap(epCfg.Headers, netguard.ValidateStaticHeaderName)
+	if err != nil {
+		return nil, errcode.Wrap(errcode.InvalidParams, fmt.Sprintf("custom API tool %q endpoint %q headers", toolName, epName), err)
+	}
+	for k, v := range staticHeaders {
+		if err := netguard.ValidateHeaderValue(v); err != nil {
+			return nil, errcode.Wrap(errcode.InvalidParams, fmt.Sprintf("custom API tool %q endpoint %q header %q", toolName, epName, k), err)
+		}
+	}
+	secretHeaders, err := netguard.NormalizeHeaderMap(epCfg.HeadersEnv, netguard.ValidateSecretHeaderName)
+	if err != nil {
+		return nil, errcode.Wrap(errcode.InvalidParams, fmt.Sprintf("custom API tool %q endpoint %q headers_env", toolName, epName), err)
+	}
+	for k, envName := range secretHeaders {
+		if _, dup := staticHeaders[k]; dup {
+			return nil, errcode.Newf(errcode.InvalidParams, "custom API tool %q endpoint %q header %q collides between headers and headers_env", toolName, epName, k)
+		}
+		if strings.TrimSpace(envName) == "" {
+			return nil, errcode.Newf(errcode.InvalidParams, "custom API tool %q endpoint %q headers_env[%q] must not be empty", toolName, epName, k)
+		}
+	}
+	if len(staticHeaders)+len(secretHeaders) > httpx.MaxHeaderCount {
+		return nil, errcode.Newf(errcode.InvalidParams, "custom API tool %q endpoint %q header count %d exceeds limit %d", toolName, epName, len(staticHeaders)+len(secretHeaders), httpx.MaxHeaderCount)
+	}
 
 	pathSchema, err := compileOptionalSchema(epCfg.PathSchema, false)
 	if err != nil {
@@ -233,8 +261,8 @@ func compileEndpoint(toolName string, epCfg config.CustomAPIEndpointConfig) (*co
 		name:           epName,
 		path:           epCfg.Path,
 		method:         method,
-		headers:        cloneStringMap(epCfg.Headers),
-		headersEnv:     cloneStringMap(epCfg.HeadersEnv),
+		headers:        staticHeaders,
+		headersEnv:     secretHeaders,
 		readOnly:       effRO,
 		pathSchema:     pathSchema,
 		querySchema:    querySchema,
@@ -253,17 +281,6 @@ func compileOptionalSchema(raw json.RawMessage, hintOnly bool) (*schema.Compiled
 		return schema.CompileHintOnly(trimmed)
 	}
 	return schema.Compile(trimmed)
-}
-
-func cloneStringMap(src map[string]string) map[string]string {
-	if len(src) == 0 {
-		return nil
-	}
-	dst := make(map[string]string, len(src))
-	for k, v := range src {
-		dst[k] = v
-	}
-	return dst
 }
 
 // Tools returns metadata for all enabled, compiled custom API tools in config order.

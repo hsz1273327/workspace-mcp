@@ -107,12 +107,49 @@ func (r *Redactor) AddValues(values ...string) {
 
 func selectSafePlaceholder(variants []redactorVariant) string {
 	for _, cand := range fallbackPlaceholders {
-		if !containsAnyVariant(cand, variants) {
+		if isSafePlaceholder(cand, variants) {
 			return cand
 		}
 	}
-	//Why: Empty string is guaranteed to contain no non-empty registered variant.
-	return ""
+	//Why: Never fall back to an empty marker, which can concatenate surrounding
+	// characters to synthesize a registered secret. Pick a deterministic rune
+	// disjoint from all registered variants so a 3-rune marker cannot collide in
+	// either direction and always terminates in bounded time.
+	used := make(map[rune]struct{})
+	for _, v := range variants {
+		for _, r := range v.value {
+			used[r] = struct{}{}
+		}
+	}
+	for r := rune(0x2588); r <= 0x25FF; r++ {
+		if _, ok := used[r]; !ok {
+			cand := string([]rune{r, r, r})
+			if isSafePlaceholder(cand, variants) {
+				return cand
+			}
+		}
+	}
+	for r := rune(0xE000); r <= 0xF8FF; r++ {
+		if _, ok := used[r]; !ok {
+			cand := string([]rune{r, r, r})
+			if isSafePlaceholder(cand, variants) {
+				return cand
+			}
+		}
+	}
+	return "\uFFFD"
+}
+
+func isSafePlaceholder(cand string, variants []redactorVariant) bool {
+	if containsAnyVariant(cand, variants) {
+		return false
+	}
+	for _, v := range variants {
+		if strings.Contains(v.value, cand) {
+			return false
+		}
+	}
+	return true
 }
 
 func containsAnyVariant(s string, variants []redactorVariant) bool {

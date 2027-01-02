@@ -416,10 +416,7 @@ func (s *Service) buildListDirResult(resolved string, entries []DirEntry, trunca
 		relDir = resolved
 	}
 	project := s.guard.ProjectID(resolved)
-	alias := ""
-	if project != "" {
-		alias = security.WorkspaceAlias(project)
-	}
+	alias := s.safeAlias(project)
 	return &ListDirResult{
 		Dir:           filepath.ToSlash(relDir),
 		Project:       project,
@@ -428,6 +425,19 @@ func (s *Service) buildListDirResult(resolved string, entries []DirEntry, trunca
 		TotalReturned: len(entries),
 		Truncated:     truncated,
 	}
+}
+
+func (s *Service) safeAlias(project string) string {
+	if project == "" {
+		return ""
+	}
+	alias := security.WorkspaceAlias(project)
+	if s.guard != nil {
+		if _, ambiguous := s.guard.AmbiguousAliases()[alias]; ambiguous {
+			return project
+		}
+	}
+	return alias
 }
 
 func openPinnedChildDir(parent *os.Root, name string) (*os.Root, error) {

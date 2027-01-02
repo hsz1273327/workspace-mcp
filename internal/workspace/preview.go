@@ -3,6 +3,7 @@ package workspace
 import (
 	"fmt"
 	"io"
+	"math"
 	"path/filepath"
 
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
@@ -31,7 +32,11 @@ func (s *Service) ReadFileBytes(target string, maxBytes int64) (string, []byte, 
 		return "", nil, errcode.New(errcode.InvalidParams, fmt.Sprintf("file size %d exceeds maximum allowed %d bytes", info.Size(), maxBytes))
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	readLimit := int64(math.MaxInt64)
+	if maxBytes < math.MaxInt64 {
+		readLimit = maxBytes + 1
+	}
+	data, err := io.ReadAll(io.LimitReader(f, readLimit))
 	if err != nil {
 		return "", nil, fmt.Errorf("read file: %w", err)
 	}

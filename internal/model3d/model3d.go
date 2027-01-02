@@ -8,7 +8,9 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -137,6 +139,9 @@ func accountOBJLine(tok, trimmed []byte, lineNum int, verts, normals, triangles 
 	switch {
 	case len(tok) == 1 && tok[0] == 'v':
 		if countSpaceTokensUpTo(trimmed, 4) >= 4 {
+			if !hasThreeFiniteCoords(trimmed) {
+				return fmt.Errorf("OBJ line %d contains non-finite or invalid vertex coordinate", lineNum)
+			}
 			*verts++
 			if *verts > MaxViewerVertices {
 				return fmt.Errorf("OBJ exceeds viewer vertex limit %d", MaxViewerVertices)
@@ -144,6 +149,9 @@ func accountOBJLine(tok, trimmed []byte, lineNum int, verts, normals, triangles 
 		}
 	case len(tok) == 2 && tok[0] == 'v' && tok[1] == 'n':
 		if countSpaceTokensUpTo(trimmed, 4) >= 4 {
+			if !hasThreeFiniteCoords(trimmed) {
+				return fmt.Errorf("OBJ line %d contains non-finite or invalid normal coordinate", lineNum)
+			}
 			*normals++
 			if *normals > MaxViewerVertices {
 				return fmt.Errorf("OBJ exceeds viewer normal limit %d", MaxViewerVertices)
@@ -299,6 +307,9 @@ func validateASCIISTL(data []byte) error {
 			continue
 		}
 		if bytes.EqualFold(tok, []byte("vertex")) && countSpaceTokensUpTo(trimmed, 4) >= 4 {
+			if !hasThreeFiniteCoords(trimmed) {
+				return fmt.Errorf("ASCII STL line %d contains non-finite or invalid vertex coordinate", lines)
+			}
 			vertexLines++
 			if vertexLines/3 > MaxViewerTriangles {
 				return fmt.Errorf("ASCII STL exceeds viewer triangle limit %d", MaxViewerTriangles)
@@ -311,6 +322,36 @@ func validateASCIISTL(data []byte) error {
 		return errors.New("invalid STL: ASCII STL contains no triangles")
 	}
 	return nil
+}
+
+func hasThreeFiniteCoords(trimmed []byte) bool {
+	rem := trimmed
+	fieldIdx := 0
+	for len(rem) > 0 && fieldIdx < 4 {
+		r, sz := utf8.DecodeRune(rem)
+		if isECMASpace(r) {
+			rem = rem[sz:]
+			continue
+		}
+		tokEnd := 0
+		for tokEnd < len(rem) {
+			tr, tsz := utf8.DecodeRune(rem[tokEnd:])
+			if isECMASpace(tr) {
+				break
+			}
+			tokEnd += tsz
+		}
+		tok := rem[:tokEnd]
+		rem = rem[tokEnd:]
+		if fieldIdx >= 1 {
+			v, err := strconv.ParseFloat(string(tok), 64)
+			if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+				return false
+			}
+		}
+		fieldIdx++
+	}
+	return fieldIdx == 4
 }
 
 func trimECMASpaceString(s string) string {

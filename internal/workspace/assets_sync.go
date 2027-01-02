@@ -20,6 +20,9 @@ import (
 // to synchronize remote storage into the shared inbox directory immediately, or queries the status
 // of an asynchronous sync job when opts.JobID is provided.
 func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	jobID, hasJobID, err := normalizeSyncJobID(opts.JobID)
 	if err != nil {
 		return nil, err
@@ -36,6 +39,15 @@ func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, er
 	}
 	if timeout > maxSyncTimeout {
 		timeout = maxSyncTimeout
+	}
+	// Preserve a shorter caller-configured HTTPClient timeout while still bounding
+	// both the request context and client to <= maxSyncTimeout.
+	var client http.Client
+	if opts.HTTPClient != nil {
+		client = *opts.HTTPClient
+		if client.Timeout > 0 && client.Timeout < timeout {
+			timeout = client.Timeout
+		}
 	}
 
 	reqCtx, cancel := context.WithTimeout(ctx, timeout)
@@ -79,10 +91,6 @@ func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, er
 
 	// Always enforce bounded timeout and disable redirects (even for caller-supplied clients)
 	// so credentials are never forwarded to a redirected host.
-	var client http.Client
-	if opts.HTTPClient != nil {
-		client = *opts.HTTPClient
-	}
 	client.Timeout = timeout
 	client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -121,6 +129,9 @@ func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, er
 	}
 
 	if hasJobID {
+		if len(bytes.TrimSpace(bodyBytes)) == 0 {
+			return nil, fmt.Errorf("inbox sync job status response is empty (HTTP %d)", resp.StatusCode)
+		}
 		var parsed struct {
 			Finished *bool    `json:"finished"`
 			Success  *bool    `json:"success"`
@@ -132,18 +143,19 @@ func SyncInbox(ctx context.Context, opts SyncInboxOptions) (*SyncInboxResult, er
 		res.JobID = jobID
 		res.Finished = &finished
 		res.Success = &success
-		if len(bodyBytes) > 0 && json.Unmarshal(bodyBytes, &parsed) == nil {
-			if parsed.Finished != nil {
-				res.Finished = parsed.Finished
-			}
-			if parsed.Success != nil {
-				res.Success = parsed.Success
-			}
-			res.Error = strings.TrimSpace(parsed.Error)
-			if parsed.Duration != nil {
-				sec := *parsed.Duration
-				res.DurationSec = &sec
-			}
+		if err := json.Unmarshal(bodyBytes, &parsed); err != nil {
+			return nil, fmt.Errorf("decode inbox sync job status response: %w", err)
+		}
+		if parsed.Finished != nil {
+			res.Finished = parsed.Finished
+		}
+		if parsed.Success != nil {
+			res.Success = parsed.Success
+		}
+		res.Error = strings.TrimSpace(parsed.Error)
+		if parsed.Duration != nil {
+			sec := *parsed.Duration
+			res.DurationSec = &sec
 		}
 		return res, nil
 	}
@@ -246,13 +258,14 @@ func normalizeSyncJobID(raw any) (any, bool, error) {
 		}
 		return int64(v), true, nil
 	case json.Number:
-		if n, err := v.Int64(); err == nil {
-			if n <= 0 {
-				return nil, false, fmt.Errorf("invalid job_id %d: must be a positive integer", n)
-			}
-			return n, true, nil
+		n, err := v.Int64()
+		if err != nil {
+			return nil, false, fmt.Errorf("invalid job_id %s: must be a positive integer", v.String())
 		}
-		return normalizeStringJobID(v.String())
+		if n <= 0 {
+			return nil, false, fmt.Errorf("invalid job_id %d: must be a positive integer", n)
+		}
+		return n, true, nil
 	case string:
 		return normalizeStringJobID(v)
 	default:
@@ -299,29 +312,24 @@ func normalizeStringJobID(s string) (any, bool, error) {
 }
 
 func extractAsyncJobID(body []byte) (any, bool) {
+	if len(bytes.TrimSpace(body)) == 0 {
+		return nil, false
+	}
 	var obj map[string]any
-	if len(body) == 0 || json.Unmarshal(body, &obj) != nil || obj == nil {
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.UseNumber()
+	if err := dec.Decode(&obj); err != nil || obj == nil {
 		return nil, false
 	}
 	raw, exists := obj["jobid"]
 	if !exists || raw == nil {
 		return nil, false
 	}
-	switch v := raw.(type) {
-	case float64:
-		if float64(int64(v)) == v {
-			return int64(v), true
-		}
-		return v, true
-	case string:
-		trimmed := strings.TrimSpace(v)
-		if trimmed == "" {
-			return nil, false
-		}
-		return trimmed, true
-	default:
-		return v, true
+	normalized, ok, err := normalizeSyncJobID(raw)
+	if err != nil || !ok {
+		return nil, false
 	}
+	return normalized, true
 }
 
 func truncateUTF8Bytes(b []byte, maxBytes int) string {

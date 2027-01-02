@@ -729,6 +729,7 @@ logging:
   # 日志级别: "debug" | "info" | "warn" | "error"（默认 "info"；设为 "debug" 可输出命令路由与耗时日志，并在子代理/代码审查任务日志中保留原始未压缩 JSONL 流）
   level: "info"
   # 超长命令输出与后台任务完整日志落盘目录（严禁与 workspace.root 重叠）
+  # 注：容器内已预建 /var/log/workspace-mcp/tasks；宿主机非 root 原生运行时请改为当前用户可写目录（如 "./logs/tasks"）
   # 环境变量覆盖: WORKSPACE_MCP_TASK_LOG_DIR
   task_log_dir: "/var/log/workspace-mcp/tasks"
   # 任务日志文件保留时长，超出后定期自动清理；"0s" 表示关闭清理（默认 "168h" 即 7 天）

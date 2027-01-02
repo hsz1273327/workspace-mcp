@@ -38,6 +38,11 @@ func canonicalDirRootInfo(path string) (string, os.FileInfo, error) {
 		return "", nil, fmt.Errorf("safefs: resolve directory root %q: %w", path, err)
 	}
 	resolved = filepath.Clean(resolved)
+	for _, r := range resolved {
+		if r < 0x20 || r == 0x7f {
+			return "", nil, fmt.Errorf("safefs: resolved directory root contains control character")
+		}
+	}
 	info, err := os.Stat(resolved)
 	if err != nil {
 		return "", nil, fmt.Errorf("safefs: stat directory root %q: %w", resolved, err)

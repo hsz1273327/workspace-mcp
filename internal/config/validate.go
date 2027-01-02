@@ -409,6 +409,11 @@ func validateExecutionConfig(exec ExecutionConfig, srv ServerConfig) error {
 }
 
 func validateLoggingConfig(logging LoggingConfig, workspaceRoot string) error {
+	switch strings.ToLower(strings.TrimSpace(logging.Level)) {
+	case "", "debug", "info", "warn", "warning", "error":
+	default:
+		return fmt.Errorf("invalid logging.level %q (allowed: debug, info, warn, warning, error)", logging.Level)
+	}
 	if logging.TaskLogRetention.Duration < 0 {
 		return errors.New("logging.task_log_retention cannot be negative")
 	}

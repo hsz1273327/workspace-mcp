@@ -6,6 +6,8 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"io"
+	"math"
+	"math/big"
 	"mime"
 	"net/http"
 	"net/url"
@@ -47,6 +49,7 @@ func (m *Module) Close(ctx context.Context) error {
 	if m == nil {
 		return nil
 	}
+	defer m.closeIdleConnections()
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -73,6 +76,14 @@ func (m *Module) Close(ctx context.Context) error {
 			return nil
 		default:
 			return ctx.Err()
+		}
+	}
+}
+
+func (m *Module) closeIdleConnections() {
+	for _, t := range m.tools {
+		if t != nil && t.client != nil {
+			t.client.CloseIdleConnections()
 		}
 	}
 }
@@ -194,7 +205,10 @@ func validateEndpointInput(ep *compiledEndpoint, in InvokeInput) error {
 		}
 	}
 	if ep.querySchema != nil {
-		queryObj := normalizeForSchema(in.Query)
+		queryObj, err := normalizeForSchema(in.Query)
+		if err != nil {
+			return errcode.Wrap(errcode.InvalidParams, "query contains invalid numeric value", err)
+		}
 		if queryObj == nil {
 			queryObj = map[string]any{}
 		}
@@ -203,40 +217,69 @@ func validateEndpointInput(ep *compiledEndpoint, in InvokeInput) error {
 		}
 	}
 	if ep.bodySchema != nil {
-		if err := ep.bodySchema.Validate(normalizeForSchema(in.Body)); err != nil {
+		bodyObj, err := normalizeForSchema(in.Body)
+		if err != nil {
+			return errcode.Wrap(errcode.InvalidParams, "body contains invalid numeric value", err)
+		}
+		if err := ep.bodySchema.Validate(bodyObj); err != nil {
 			return errcode.Wrap(errcode.InvalidParams, "body failed schema validation", err)
 		}
 	}
 	return nil
 }
 
-// normalizeForSchema converts json.Number values into int64/float64 recursively
-// for JSON Schema validation while leaving the original payload untouched for
-// lossless outbound JSON marshaling.
-func normalizeForSchema(v any) any {
+// normalizeForSchema converts json.Number values into lossless int64/float64
+// values recursively for JSON Schema validation while leaving the original
+// payload untouched for lossless outbound JSON marshaling. Numbers that cannot
+// be represented without precision loss fail closed instead of rounding or
+// falling back to string.
+func normalizeForSchema(v any) (any, error) {
 	switch x := v.(type) {
 	case json.Number:
-		if i, err := x.Int64(); err == nil {
-			return i
+		raw := strings.TrimSpace(string(x))
+		r, ok := new(big.Rat).SetString(raw)
+		if !ok {
+			return nil, errcode.Newf(errcode.InvalidParams, "invalid JSON number %q", raw)
 		}
-		if f, err := x.Float64(); err == nil {
-			return f
+		if r.IsInt() && r.Num().IsInt64() {
+			return r.Num().Int64(), nil
 		}
-		return string(x)
+		f, _ := r.Float64()
+		if math.IsInf(f, 0) || math.IsNaN(f) {
+			return nil, errcode.Newf(errcode.InvalidParams, "JSON number %q exceeds float64 range", raw)
+		}
+		// Verify the float64 value round-trips to the exact same rational value
+		// so high-precision numbers are not silently rounded before schema checks.
+		rt, ok := new(big.Rat).SetString(strconv.FormatFloat(f, 'g', -1, 64))
+		if !ok || rt.Cmp(r) != 0 {
+			return nil, errcode.Newf(errcode.InvalidParams, "JSON number %q cannot be represented without precision loss", raw)
+		}
+		return f, nil
 	case map[string]any:
+		if x == nil {
+			return nil, nil
+		}
 		out := make(map[string]any, len(x))
 		for k, val := range x {
-			out[k] = normalizeForSchema(val)
+			norm, err := normalizeForSchema(val)
+			if err != nil {
+				return nil, err
+			}
+			out[k] = norm
 		}
-		return out
+		return out, nil
 	case []any:
 		out := make([]any, len(x))
 		for i, val := range x {
-			out[i] = normalizeForSchema(val)
+			norm, err := normalizeForSchema(val)
+			if err != nil {
+				return nil, err
+			}
+			out[i] = norm
 		}
-		return out
+		return out, nil
 	default:
-		return v
+		return v, nil
 	}
 }
 

@@ -4,6 +4,7 @@ package procutil
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -56,7 +57,7 @@ func signalTaggedPIDs(needle []byte, selfPID int, sig syscall.Signal, signaled m
 		//Why: Open a pidfd BEFORE reading /proc/<pid>/environ and signal via
 		// pidfd_send_signal so a process exiting mid-scan cannot cause a PID-reuse
 		// kill against an unrelated replacement process.
-		pidfd, fdErr := pidfdOpenFn(pid, 0)
+		pidfd, fdErr := openPidfdWithTransientRetry(pid)
 		if fdErr != nil {
 			//Why: Fail closed when pidfd_open is unavailable or blocked (ENOSYS/EPERM)
 			// rather than falling back to raw syscall.Kill(pid, sig), which is vulnerable
@@ -77,6 +78,23 @@ func signalTaggedPIDs(needle []byte, selfPID int, sig syscall.Signal, signaled m
 		_ = unix.Close(pidfd)
 	}
 	return found
+}
+
+func openPidfdWithTransientRetry(pid int) (int, error) {
+	const maxAttempts = 3
+	var fd int
+	var err error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		fd, err = pidfdOpenFn(pid, 0)
+		if err == nil {
+			return fd, nil
+		}
+		if !errors.Is(err, unix.EINTR) && !errors.Is(err, unix.EMFILE) && !errors.Is(err, unix.ENFILE) {
+			return -1, err
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	return -1, err
 }
 
 func hasExactEnvironEntry(envBytes, needle []byte) bool {

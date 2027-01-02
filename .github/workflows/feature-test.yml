@@ -104,6 +104,7 @@ jobs:
           else
             CHANGED="$(git diff --name-only HEAD~1 HEAD 2>/dev/null || echo Dockerfile)"
           fi
+          # Keep in sync with .dockerignore allowlist roots (go.mod, go.sum, cmd/, internal/, scripts/).
           if echo "$CHANGED" | grep -Eq '^(Dockerfile|\.dockerignore|scripts/|cmd/|internal/|go\.mod|go\.sum|\.github/workflows/feature-test\.yml)'; then
             echo "run_docker=true" >> "$GITHUB_OUTPUT"
           else

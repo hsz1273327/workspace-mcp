@@ -158,15 +158,12 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 	defer func() { _ = safeRoot.Close() }()
 
 	seenPaths := make(map[string]struct{}, len(parsed))
+	parentDirs := make(map[string]struct{}, len(parsed))
 	staged := make([]stagedFilePatch, 0, len(parsed))
 	for _, fp := range parsed {
-		//Why: Fold case after slash normalization so case-insensitive filesystems (macOS/Windows)
-		// cannot stage colliding targets such as Foo.go and foo.go in the same patch.
-		canonKey := strings.ToLower(path.Clean(filepath.ToSlash(fp.relPath)))
-		if _, dup := seenPaths[canonKey]; dup {
-			return nil, newPatchParseErrorf("patch targets %q more than once", fp.relPath)
+		if err := checkBatchPathCollision("patch", fp.relPath, seenPaths, parentDirs); err != nil {
+			return nil, err
 		}
-		seenPaths[canonKey] = struct{}{}
 
 		st, err := stageFilePatch(root, safeRoot, fp)
 		if err != nil {
@@ -205,12 +202,35 @@ func (s *Service) ApplyPatch(workDir, patchText string, dryRun bool) (*ApplyPatc
 	return &ApplyPatchResult{
 		WorkDir:      filepath.ToSlash(relWorkDir),
 		Project:      proj,
-		Alias:        security.WorkspaceAlias(proj),
+		Alias:        s.safeAlias(proj),
 		DryRun:       dryRun,
 		Files:        summaries,
 		TotalAdded:   totalAdded,
 		TotalRemoved: totalRemoved,
 	}, nil
+}
+
+// checkBatchPathCollision enforces duplicate-target and file/directory hierarchy
+// conflict detection (e.g. creating "a" and "a/b" in the same atomic batch) so
+// dry_run and commit reject colliding batches identically.
+func checkBatchPathCollision(opName, relPath string, seenPaths, parentDirs map[string]struct{}) error {
+	//Why: Fold case after slash normalization so case-insensitive filesystems (macOS/Windows)
+	// cannot stage colliding targets such as Foo.go and foo.go in the same atomic batch.
+	canonKey := strings.ToLower(path.Clean(filepath.ToSlash(relPath)))
+	if _, dup := seenPaths[canonKey]; dup {
+		return newPatchInvalidInputErrorf("%s targets %q more than once", opName, relPath)
+	}
+	if _, isParent := parentDirs[canonKey]; isParent {
+		return newPatchInvalidInputErrorf("%s path conflict: %q is a parent directory of another operation", opName, relPath)
+	}
+	for anc := path.Dir(canonKey); anc != "." && anc != "/"; anc = path.Dir(anc) {
+		if _, isFile := seenPaths[anc]; isFile {
+			return newPatchInvalidInputErrorf("%s path conflict: %q conflicts with file %q in the same batch", opName, relPath, anc)
+		}
+		parentDirs[anc] = struct{}{}
+	}
+	seenPaths[canonKey] = struct{}{}
+	return nil
 }
 
 func stageFilePatch(root *os.Root, safeRoot *security.SafeRoot, fp filePatch) (stagedFilePatch, error) {
@@ -385,6 +405,12 @@ func applyHunksToBytes(relPath string, orig []byte, hunks []diffHunk, isCreate b
 
 		if oldMatched != h.oldCount || newEmitted != h.newCount {
 			return nil, 0, 0, newPatchParseErrorf("%s: hunk %d line count mismatch (header -%d +%d, body -%d +%d)", relPath, hi+1, h.oldCount, h.newCount, oldMatched, newEmitted)
+		}
+		// Validate old-side "\ No newline at end of file" marker when present.
+		if !isCreate && h.oldNoNewlineEOF {
+			if origIdx != len(origLines) || origTrailingNL {
+				return nil, 0, 0, newPatchContextMismatchErrorf("%s: hunk %d expected no trailing newline at EOF", relPath, hi+1)
+			}
 		}
 
 		// Track trailing newline state when hunk reaches the end of the original file or creates a new file.

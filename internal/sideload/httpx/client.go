@@ -229,6 +229,15 @@ func (c *Client) HTTPClient() *http.Client {
 	}
 }
 
+// CloseIdleConnections closes any idle keep-alive connections held by the
+// underlying hardened HTTP transport.
+func (c *Client) CloseIdleConnections() {
+	if c == nil || c.httpClient == nil {
+		return
+	}
+	c.httpClient.CloseIdleConnections()
+}
+
 // PrepareHeaders validates static and secret headers, resolves headers_env
 // fail-closed (missing_secret_env), and returns a redactor seeded with secrets.
 func (c *Client) PrepareHeaders(headers, headersEnv map[string]string) (http.Header, *redact.Redactor, error) {

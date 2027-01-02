@@ -1,6 +1,7 @@
 package workflow
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -413,7 +414,11 @@ func discoverDesignDocsBounded(repoRoot string) ([]string, int, bool) {
 			total++
 			top = insertTopDesignDoc(top, name, MaxDesignDocs)
 		}
-		if truncated || readErr == io.EOF || len(entries) == 0 || readErr != nil {
+		if readErr != nil && !errors.Is(readErr, io.EOF) {
+			truncated = true
+			break
+		}
+		if truncated || errors.Is(readErr, io.EOF) || len(entries) == 0 {
 			break
 		}
 	}

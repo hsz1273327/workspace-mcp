@@ -35,6 +35,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Verify Checkout Matches Release Tag
         id: verify_tag
@@ -89,6 +90,9 @@ jobs:
             USER_LOWER="$(echo "$DOCKERHUB_USER" | tr '[:upper:]' '[:lower:]')"
             TAGS="${TAGS},docker.io/${USER_LOWER}/workspace-mcp:${TAG}"
             echo "has_dockerhub=true" >> "$GITHUB_OUTPUT"
+          elif [ -n "$DOCKERHUB_USER" ] || [ -n "$DOCKERHUB_TOK" ]; then
+            echo "Incomplete Docker Hub credentials: both DOCKERHUB_USERNAME and DOCKERHUB_TOKEN must be set (or both empty)" >&2
+            exit 1
           else
             echo "has_dockerhub=false" >> "$GITHUB_OUTPUT"
           fi
@@ -170,6 +174,7 @@ jobs:
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ github.sha }}
+          persist-credentials: false
 
       - name: Verify Release Tag Commit
         id: verify_tag
@@ -218,6 +223,9 @@ jobs:
             USER_LOWER="$(echo "$DOCKERHUB_USER" | tr '[:upper:]' '[:lower:]')"
             echo "has_dockerhub=true" >> "$GITHUB_OUTPUT"
             echo "dockerhub_repo=docker.io/${USER_LOWER}/workspace-mcp" >> "$GITHUB_OUTPUT"
+          elif [ -n "$DOCKERHUB_USER" ] || [ -n "$DOCKERHUB_TOK" ]; then
+            echo "Incomplete Docker Hub credentials: both DOCKERHUB_USERNAME and DOCKERHUB_TOKEN must be set (or both empty)" >&2
+            exit 1
           else
             echo "has_dockerhub=false" >> "$GITHUB_OUTPUT"
           fi
@@ -367,6 +375,9 @@ jobs:
             fi
           elif [ "$ACTION" = "released" ]; then
             wait_for_attested_tag
+          else
+            echo "Unsupported release action for latest promotion: ${ACTION}" >&2
+            exit 1
           fi
 
           GHCR_DIGEST="$(resolve_tag_digest "${GHCR_REPO}" "${TAG}")"

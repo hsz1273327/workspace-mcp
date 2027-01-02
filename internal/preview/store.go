@@ -325,15 +325,19 @@ func (s *RedisStore) withSlot(ctx context.Context, fn func(*redis.Client) error)
 		}
 	})
 
+	discard := true
+	defer func() {
+		opMu.Lock()
+		opActive = false
+		didAbort := aborted
+		opMu.Unlock()
+		_ = stopCancel()
+		//Why: Discard the slot whenever fn panicked or cancellation fired so go-redis
+		// never leaks a semaphore slot or hands a closed pooled socket to the next caller.
+		s.releaseSlot(slot, discard || didAbort || ctx.Err() != nil)
+	}()
 	err = fn(slot.client)
-	opMu.Lock()
-	opActive = false
-	didAbort := aborted
-	opMu.Unlock()
-	_ = stopCancel()
-	//Why: Discard the slot whenever cancellation fired so go-redis never hands a
-	// closed pooled socket to the next caller (MaxRetries is -1).
-	s.releaseSlot(slot, didAbort || ctx.Err() != nil)
+	discard = false
 	return err
 }
 
@@ -357,6 +361,14 @@ func (s *RedisStore) Ping(ctx context.Context) error {
 	return nil
 }
 
+const putArtifactLuaScript = `redis.call('SET', KEYS[1], ARGV[1], 'EX', ARGV[3])
+local ok, err = pcall(redis.call, 'APPEND', KEYS[1], ARGV[2])
+if not ok then
+  redis.call('DEL', KEYS[1])
+  return redis.error_reply(err)
+end
+return 'OK'`
+
 // Put stores art atomically under <keyPrefix><id> with TTL expiration (SET ... EX).
 func (s *RedisStore) Put(ctx context.Context, art Artifact, ttl time.Duration) error {
 	if strings.TrimSpace(art.ID) == "" {
@@ -375,14 +387,11 @@ func (s *RedisStore) Put(ctx context.Context, art Artifact, ttl time.Duration) e
 		if len(art.Data) == 0 {
 			return client.Set(ctx, key, header, time.Duration(ttlSec)*time.Second).Err()
 		}
-		//Why: Write header and raw bytes atomically via MULTI/EXEC (SET + APPEND) so
-		// large preview payloads (up to 256 MiB) are not duplicated into a second
-		// contiguous buffer in Go heap while preserving the single-key binary format.
-		pipe := client.TxPipeline()
-		pipe.Do(ctx, "SET", key, header, "EX", ttlSec)
-		pipe.Do(ctx, "APPEND", key, art.Data)
-		_, execErr := pipe.Exec(ctx)
-		return execErr
+		//Why: Write header and raw bytes atomically via Lua EVAL so large preview
+		// payloads are not duplicated into a second contiguous Go heap buffer, while
+		// aborting before APPEND if SET fails (preventing an orphan key without TTL)
+		// and deleting any partial header if APPEND fails.
+		return client.Eval(ctx, putArtifactLuaScript, []string{key}, header, art.Data, ttlSec).Err()
 	})
 	if err != nil {
 		if ctxErr := ctx.Err(); ctxErr != nil {

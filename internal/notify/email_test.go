@@ -399,8 +399,8 @@ func TestBuildRFC822MessageLongDisplayNamesAndAddressLimits(t *testing.T) {
 		t.Fatalf("To round-trip mismatch: got %+v", parsedTo)
 	}
 
-	// Bare email addresses exceeding RFC 5321's 320-octet limit must be rejected at construction.
-	oversizedAddr := strings.Repeat("a", 310) + "@example.com"
+	// Bare email addresses exceeding RFC 5321's 254-octet limit must be rejected at construction.
+	oversizedAddr := strings.Repeat("a", 243) + "@example.com"
 	if _, err := NewEmailNotifier(config.EmailNotificationConfig{
 		Enabled:  true,
 		SMTPHost: "smtp.example.com",
@@ -416,6 +416,16 @@ func TestBuildRFC822MessageLongDisplayNamesAndAddressLimits(t *testing.T) {
 		To:       []string{oversizedAddr},
 	}); err == nil {
 		t.Fatal("expected oversized To address to fail construction")
+	}
+	// Boundary 254-octet address must be accepted.
+	exact254 := strings.Repeat("a", 242) + "@example.com"
+	if _, err := NewEmailNotifier(config.EmailNotificationConfig{
+		Enabled:  true,
+		SMTPHost: "smtp.example.com",
+		From:     exact254,
+		To:       []string{"ops@example.com"},
+	}); err != nil {
+		t.Fatalf("expected 254-octet From address to pass construction: %v", err)
 	}
 }
 

@@ -8,7 +8,11 @@ set -eu
 # so UID resolution always succeeds without requiring root privileges.
 # Why: Check both UID and GID name resolution so mixed overrides such as
 # `user: "1000:12345"` (known UID, unknown GID) still initialize libnss_wrapper.
-if ! id -u -n >/dev/null 2>&1 || ! id -g -n >/dev/null 2>&1; then
+uid_resolved=1
+gid_resolved=1
+id -u -n >/dev/null 2>&1 || uid_resolved=0
+id -g -n >/dev/null 2>&1 || gid_resolved=0
+if [ "$uid_resolved" -eq 0 ] || [ "$gid_resolved" -eq 0 ]; then
   uid="$(id -u)"
   gid="$(id -g)"
   home_dir="${HOME:-}"
@@ -38,22 +42,31 @@ if ! id -u -n >/dev/null 2>&1 || ! id -g -n >/dev/null 2>&1; then
     # OpenRegularNoFollowOwnedByCurrentUID rejects.
     (
       umask 077
-      grep -v -E "^(workspace:|[^:]*:[^:]*:${uid}:)" /etc/passwd > "$passwd_file" || true
-      printf 'workspace:x:%s:%s:Workspace User:%s:/bin/bash\n' "$uid" "$gid" "$home_dir" >> "$passwd_file"
+      if [ "$uid_resolved" -eq 0 ]; then
+        grep -v -E "^(workspace:|[^:]*:[^:]*:${uid}:)" /etc/passwd > "$passwd_file" || true
+        printf 'workspace:x:%s:%s:Workspace User:%s:/bin/bash\n' "$uid" "$gid" "$home_dir" >> "$passwd_file"
+      else
+        awk -F: -v OFS=: -v u="$uid" -v g="$gid" '$3 == u { $4 = g } { print }' /etc/passwd > "$passwd_file"
+      fi
 
-      grep -v -E "^(workspace:|[^:]*:[^:]*:${gid}:)" /etc/group > "$group_file" || true
-      printf 'workspace:x:%s:\n' "$gid" >> "$group_file"
+      if [ "$gid_resolved" -eq 0 ]; then
+        grep -v -E "^(workspace:|[^:]*:[^:]*:${gid}:)" /etc/group > "$group_file" || true
+        printf 'workspace:x:%s:\n' "$gid" >> "$group_file"
+      else
+        cat /etc/group > "$group_file"
+      fi
     )
     chmod 700 "$nss_dir"
     chmod 600 "$passwd_file" "$group_file"
 
     export NSS_WRAPPER_PASSWD="$passwd_file"
     export NSS_WRAPPER_GROUP="$group_file"
-    if [ -n "${LD_PRELOAD:-}" ]; then
-      export LD_PRELOAD="${nss_lib}:${LD_PRELOAD}"
-    else
-      export LD_PRELOAD="$nss_lib"
-    fi
+    # Why: Restrict LD_PRELOAD to the single trusted libnss_wrapper.so path so
+    # direct subagents (sanitizeDirectEntrypointEnv) accept it without rejecting
+    # inherited multi-token LD_PRELOAD values wholesale.
+    export LD_PRELOAD="$nss_lib"
+  else
+    echo "warning: UID/GID resolution failed (uid=${uid}, gid=${gid}) and libnss_wrapper.so was not found" >&2
   fi
 fi
 

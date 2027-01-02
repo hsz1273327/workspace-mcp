@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
-	"path"
 	"path/filepath"
 	"strings"
 
@@ -123,24 +122,9 @@ func (s *Service) EditFile(workDir string, ops []EditFileOperation, dryRun bool)
 		if pathErr != nil {
 			return nil, pathErr
 		}
-		//Why: Fold case after slash normalization so case-insensitive filesystems cannot
-		// stage colliding targets such as Foo.go and foo.go in the same atomic batch.
-		canonKey := strings.ToLower(path.Clean(filepath.ToSlash(relPath)))
-		if _, dup := seenPaths[canonKey]; dup {
-			return nil, newPatchInvalidInputErrorf("edit_file targets %q more than once", relPath)
+		if err := checkBatchPathCollision("edit_file", relPath, seenPaths, parentDirs); err != nil {
+			return nil, err
 		}
-		//Why: Reject cross-operation file/directory hierarchy collisions (e.g. creating "a"
-		// and "a/b" in the same batch) during staging so dry_run matches commit behavior.
-		if _, isParent := parentDirs[canonKey]; isParent {
-			return nil, newPatchInvalidInputErrorf("edit_file path conflict: %q is a parent directory of another operation", relPath)
-		}
-		for anc := path.Dir(canonKey); anc != "." && anc != "/"; anc = path.Dir(anc) {
-			if _, isFile := seenPaths[anc]; isFile {
-				return nil, newPatchInvalidInputErrorf("edit_file path conflict: %q conflicts with file %q in the same batch", relPath, anc)
-			}
-			parentDirs[anc] = struct{}{}
-		}
-		seenPaths[canonKey] = struct{}{}
 
 		st, stageErr := stageEditFileOp(root, safeRoot, relPath, op)
 		if stageErr != nil {
@@ -181,7 +165,7 @@ func (s *Service) EditFile(workDir string, ops []EditFileOperation, dryRun bool)
 	return &EditFileResult{
 		WorkDir:      filepath.ToSlash(relWorkDir),
 		Project:      proj,
-		Alias:        security.WorkspaceAlias(proj),
+		Alias:        s.safeAlias(proj),
 		DryRun:       dryRun,
 		Files:        summaries,
 		TotalEdits:   totalEdits,
