@@ -23,9 +23,11 @@ func TestCheckGHVersionScript(t *testing.T) {
 	}
 
 	cases := []struct {
-		name     string
-		stubBody string
-		wantOK   bool
+		name       string
+		minVer     string
+		stubBody   string
+		missingBin bool
+		wantOK     bool
 	}{
 		{
 			name:     "exact_floor_allowed",
@@ -33,9 +35,35 @@ func TestCheckGHVersionScript(t *testing.T) {
 			wantOK:   true,
 		},
 		{
+			name:     "exact_floor_with_debian_build_metadata_allowed",
+			stubBody: "#!/usr/bin/env bash\necho 'gh version 2.73.0+dfsg1-1 (2025-05-19)'\n",
+			wantOK:   true,
+		},
+		{
+			name:     "major_above_floor_allowed",
+			stubBody: "#!/usr/bin/env bash\necho 'gh version 3.0.0 (2026-01-01)'\n",
+			wantOK:   true,
+		},
+		{
+			name:     "major_below_floor_denied",
+			stubBody: "#!/usr/bin/env bash\necho 'gh version 1.99.0 (2024-01-01)'\n",
+			wantOK:   false,
+		},
+		{
 			name:     "newer_pinned_version_allowed",
 			stubBody: "#!/usr/bin/env bash\necho 'gh version 2.108.0 (2026-12-01)'\n",
 			wantOK:   true,
+		},
+		{
+			name:     "patch_above_floor_allowed",
+			stubBody: "#!/usr/bin/env bash\necho 'gh version 2.73.1 (2025-05-20)'\n",
+			wantOK:   true,
+		},
+		{
+			name:     "patch_below_floor_denied",
+			minVer:   "2.73.1",
+			stubBody: "#!/usr/bin/env bash\necho 'gh version 2.73.0 (2025-05-19)'\n",
+			wantOK:   false,
 		},
 		{
 			name:     "just_below_floor_denied",
@@ -67,16 +95,39 @@ func TestCheckGHVersionScript(t *testing.T) {
 			stubBody: "#!/usr/bin/env bash\necho 'gh version 2.108.0'\nexit 1\n",
 			wantOK:   false,
 		},
+		{
+			name:     "invalid_min_ver_missing_patch_denied",
+			minVer:   "2.73",
+			stubBody: "#!/usr/bin/env bash\necho 'gh version 2.108.0 (2026-12-01)'\n",
+			wantOK:   false,
+		},
+		{
+			name:     "invalid_min_ver_v_prefix_denied",
+			minVer:   "v2.73.0",
+			stubBody: "#!/usr/bin/env bash\necho 'gh version 2.108.0 (2026-12-01)'\n",
+			wantOK:   false,
+		},
+		{
+			name:       "missing_gh_binary_denied",
+			missingBin: true,
+			wantOK:     false,
+		},
 	}
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			stubPath := filepath.Join(dir, "gh")
-			if err := os.WriteFile(stubPath, []byte(tc.stubBody), 0o755); err != nil {
-				t.Fatalf("write stub gh: %v", err)
+			if !tc.missingBin {
+				if err := os.WriteFile(stubPath, []byte(tc.stubBody), 0o755); err != nil {
+					t.Fatalf("write stub gh: %v", err)
+				}
 			}
-			cmd := exec.Command(bashPath, scriptPath, stubPath, "2.73.0")
+			minVer := tc.minVer
+			if minVer == "" {
+				minVer = "2.73.0"
+			}
+			cmd := exec.Command(bashPath, scriptPath, stubPath, minVer)
 			out, err := cmd.CombinedOutput()
 			if tc.wantOK && err != nil {
 				t.Fatalf("expected version check to pass, got error: %v (output=%q)", err, string(out))

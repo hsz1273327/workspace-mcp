@@ -50,3 +50,4 @@ if (( 10#${CUR_PATCH} < 10#${MIN_PATCH} )) || [[ -n "${CUR_PRERELEASE}" ]]; then
   echo "gh version ${CUR_MAJOR}.${CUR_MINOR}.${CUR_PATCH}${CUR_PRERELEASE} is below required minimum ${MIN_VER}" >&2
   exit 1
 fi
+exit 0
