@@ -272,6 +272,7 @@ func applyRuntimeExecCredentialsEnvOverrides(cfg *Config, lookup EnvLookup) erro
 	if err := overrideBool(lookup, "WORKSPACE_MCP_WORKFLOW_GUIDANCE_ENABLED", &cfg.Execution.WorkflowGuidance.Enabled); err != nil {
 		return err
 	}
+	overrideString(lookup, "WORKSPACE_MCP_WORKFLOW_GUIDANCE_CONFIRMATION_MODE", &cfg.Execution.WorkflowGuidance.ConfirmationMode)
 	if err := overrideInt(lookup, "WORKSPACE_MCP_WORKFLOW_GUIDANCE_REVIEW_LESSON_REMINDER_INTERVAL", &cfg.Execution.WorkflowGuidance.ReviewLessonReminderInterval); err != nil {
 		return err
 	}

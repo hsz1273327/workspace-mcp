@@ -322,7 +322,7 @@ func TestBuildBranchGuidanceForAction_DesignDualCopy(t *testing.T) {
 		t.Fatalf("write design doc: %v", err)
 	}
 
-	wantCreate := DesignBranchCreateGuidance + " " + DesignBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	wantCreate := DesignBranchCreateGuidance + " " + DesignConfirmationPolicy + " " + DesignBranchSwitchGuidance + " Design docs: v0.6.0.md."
 	gotCreate := BuildBranchGuidanceForAction("design/v0.6.0-kickoff", ActionBranchCreate, repo)
 	if gotCreate != wantCreate {
 		t.Fatalf("design/ branch_create guidance mismatch:\ngot:  %q\nwant: %q", gotCreate, wantCreate)
@@ -358,7 +358,7 @@ func TestBuildBranchGuidanceForAction_FeatureDualCopy(t *testing.T) {
 		t.Fatalf("write design doc: %v", err)
 	}
 
-	wantCreate := FeatureBranchCreateGuidance + " " + FeatureBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	wantCreate := FeatureBranchCreateGuidance + " " + ConfirmationPolicyOwnerCheck + " " + FeatureBranchSwitchGuidance + " Design docs: v0.6.0.md."
 	gotCreate := BuildBranchGuidanceForAction("feature/v0.6.0-demo", ActionBranchCreate, repo)
 	if gotCreate != wantCreate {
 		t.Fatalf("feature/ branch_create guidance mismatch:\ngot:  %q\nwant: %q", gotCreate, wantCreate)
@@ -381,7 +381,7 @@ func TestBuildBranchGuidanceForAction_FixDualCopy(t *testing.T) {
 	repo := t.TempDir()
 
 	// Without design docs, fix/ branch_create composes OnCreate + OnSwitch cleanly while switch emits OnSwitch only.
-	wantCreateNoDocs := FixBranchCreateGuidance + " " + FixBranchSwitchGuidance
+	wantCreateNoDocs := FixBranchCreateGuidance + " " + ConfirmationPolicyOwnerCheck + " " + FixBranchSwitchGuidance
 	if got := BuildBranchGuidanceForAction("fix/v0.6.0-demo", ActionBranchCreate, repo); got != wantCreateNoDocs {
 		t.Fatalf("fix/ branch_create without design docs = %q, want %q", got, wantCreateNoDocs)
 	}
@@ -397,7 +397,7 @@ func TestBuildBranchGuidanceForAction_FixDualCopy(t *testing.T) {
 		t.Fatalf("write design doc: %v", err)
 	}
 
-	wantCreate := FixBranchCreateGuidance + " " + FixBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	wantCreate := FixBranchCreateGuidance + " " + ConfirmationPolicyOwnerCheck + " " + FixBranchSwitchGuidance + " Design docs: v0.6.0.md."
 	gotCreate := BuildBranchGuidanceForAction("fix/v0.6.0-demo", ActionBranchCreate, repo)
 	if gotCreate != wantCreate {
 		t.Fatalf("fix/ branch_create guidance mismatch:\ngot:  %q\nwant: %q", gotCreate, wantCreate)
@@ -477,7 +477,7 @@ func TestBuildBranchGuidanceForAction_AssetsDualCopy(t *testing.T) {
 		t.Fatalf("write design doc: %v", err)
 	}
 
-	wantCreate := AssetsBranchCreateGuidance + " " + AssetsBranchSwitchGuidance
+	wantCreate := AssetsBranchCreateGuidance + " " + ConfirmationPolicyOwnerCheck + " " + AssetsBranchSwitchGuidance
 	gotCreate := BuildBranchGuidanceForAction("assets/card-portraits", ActionBranchCreate, repo)
 	if gotCreate != wantCreate {
 		t.Fatalf("assets/ branch_create = %q, want %q", gotCreate, wantCreate)
@@ -504,7 +504,7 @@ func TestBuildBranchGuidanceForAction_DocDualCopy(t *testing.T) {
 		t.Fatalf("write design doc: %v", err)
 	}
 
-	wantCreate := DocBranchCreateGuidance + " " + DocBranchSwitchGuidance
+	wantCreate := DocBranchCreateGuidance + " " + ConfirmationPolicyOwnerCheck + " " + DocBranchSwitchGuidance
 	gotCreate := BuildBranchGuidanceForAction("doc/readme-sync", ActionBranchCreate, repo)
 	if gotCreate != wantCreate {
 		t.Fatalf("doc/ branch_create = %q, want %q", gotCreate, wantCreate)
@@ -620,18 +620,21 @@ func TestNormalizeBranchRef(t *testing.T) {
 
 func TestBranchGuidanceTemplatesLanguageAgnostic(t *testing.T) {
 	allTemplates := map[string]string{
-		"DesignBranchCreateGuidance":  DesignBranchCreateGuidance,
-		"DesignBranchSwitchGuidance":  DesignBranchSwitchGuidance,
-		"FeatureBranchCreateGuidance": FeatureBranchCreateGuidance,
-		"FeatureBranchSwitchGuidance": FeatureBranchSwitchGuidance,
-		"FixBranchCreateGuidance":     FixBranchCreateGuidance,
-		"FixBranchSwitchGuidance":     FixBranchSwitchGuidance,
-		"ReviewBranchCreateGuidance":  ReviewBranchCreateGuidance,
-		"ReviewBranchSwitchGuidance":  ReviewBranchSwitchGuidance,
-		"DocBranchCreateGuidance":     DocBranchCreateGuidance,
-		"DocBranchSwitchGuidance":     DocBranchSwitchGuidance,
-		"AssetsBranchCreateGuidance":  AssetsBranchCreateGuidance,
-		"AssetsBranchSwitchGuidance":  AssetsBranchSwitchGuidance,
+		"DesignBranchCreateGuidance":   DesignBranchCreateGuidance,
+		"DesignBranchSwitchGuidance":   DesignBranchSwitchGuidance,
+		"FeatureBranchCreateGuidance":  FeatureBranchCreateGuidance,
+		"FeatureBranchSwitchGuidance":  FeatureBranchSwitchGuidance,
+		"FixBranchCreateGuidance":      FixBranchCreateGuidance,
+		"FixBranchSwitchGuidance":      FixBranchSwitchGuidance,
+		"ReviewBranchCreateGuidance":   ReviewBranchCreateGuidance,
+		"ReviewBranchSwitchGuidance":   ReviewBranchSwitchGuidance,
+		"DocBranchCreateGuidance":      DocBranchCreateGuidance,
+		"DocBranchSwitchGuidance":      DocBranchSwitchGuidance,
+		"AssetsBranchCreateGuidance":   AssetsBranchCreateGuidance,
+		"AssetsBranchSwitchGuidance":   AssetsBranchSwitchGuidance,
+		"DesignConfirmationPolicy":     DesignConfirmationPolicy,
+		"ConfirmationPolicyOwnerCheck": ConfirmationPolicyOwnerCheck,
+		"ConfirmationPolicyAutoRun":    ConfirmationPolicyAutoRun,
 	}
 	for name, tmpl := range allTemplates {
 		for _, forbidden := range []string{"//Why:", "// Why:", "vet/lint/race"} {
@@ -651,5 +654,111 @@ func TestBranchGuidanceTemplatesLanguageAgnostic(t *testing.T) {
 		if !strings.Contains(tmpl, "static/lint/test checks (including race/concurrency checks where supported)") {
 			t.Errorf("%s missing language-agnostic verification wording: %q", name, tmpl)
 		}
+	}
+}
+
+func TestConfirmationModeParsingAndNormalization(t *testing.T) {
+	valid := []struct {
+		in   string
+		want ConfirmationMode
+	}{
+		{"owner_check", ConfirmationModeOwnerCheck},
+		{"OWNER_CHECK", ConfirmationModeOwnerCheck},
+		{"  auto_run  ", ConfirmationModeAutoRun},
+		{"Auto_Run", ConfirmationModeAutoRun},
+	}
+	for _, tc := range valid {
+		got, ok := ParseConfirmationMode(tc.in)
+		if !ok || got != tc.want {
+			t.Errorf("ParseConfirmationMode(%q) = (%q, %v), want (%q, true)", tc.in, got, ok, tc.want)
+		}
+		if norm := NormalizeConfirmationMode(tc.in); norm != tc.want {
+			t.Errorf("NormalizeConfirmationMode(%q) = %q, want %q", tc.in, norm, tc.want)
+		}
+	}
+	for _, invalid := range []string{"", "   ", "model_check", "auto", "manual"} {
+		if got, ok := ParseConfirmationMode(invalid); ok || got != "" {
+			t.Errorf("ParseConfirmationMode(%q) = (%q, %v), want (\"\", false)", invalid, got, ok)
+		}
+		if norm := NormalizeConfirmationMode(invalid); norm != ConfirmationModeOwnerCheck {
+			t.Errorf("NormalizeConfirmationMode(%q) = %q, want %q", invalid, norm, ConfirmationModeOwnerCheck)
+		}
+	}
+}
+
+func TestBuildBranchGuidanceForActionWithMode_TwoTierAndImmutableHardGates(t *testing.T) {
+	repo := t.TempDir()
+
+	// 1. design/* stays hard-locked to owner_check even under auto_run.
+	gotDesignAuto := BuildBranchGuidanceForActionWithMode("design/v0.6.2-kickoff", ActionBranchCreate, repo, ConfirmationModeAutoRun)
+	if !strings.Contains(gotDesignAuto, DesignConfirmationPolicy) {
+		t.Fatalf("expected design/* under auto_run to stay locked to DesignConfirmationPolicy, got %q", gotDesignAuto)
+	}
+	if strings.Contains(gotDesignAuto, ConfirmationPolicyAutoRun) {
+		t.Fatalf("design/* must never emit auto_run policy, got %q", gotDesignAuto)
+	}
+
+	// 2. feature/, fix/, doc/, assets/ switch confirmation policy on branch_create,
+	// while switch never injects confirmation policy.
+	for _, branch := range []string{"feature/demo", "fix/bug", "doc/guide", "assets/icons"} {
+		gotOwner := BuildBranchGuidanceForActionWithMode(branch, ActionBranchCreate, repo, ConfirmationModeOwnerCheck)
+		if !strings.Contains(gotOwner, ConfirmationPolicyOwnerCheck) || strings.Contains(gotOwner, ConfirmationPolicyAutoRun) {
+			t.Fatalf("%s owner_check create mismatch: %q", branch, gotOwner)
+		}
+		gotAuto := BuildBranchGuidanceForActionWithMode(branch, ActionBranchCreate, repo, ConfirmationModeAutoRun)
+		if !strings.Contains(gotAuto, ConfirmationPolicyAutoRun) || strings.Contains(gotAuto, ConfirmationPolicyOwnerCheck) {
+			t.Fatalf("%s auto_run create mismatch: %q", branch, gotAuto)
+		}
+		// auto_run OnCreate copy must not contain unconditional Owner-confirmation mandates.
+		for _, forbidden := range []string{"with the Owner; align", "asking the Owner's preference", "confirm target", "context from the Owner"} {
+			if strings.Contains(gotAuto, forbidden) {
+				t.Fatalf("%s auto_run create contains contradictory unconditional confirmation wording %q: %q", branch, forbidden, gotAuto)
+			}
+		}
+		// Unknown/empty mode fails safe to owner_check.
+		gotFallback := BuildBranchGuidanceForActionWithMode(branch, ActionBranchCreate, repo, ConfirmationMode("bogus"))
+		if gotFallback != gotOwner {
+			t.Fatalf("%s unknown mode should fail safe to owner_check:\ngot:  %q\nwant: %q", branch, gotFallback, gotOwner)
+		}
+		// Switch omits confirmation policy in both modes.
+		gotSwitchAuto := BuildBranchGuidanceForActionWithMode(branch, ActionBranchSwitch, repo, ConfirmationModeAutoRun)
+		if strings.Contains(gotSwitchAuto, "Confirmation policy") {
+			t.Fatalf("%s switch must not emit confirmation policy, got %q", branch, gotSwitchAuto)
+		}
+	}
+
+	// 3. review/* does not inject branch_create confirmation policy and preserves
+	// immutable hard gates (Owner approval before splitting findings & before merge).
+	gotReviewAuto := BuildBranchGuidanceForActionWithMode("review/v0.6.2", ActionBranchCreate, repo, ConfirmationModeAutoRun)
+	if strings.Contains(gotReviewAuto, "Confirmation policy") {
+		t.Fatalf("review/* should not inject OnCreate confirmation policy, got %q", gotReviewAuto)
+	}
+	for name, text := range map[string]string{
+		"ReviewBranchSwitchGuidance": ReviewBranchSwitchGuidance,
+		"FullReviewGuidanceClosure":  FullReviewGuidanceClosure,
+	} {
+		if !strings.Contains(text, "explicit Owner approval") || !strings.Contains(text, "wait for Owner approval before merge or release") {
+			t.Errorf("%s missing immutable Owner-approval hard gates (split/merge/release): %q", name, text)
+		}
+	}
+
+	// 4. feature/ and fix/ preserve immutable Why: exemption approval gate and no auto-merge under auto_run.
+	for _, branch := range []string{"feature/demo", "fix/bug"} {
+		gotAuto := BuildBranchGuidanceForActionWithMode(branch, ActionBranchCreate, repo, ConfirmationModeAutoRun)
+		if !strings.Contains(gotAuto, "obtain explicit Owner approval before adding exemption/trade-off Why: comments (never self-add)") {
+			t.Errorf("%s under auto_run missing immutable Why: exemption approval gate: %q", branch, gotAuto)
+		}
+		if !strings.Contains(gotAuto, "wait for Owner approval before merge") {
+			t.Errorf("%s under auto_run missing immutable no-auto-merge gate: %q", branch, gotAuto)
+		}
+	}
+	if !strings.Contains(FullReviewGuidanceGeneral, "never auto-merge without Owner approval") {
+		t.Errorf("FullReviewGuidanceGeneral missing no-auto-merge gate: %q", FullReviewGuidanceGeneral)
+	}
+	if !strings.Contains(DocBranchSwitchGuidance, "wait for Owner approval before merge") {
+		t.Errorf("DocBranchSwitchGuidance missing no-auto-merge gate: %q", DocBranchSwitchGuidance)
+	}
+	if !strings.Contains(AssetsBranchSwitchGuidance, "record Owner [signoff] before merge") {
+		t.Errorf("AssetsBranchSwitchGuidance missing Owner signoff gate: %q", AssetsBranchSwitchGuidance)
 	}
 }

@@ -310,8 +310,9 @@ type SandboxConfig struct {
 // WorkflowGuidanceConfig toggles optional built-in progressive-disclosure
 // soft guardrails returned on workflow tool transitions (default disabled).
 type WorkflowGuidanceConfig struct {
-	Enabled                      bool `json:"enabled"`
-	ReviewLessonReminderInterval int  `json:"review_lesson_reminder_interval"`
+	Enabled                      bool   `json:"enabled"`
+	ConfirmationMode             string `json:"confirmation_mode"`
+	ReviewLessonReminderInterval int    `json:"review_lesson_reminder_interval"`
 }
 
 // ExecutionConfig bounds command execution timeouts, concurrency, and output sizes.
