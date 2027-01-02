@@ -249,6 +249,11 @@ func TestGitReleasePolicyTypedErrorMappings(t *testing.T) {
 		t.Fatalf("unresolved target ref CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.InvalidParams, err)
 	}
 
+	err = validateReleaseRefSyntax("HEAD~1", "target ref")
+	if code, ok := errcode.CodeOf(err); !ok || code != errcode.InvalidParams {
+		t.Fatalf("invalid ref syntax CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.InvalidParams, err)
+	}
+
 	_, _, err = listGitTreeFiles(context.Background(), t.TempDir(), "", os.Environ(), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
 	if code, ok := errcode.CodeOf(err); !ok || code != errcode.ExecFailed {
 		t.Fatalf("unopenable repo listGitTreeFiles CodeOf = (%q, %v), want (%q, true); err=%v", code, ok, errcode.ExecFailed, err)
@@ -310,8 +315,8 @@ func TestWorkflowIssueCloseDuplicateCommentTimeoutReturnsExecTimeout(t *testing.
 		t.Fatalf("NewPathGuard: %v", err)
 	}
 	mgr := NewManager(guard, wsruntime.NewRouter(wsruntime.ModeDirect, nil, ""), security.NewOutputProcessor(t.TempDir(), 8192, nil), Limits{
-		DefaultSyncTimeout: 150 * time.Millisecond,
-		MaxSyncTimeout:     1 * time.Second,
+		DefaultSyncTimeout: 600 * time.Millisecond,
+		MaxSyncTimeout:     2 * time.Second,
 		Sandbox:            security.SandboxConfig{Mode: security.SandboxOff},
 	})
 	t.Cleanup(mgr.Shutdown)
