@@ -326,7 +326,7 @@ auth:
 
 ## 5. Native Host Deployment (`systemd`)
 
-The host binary archive contains only the static `workspace-mcp` binary and does not install external dependencies automatically. Install `git`, `git-lfs`, `openssh-client`, `python3`, `ripgrep`, `gh`, `tea`, Docker, and `@devcontainers/cli` as needed. Missing binaries or `exit_code: 127` errors return clear error messages and send SMTP alerts when `notifications.email` is configured.
+The host binary archive contains only the static `workspace-mcp` binary and does not install external dependencies automatically. Install `git`, `git-lfs`, `openssh-client`, `python3`, `ripgrep`, `gh` (`>= v2.73.0` required so `forge_workflow(action="pr_edit")` avoids GitHub's deprecated Projects (classic) GraphQL error; the official Docker image bundles a pinned version), `tea`, Docker, and `@devcontainers/cli` as needed. Missing binaries or `exit_code: 127` errors return clear error messages and send SMTP alerts when `notifications.email` is configured.
 
 ```ini
 # /etc/systemd/system/workspace-mcp.service

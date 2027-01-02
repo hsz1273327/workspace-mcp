@@ -399,7 +399,7 @@ auth:
 
 宿主机原生发布包仅包含 `workspace-mcp` 单一静态二进制，**不会自动向宿主机安装任何第三方工具**。请按需在宿主机自行安装：
 - **基础推荐**：`git`、`git-lfs`、`openssh-client`、`python3`、`ripgrep`（`rg`）
-- **平台协作与 DevContainer**：`gh`（GitHub CLI）、`tea`（Gitea CLI）、Docker 与 `@devcontainers/cli`（`npm i -g @devcontainers/cli`）
+- **平台协作与 DevContainer**：`gh`（GitHub CLI，需 `>= v2.73.0` 以避免编辑 PR 时触发已弃用的 Projects (classic) GraphQL 报错；官方 Docker 镜像已内置固定版本）、`tea`（Gitea CLI）、Docker 与 `@devcontainers/cli`（`npm i -g @devcontainers/cli`）
 
 当调用工具时若宿主机缺少对应可执行文件（如 `git`、`python3`、`devcontainer` 或脚本返回 `exit_code: 127`），服务会返回明确报错；若已在 `config.yaml` 中启用 `notifications.email`，还会自动向通知收件箱发送缺工具告警邮件。
 

@@ -25,6 +25,25 @@ RUN CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH} \
          cp /go/bin/tea /out/tea; \
        fi
 
+# Download pinned official GitHub CLI (gh >= v2.73.0) release tarball with SHA256 verification
+# for the target architecture so forge_workflow(action="pr_edit") avoids Debian bookworm's
+# deprecated gh 2.23.0 Projects (classic) GraphQL error without adding runtime apt bloat.
+ARG GH_VERSION=2.108.0
+ARG GH_SHA256_AMD64=09e70fd99387e52be0194131aafbac111d3404970ccc0a936f77654bba5f691e
+ARG GH_SHA256_ARM64=46bb1b078dc84ce817b6a14dc1eeb3e1d7c7e6c16f61a84b73ed8a2f4466df02
+RUN case "${TARGETOS}/${TARGETARCH}" in \
+      linux/amd64) GH_SHA256="${GH_SHA256_AMD64}" ;; \
+      linux/arm64) GH_SHA256="${GH_SHA256_ARM64}" ;; \
+      *) echo "unsupported target platform for gh CLI: ${TARGETOS}/${TARGETARCH}" >&2; exit 1 ;; \
+    esac \
+    && GH_ARCHIVE="gh_${GH_VERSION}_${TARGETOS}_${TARGETARCH}.tar.gz" \
+    && wget -q -O "/tmp/${GH_ARCHIVE}" "https://github.com/cli/cli/releases/download/v${GH_VERSION}/${GH_ARCHIVE}" \
+    && echo "${GH_SHA256}  /tmp/${GH_ARCHIVE}" | sha256sum -c - \
+    && tar -xzf "/tmp/${GH_ARCHIVE}" -C /tmp "gh_${GH_VERSION}_${TARGETOS}_${TARGETARCH}/bin/gh" \
+    && cp "/tmp/gh_${GH_VERSION}_${TARGETOS}_${TARGETARCH}/bin/gh" /out/gh \
+    && chmod 0755 /out/gh \
+    && rm -rf "/tmp/${GH_ARCHIVE}" "/tmp/gh_${GH_VERSION}_${TARGETOS}_${TARGETARCH}"
+
 # Install @devcontainers/cli in a disposable Node.js stage so npm, npx, yarn, corepack,
 # and Node.js C++ headers are excluded from the final image layers.
 FROM node:22-bookworm-slim AS devcontainer-cli
@@ -46,7 +65,7 @@ LABEL org.opencontainers.image.title="workspace-mcp" \
       org.opencontainers.image.version="${VERSION}"
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends bash ca-certificates gh git git-lfs libatomic1 libnss-wrapper libstdc++6 openssh-client python3 ripgrep tini wget \
+    && apt-get install -y --no-install-recommends bash ca-certificates git git-lfs libatomic1 libnss-wrapper libstdc++6 openssh-client python3 ripgrep tini wget \
     && rm -rf /var/lib/apt/lists/* /tmp/* \
     && git lfs install --system --skip-repo \
     && if [ "${GIT_SAFE_DIRECTORY_WILDCARD}" = "true" ]; then \
@@ -61,6 +80,7 @@ COPY --from=devcontainer-cli /usr/local/bin/node /usr/local/bin/node
 COPY --from=devcontainer-cli /usr/local/lib/node_modules/@devcontainers /usr/local/lib/node_modules/@devcontainers
 COPY --from=docker-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker-cli /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
+COPY --from=builder /out/gh /usr/local/bin/gh
 COPY --from=builder /out/tea /usr/local/bin/tea
 COPY --from=builder /out/workspace-mcp /usr/local/bin/workspace-mcp
 COPY --chmod=0755 scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.sh
@@ -69,6 +89,10 @@ COPY --chmod=0755 scripts/docker-entrypoint.sh /usr/local/bin/docker-entrypoint.
 # breaking relative module resolution inside devcontainer.js) and verify binaries at build time.
 RUN ln -s /usr/local/lib/node_modules/@devcontainers/cli/devcontainer.js /usr/local/bin/devcontainer \
     && devcontainer --version \
+    && gh --version \
+    && GH_VER="$(gh --version | awk 'NR==1 {print $3}')" \
+    && echo "${GH_VER}" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$' \
+    && dpkg --compare-versions "${GH_VER}" ge "2.73.0" \
     && tea --version \
     && tea pulls edit --help | grep -q -- '--ready'
 
