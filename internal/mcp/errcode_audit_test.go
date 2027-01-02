@@ -78,4 +78,24 @@ func TestClassifyErrCodeExhaustiveOverAllCodes(t *testing.T) {
 			t.Fatalf("classifyErrCode(%q) = (%q, %q, %v); want classified", code, cat, reason, ok)
 		}
 	}
+
+	explicit := []struct {
+		code     errcode.Code
+		wantKind string
+	}{
+		{errcode.PolicyBlocked, auditErrorPolicyBlocked},
+		{errcode.UpstreamError, auditErrorUpstream},
+		{errcode.InvalidParams, auditErrorInvalidInput},
+		{errcode.RepoBusy, auditErrorConflictBusy},
+		{errcode.ExecTimeout, auditErrorTimeout},
+		{errcode.IsolationUnavailable, auditErrorPolicyBlocked},
+		{errcode.ExecFailed, auditErrorInternal},
+	}
+	for _, tc := range explicit {
+		kind, summary, ok := classifyErrCode(tc.code)
+		wantSummary := "errcode:" + string(tc.code)
+		if !ok || kind != tc.wantKind || summary != wantSummary {
+			t.Fatalf("classifyErrCode(%q) = (%q, %q, %v); want (%q, %q, true)", tc.code, kind, summary, ok, tc.wantKind, wantSummary)
+		}
+	}
 }

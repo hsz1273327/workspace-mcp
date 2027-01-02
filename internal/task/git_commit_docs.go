@@ -14,6 +14,7 @@ import (
 	"github.com/yuin/goldmark/text"
 	"github.com/yuin/goldmark/util"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -216,7 +217,7 @@ func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet m
 			}
 		}
 		if len(missing) > 0 {
-			return fmt.Errorf("git commit policy gate blocked commit: bilingual documentation must be updated in pairs: %s", strings.Join(missing, "; "))
+			return errcode.Newf(errcode.PolicyBlocked, "git commit policy gate blocked commit: bilingual documentation must be updated in pairs: %s", strings.Join(missing, "; "))
 		}
 	}
 
@@ -244,7 +245,7 @@ func checkBilingualDocsWithSource(src commitDocSource, files []string, fileSet m
 			}
 		}
 		if len(broken) > 0 {
-			return fmt.Errorf("git commit policy gate blocked commit: broken top-of-file relative markdown links: %s", strings.Join(broken, "; "))
+			return errcode.Newf(errcode.PolicyBlocked, "git commit policy gate blocked commit: broken top-of-file relative markdown links: %s", strings.Join(broken, "; "))
 		}
 	}
 	return nil

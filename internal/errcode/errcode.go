@@ -13,6 +13,7 @@ const (
 	// Outbound / network errors.
 	UpstreamUnreachable         Code = "upstream_unreachable"
 	UpstreamTimeout             Code = "upstream_timeout"
+	UpstreamError               Code = "upstream_error"
 	ResponseTooLarge            Code = "response_too_large"
 	RedirectBlocked             Code = "redirect_blocked"
 	MissingSecretEnv            Code = "missing_secret_env"
@@ -21,20 +22,18 @@ const (
 
 	// Queue / lifecycle errors.
 	ServerShuttingDown Code = "server_shutting_down"
-	// Reserved: classified in MCP audit mapping; no active producer yet.
-	RepoBusy  Code = "repo_busy"
-	QueueFull Code = "queue_full"
+	RepoBusy           Code = "repo_busy"
+	QueueFull          Code = "queue_full"
 	// Reserved: classified in MCP audit mapping; no active producer yet.
 	QueueTimeout Code = "queue_timeout"
-	// Reserved: classified in MCP audit mapping; no active producer yet.
-	ExecTimeout Code = "exec_timeout"
+	ExecTimeout  Code = "exec_timeout"
 	// Reserved: classified in MCP audit mapping; no active producer yet.
 	TaskKilled Code = "task_killed"
 
 	// Parameter / execution / publishing errors.
-	InvalidParams Code = "invalid_params"
-	ExecFailed    Code = "exec_failed"
-	// Reserved: classified in MCP audit mapping; no active producer yet.
+	InvalidParams        Code = "invalid_params"
+	PolicyBlocked        Code = "policy_blocked"
+	ExecFailed           Code = "exec_failed"
 	IsolationUnavailable Code = "isolation_unavailable"
 	InvalidArtifact      Code = "invalid_artifact"
 	PublishConflict      Code = "publish_conflict"
@@ -46,6 +45,7 @@ func All() []Code {
 	return []Code{
 		UpstreamUnreachable,
 		UpstreamTimeout,
+		UpstreamError,
 		ResponseTooLarge,
 		RedirectBlocked,
 		MissingSecretEnv,
@@ -58,6 +58,7 @@ func All() []Code {
 		ExecTimeout,
 		TaskKilled,
 		InvalidParams,
+		PolicyBlocked,
 		ExecFailed,
 		IsolationUnavailable,
 		InvalidArtifact,

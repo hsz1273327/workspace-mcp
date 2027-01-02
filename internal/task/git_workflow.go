@@ -2,8 +2,6 @@ package task
 
 import (
 	"context"
-	"errors"
-	"fmt"
 	"math"
 	"path/filepath"
 	"regexp"
@@ -11,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/workflow"
@@ -27,10 +26,10 @@ const (
 // Why: Multiplying unvalidated int seconds by time.Second can wrap negative on int64 overflow.
 func parseOptionalTimeoutSec(field string, sec int) (time.Duration, error) {
 	if sec < 0 {
-		return 0, fmt.Errorf("%s must be >= 0 (got %d)", field, sec)
+		return 0, errcode.Newf(errcode.InvalidParams, "%s must be >= 0 (got %d)", field, sec)
 	}
 	if int64(sec) > maxTimeoutSeconds {
-		return 0, fmt.Errorf("%s exceeds maximum supported duration (got %d)", field, sec)
+		return 0, errcode.Newf(errcode.InvalidParams, "%s exceeds maximum supported duration (got %d)", field, sec)
 	}
 	return time.Duration(sec) * time.Second, nil
 }
@@ -120,11 +119,11 @@ func IsGitWorkflowReadOnlyAction(action string) bool {
 func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*GitWorkflowResult, error) {
 	action := strings.ToLower(strings.TrimSpace(req.Action))
 	if action == "" {
-		return nil, errors.New("git_workflow requires non-empty action")
+		return nil, errcode.New(errcode.InvalidParams, "git_workflow requires non-empty action")
 	}
 	if action == "rebase" {
 		//Why: git rebase rewrites commit history and is permanently unsupported.
-		return nil, errors.New("git rebase is permanently unsupported in git_workflow; use merge or pull instead")
+		return nil, errcode.New(errcode.PolicyBlocked, "git rebase is permanently unsupported in git_workflow; use merge or pull instead")
 	}
 
 	resolvedDir, err := m.guard.ResolveDir(req.WorkDir)
@@ -137,7 +136,7 @@ func (m *Manager) RunGitWorkflow(ctx context.Context, req GitWorkflowRequest) (*
 	}
 
 	if req.Background && action != "fetch" && action != "pull" && action != "push" {
-		return nil, fmt.Errorf("git_workflow background=true is only supported for fetch, pull, and push (got %q)", action)
+		return nil, errcode.Newf(errcode.InvalidParams, "git_workflow background=true is only supported for fetch, pull, and push (got %q)", action)
 	}
 
 	args, isRemote, isCommit, err := buildGitWorkflowArgs(action, resolvedDir, req)
@@ -218,7 +217,7 @@ func buildGitWorkflowArgs(action, resolvedDir string, req GitWorkflowRequest) (a
 		args, err = buildGitRemoteArgs(action, req)
 		return args, true, false, err
 	default:
-		return nil, false, false, fmt.Errorf("invalid git_workflow action %q (supported: status, clone, diff, log, show, branch_list, tag_list, rev_parse, switch, branch_create, branch_delete, add, commit, restore, reset, stash, merge, cherry_pick, revert, tag_create, rm, mv, fetch, pull, push)", req.Action)
+		return nil, false, false, errcode.Newf(errcode.InvalidParams, "invalid git_workflow action %q (supported: status, clone, diff, log, show, branch_list, tag_list, rev_parse, switch, branch_create, branch_delete, add, commit, restore, reset, stash, merge, cherry_pick, revert, tag_create, rm, mv, fetch, pull, push)", req.Action)
 	}
 }
 
@@ -240,7 +239,7 @@ func buildGitInspectArgs(action, resolvedDir string, req GitWorkflowRequest) ([]
 		if headSet && !baseSet {
 			//Why: Reject head_ref-only diff requests with an explicit contract error instead of
 			// falling through to validateGitRefExpr("", "base_ref").
-			return nil, errors.New("git_workflow diff: head_ref requires base_ref (or pass ref for a single-ref diff)")
+			return nil, errcode.New(errcode.InvalidParams, "git_workflow diff: head_ref requires base_ref (or pass ref for a single-ref diff)")
 		}
 		if baseSet {
 			baseRef, bErr := validateGitRefExpr(req.BaseRef, "base_ref")
@@ -349,7 +348,7 @@ func buildGitInspectArgs(action, resolvedDir string, req GitWorkflowRequest) ([]
 		args = append(args, validRef)
 		return args, nil
 	}
-	return nil, fmt.Errorf("unsupported inspect action %q", action)
+	return nil, errcode.Newf(errcode.InvalidParams, "unsupported inspect action %q", action)
 }
 
 func buildGitBranchWorktreeArgs(action, resolvedDir string, req GitWorkflowRequest) ([]string, bool, error) {
@@ -392,7 +391,7 @@ func buildGitBranchWorktreeArgs(action, resolvedDir string, req GitWorkflowReque
 			return []string{"add", "-A"}, false, nil
 		}
 		if len(req.Paths) == 0 {
-			return nil, false, errors.New("git_workflow add requires paths or all=true")
+			return nil, false, errcode.New(errcode.InvalidParams, "git_workflow add requires paths or all=true")
 		}
 		cleanPaths, pErr := validateGitWorkspacePaths(req.Paths, resolvedDir)
 		if pErr != nil {
@@ -403,10 +402,10 @@ func buildGitBranchWorktreeArgs(action, resolvedDir string, req GitWorkflowReque
 	case "commit":
 		msg := strings.TrimSpace(req.Message)
 		if msg == "" {
-			return nil, false, errors.New("git_workflow commit requires non-empty message")
+			return nil, false, errcode.New(errcode.InvalidParams, "git_workflow commit requires non-empty message")
 		}
 		if strings.ContainsRune(msg, 0) {
-			return nil, false, errors.New("git_workflow commit message cannot contain NUL bytes")
+			return nil, false, errcode.New(errcode.InvalidParams, "git_workflow commit message cannot contain NUL bytes")
 		}
 		args := []string{"commit", "-m", msg}
 		if req.All {
@@ -424,7 +423,7 @@ func buildGitBranchWorktreeArgs(action, resolvedDir string, req GitWorkflowReque
 
 	case "restore":
 		if len(req.Paths) == 0 {
-			return nil, false, errors.New("git_workflow restore requires non-empty paths")
+			return nil, false, errcode.New(errcode.InvalidParams, "git_workflow restore requires non-empty paths")
 		}
 		cleanPaths, pErr := validateGitWorkspacePaths(req.Paths, resolvedDir)
 		if pErr != nil {
@@ -454,8 +453,11 @@ func buildGitBranchWorktreeArgs(action, resolvedDir string, req GitWorkflowReque
 		if len(req.Paths) > 0 {
 			//Why: Validate reset_mode and ref before the pathspec branch so forbidden modes
 			// (e.g. hard) and caller-supplied refs are never silently ignored with paths.
+			if mode == "hard" {
+				return nil, false, errcode.Newf(errcode.PolicyBlocked, "git_workflow reset mode %q is not supported with paths (only mixed)", req.ResetMode)
+			}
 			if mode != "mixed" {
-				return nil, false, fmt.Errorf("git_workflow reset mode %q is not supported with paths (only mixed)", req.ResetMode)
+				return nil, false, errcode.Newf(errcode.InvalidParams, "git_workflow reset mode %q is not supported with paths (only mixed)", req.ResetMode)
 			}
 			cleanPaths, pErr := validateGitWorkspacePaths(req.Paths, resolvedDir)
 			if pErr != nil {
@@ -463,14 +465,17 @@ func buildGitBranchWorktreeArgs(action, resolvedDir string, req GitWorkflowReque
 			}
 			return append([]string{"reset", validRef, "--"}, cleanPaths...), false, nil
 		}
+		if mode == "hard" {
+			return nil, false, errcode.Newf(errcode.PolicyBlocked, "git_workflow reset mode %q is not supported (only soft or mixed; use restore for working-tree files)", req.ResetMode)
+		}
 		if mode != "soft" && mode != "mixed" {
-			return nil, false, fmt.Errorf("git_workflow reset mode %q is not supported (only soft or mixed; use restore for working-tree files)", req.ResetMode)
+			return nil, false, errcode.Newf(errcode.InvalidParams, "git_workflow reset mode %q is not supported (only soft or mixed; use restore for working-tree files)", req.ResetMode)
 		}
 		return []string{"reset", "--" + mode, validRef}, false, nil
 
 	case "rm":
 		if len(req.Paths) == 0 {
-			return nil, false, errors.New("git_workflow rm requires non-empty paths")
+			return nil, false, errcode.New(errcode.InvalidParams, "git_workflow rm requires non-empty paths")
 		}
 		cleanPaths, pErr := validateGitWorkspacePaths(req.Paths, resolvedDir)
 		if pErr != nil {
@@ -486,7 +491,7 @@ func buildGitBranchWorktreeArgs(action, resolvedDir string, req GitWorkflowReque
 
 	case "mv":
 		if len(req.Paths) != 1 || strings.TrimSpace(req.Destination) == "" {
-			return nil, false, errors.New("git_workflow mv requires exactly 1 source path in paths and non-empty destination")
+			return nil, false, errcode.New(errcode.InvalidParams, "git_workflow mv requires exactly 1 source path in paths and non-empty destination")
 		}
 		cleanPaths, pErr := validateGitWorkspacePaths([]string{req.Paths[0], req.Destination}, resolvedDir)
 		if pErr != nil {
@@ -494,7 +499,7 @@ func buildGitBranchWorktreeArgs(action, resolvedDir string, req GitWorkflowReque
 		}
 		return []string{"mv", "--", cleanPaths[0], cleanPaths[1]}, false, nil
 	}
-	return nil, false, fmt.Errorf("unsupported branch/worktree action %q", action)
+	return nil, false, errcode.Newf(errcode.InvalidParams, "unsupported branch/worktree action %q", action)
 }
 
 func buildGitHistoryArgs(action string, req GitWorkflowRequest) ([]string, error) {
@@ -520,13 +525,13 @@ func buildGitHistoryArgs(action string, req GitWorkflowRequest) ([]string, error
 			args := []string{"stash", sub}
 			if ref := strings.TrimSpace(req.StashRef); ref != "" {
 				if !stashRefRe.MatchString(ref) {
-					return nil, fmt.Errorf("invalid stash_ref %q (expected stash@{N})", req.StashRef)
+					return nil, errcode.Newf(errcode.InvalidParams, "invalid stash_ref %q (expected stash@{N})", req.StashRef)
 				}
 				args = append(args, ref)
 			}
 			return args, nil
 		default:
-			return nil, fmt.Errorf("invalid stash_action %q (must be push, list, pop, apply, or drop)", req.StashAction)
+			return nil, errcode.Newf(errcode.InvalidParams, "invalid stash_action %q (must be push, list, pop, apply, or drop)", req.StashAction)
 		}
 
 	case "merge":
@@ -547,7 +552,7 @@ func buildGitHistoryArgs(action string, req GitWorkflowRequest) ([]string, error
 		}
 		if msg := strings.TrimSpace(req.Message); msg != "" {
 			if strings.ContainsRune(msg, 0) {
-				return nil, errors.New("git_workflow merge message cannot contain NUL bytes")
+				return nil, errcode.New(errcode.InvalidParams, "git_workflow merge message cannot contain NUL bytes")
 			}
 			args = append(args, "-m", msg)
 		}
@@ -586,7 +591,7 @@ func buildGitHistoryArgs(action string, req GitWorkflowRequest) ([]string, error
 		var args []string
 		if msg := strings.TrimSpace(req.Message); msg != "" {
 			if strings.ContainsRune(msg, 0) {
-				return nil, errors.New("git_workflow tag message cannot contain NUL bytes")
+				return nil, errcode.New(errcode.InvalidParams, "git_workflow tag message cannot contain NUL bytes")
 			}
 			args = []string{"tag", "-a", tag, "-m", msg}
 		} else {
@@ -601,7 +606,7 @@ func buildGitHistoryArgs(action string, req GitWorkflowRequest) ([]string, error
 		}
 		return args, nil
 	}
-	return nil, fmt.Errorf("unsupported history action %q", action)
+	return nil, errcode.Newf(errcode.InvalidParams, "unsupported history action %q", action)
 }
 
 func buildGitRemoteArgs(action string, req GitWorkflowRequest) ([]string, error) {
@@ -647,7 +652,7 @@ func buildGitRemoteArgs(action string, req GitWorkflowRequest) ([]string, error)
 		//Why: Lock remote to `origin` and reject `force=true` fail-closed to prevent destructive
 		// remote history rewrites or cross-repository exfiltration.
 		if req.Force {
-			return nil, errors.New("git push --force is permanently unsupported in git_workflow")
+			return nil, errcode.New(errcode.PolicyBlocked, "git push --force is permanently unsupported in git_workflow")
 		}
 		args := []string{"push"}
 		if req.SetUpstream {
@@ -666,16 +671,16 @@ func buildGitRemoteArgs(action string, req GitWorkflowRequest) ([]string, error)
 		}
 		return args, nil
 	}
-	return nil, fmt.Errorf("unsupported remote action %q", action)
+	return nil, errcode.Newf(errcode.InvalidParams, "unsupported remote action %q", action)
 }
 
 func validateGitBranchOrTagName(raw, fieldName string) (string, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
-		return "", fmt.Errorf("git_workflow requires non-empty %s", fieldName)
+		return "", errcode.Newf(errcode.InvalidParams, "git_workflow requires non-empty %s", fieldName)
 	}
 	if strings.HasPrefix(v, "-") || strings.HasPrefix(v, "+") {
-		return "", fmt.Errorf("git_workflow %s %q cannot start with '-' or '+'", fieldName, raw)
+		return "", errcode.Newf(errcode.InvalidParams, "git_workflow %s %q cannot start with '-' or '+'", fieldName, raw)
 	}
 	if strings.ContainsAny(v, " \t\r\n\x00\\~^:?*[]") ||
 		strings.Contains(v, "..") ||
@@ -683,7 +688,7 @@ func validateGitBranchOrTagName(raw, fieldName string) (string, error) {
 		strings.HasPrefix(v, "/") ||
 		strings.HasSuffix(v, "/") ||
 		strings.HasSuffix(v, ".lock") {
-		return "", fmt.Errorf("git_workflow %s %q contains invalid ref characters", fieldName, raw)
+		return "", errcode.Newf(errcode.InvalidParams, "git_workflow %s %q contains invalid ref characters", fieldName, raw)
 	}
 	return v, nil
 }
@@ -691,13 +696,13 @@ func validateGitBranchOrTagName(raw, fieldName string) (string, error) {
 func validateGitRefExpr(raw, fieldName string) (string, error) {
 	v := strings.TrimSpace(raw)
 	if v == "" {
-		return "", fmt.Errorf("git_workflow requires non-empty %s", fieldName)
+		return "", errcode.Newf(errcode.InvalidParams, "git_workflow requires non-empty %s", fieldName)
 	}
 	if strings.HasPrefix(v, "-") {
-		return "", fmt.Errorf("git_workflow %s %q cannot start with '-'", fieldName, raw)
+		return "", errcode.Newf(errcode.InvalidParams, "git_workflow %s %q cannot start with '-'", fieldName, raw)
 	}
 	if strings.ContainsAny(v, " \t\r\n\x00") || strings.Contains(v, "://") || strings.Contains(v, "::") {
-		return "", fmt.Errorf("git_workflow %s %q contains invalid characters", fieldName, raw)
+		return "", errcode.Newf(errcode.InvalidParams, "git_workflow %s %q contains invalid characters", fieldName, raw)
 	}
 	return v, nil
 }
@@ -707,25 +712,25 @@ func validateGitWorkspacePaths(paths []string, resolvedDir string) ([]string, er
 	for _, raw := range paths {
 		p := strings.TrimSpace(raw)
 		if p == "" {
-			return nil, errors.New("git_workflow paths cannot contain empty entries")
+			return nil, errcode.New(errcode.InvalidParams, "git_workflow paths cannot contain empty entries")
 		}
 		if strings.ContainsAny(p, "\r\n\x00") {
-			return nil, fmt.Errorf("git_workflow path %q contains invalid control characters", raw)
+			return nil, errcode.Newf(errcode.InvalidParams, "git_workflow path %q contains invalid control characters", raw)
 		}
 		if strings.HasPrefix(p, "-") || strings.HasPrefix(p, ":") {
-			return nil, fmt.Errorf("git_workflow path %q cannot start with '-' or ':'", raw)
+			return nil, errcode.Newf(errcode.InvalidParams, "git_workflow path %q cannot start with '-' or ':'", raw)
 		}
 		if bad, reason := isOutsideWorkspaceFilePathInDir(p, resolvedDir); bad {
-			return nil, fmt.Errorf("git_workflow path %q %s", raw, reason)
+			return nil, errcode.Newf(errcode.PolicyBlocked, "git_workflow path %q %s", raw, reason)
 		}
 		clean := filepath.ToSlash(filepath.Clean(p))
 		if clean == ".." || strings.HasPrefix(clean, "../") {
-			return nil, fmt.Errorf("git_workflow path %q escapes repository workspace", raw)
+			return nil, errcode.Newf(errcode.PolicyBlocked, "git_workflow path %q escapes repository workspace", raw)
 		}
 		//Why: Enforce parity with apply_patch/read_file/SafeRoot by rejecting .git metadata
 		// segments (including case/trailing-dot variants) in git_workflow pathspecs.
 		if security.HasGitMetadataSegment(clean) {
-			return nil, fmt.Errorf("git_workflow path %q must not target .git metadata paths", raw)
+			return nil, errcode.Newf(errcode.PolicyBlocked, "git_workflow path %q must not target .git metadata paths", raw)
 		}
 		out = append(out, clean)
 	}

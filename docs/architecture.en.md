@@ -69,6 +69,21 @@ Unconfigured optional tools are **omitted from MCP `tools/list`** with zero cont
 | `<prefix>_<tool>` (`direct`) or `<prefix>` (`action`) | Discovered at startup from enabled `sideload.mcp_servers[]` (gated by canonical `<prefix>_<action>` keys in `sideload_allowed_tools` / `denied_tools`; non-read-only actions require `AuthorizeSideloadWrite`) | Downstream schema (`direct`) or `{action, arguments, target_action}` (`action`) | Preserved downstream schema (`direct`) or built-in `describe` + local `internal/schema` validation hints (`action`) | Proxies Streamable HTTP MCP tool calls via `internal/sideload/mcpbridge` + `server_mcp_bridge*.go` under dual-namespace startup collision checks, `compact_descriptions`, `httpx` SSRF/IP-locking, `execution.max_sync_tasks` + per-server `max_concurrent`, fail-closed write RBAC, `action_key` audit logging, and graceful shutdown. |
 | `<custom_tool_name>` | Declared in `sideload.custom_api_tools[]` with `enabled` not `false` (gated by `sideload_allowed_tools`; tools containing any non-read-only endpoint require `AuthorizeSideloadWrite`) | `endpoint` when multiple endpoints exist (optional for single-endpoint tools) | `endpoint`, `path_params`, `query`, `body` | Synchronously invokes configured host-reachable HTTP API endpoints: validates inputs against startup-compiled `path_schema`/`query_schema`/`body_schema`, enforces `httpx` SSRF/IP locking, env-var secret headers, no-redirect default, and timeout/size caps, returns all upstream HTTP responses (including `4xx`/`5xx`) as `{status_code, content_type, encoding, body}`, and encodes transport/policy errors as canonical `errcode` JSON. |
 
+### Structured Error Codes and Audit Classification (`errcode` → `error_kind`)
+
+`internal/errcode` defines the stable error code set (`errcode.All()`), and `internal/mcp/audit_error.go` classifies failures strictly via typed `errcode.Code` values and explicit sentinel errors into the 10 low-cardinality `error_kind` audit buckets (never regex/substring matching on `err.Error()` or stderr), keeping `error_summary` strictly static (`errcode:<code>`) so raw stderr, tokens, or diffs never leak:
+
+| `errcode.Code` | Mapped `error_kind` | Producer Boundary |
+| --- | --- | --- |
+| `invalid_params` | `invalid_input` | Missing/invalid arguments, refs, branches, or paths across `forge_workflow`, `git_workflow`, `review_code`, `run_bash`, and `sideload` tools |
+| `policy_blocked` | `policy_blocked` | `forge_workflow` PR/checkpoint/release gates; `git_workflow` commit policy, branch isolation, and banned operations (`rebase`, `push --force`, `reset --hard`, `.git` paths); `run_bash` forbidden CLI guards; cross-repo remote or host mismatch blocks |
+| `upstream_error` | `upstream_error` | Non-zero exit or malformed/truncated JSON from `gh`/`tea` CLI; upstream `git ls-remote` failures; `sideload.mcp_servers` remote tool calls returning `isError=true` |
+| `upstream_unreachable` | `upstream_error` | Unreachable or connection-refused sideload remote MCP or custom HTTP API targets |
+| `repo_busy` / `queue_full` / `server_shutting_down` | `conflict_busy` | Per-repository write-lock / active-task conflicts, full sync/background task queues, or graceful server shutdown |
+| `exec_timeout` / `upstream_timeout` | `timeout` | Local controlled CLI/command/lock-wait timeouts or sideload upstream call timeouts |
+| `isolation_unavailable` / `redirect_blocked` | `policy_blocked` | Required Landlock or DevContainer isolation runtime unavailable (fail-closed) or outbound redirect/origin policy blocks |
+| `exec_failed` | `internal_error` | Local subprocess startup or control-plane execution errors |
+
 ### Breaking Changes Migration Mapping (`v0.4.5` → `v0.5.0`)
 
 | Removed Tool | Replacement Tool & Parameters |

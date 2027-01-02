@@ -1,13 +1,12 @@
 package task
 
 import (
-	"errors"
-	"fmt"
 	"os"
 	"strings"
 	"sync"
 	"syscall"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
@@ -22,12 +21,12 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
-		return nil, nil, nil, errors.New("task manager is shutting down")
+		return nil, nil, nil, errcode.New(errcode.ServerShuttingDown, "task manager is shutting down")
 	}
 	if trimmedRoot != "" {
 		if m.activeLifecycle[trimmedRoot] > 0 || m.activeSync[trimmedRoot] > 0 || m.activeScopedDispatch[trimmedRoot] > 0 || m.pendingBGRoots[trimmedRoot] > 0 || m.activeGitWrite[trimmedRoot] != "" || m.activeSyncGitWrite[trimmedRoot] > 0 {
 			m.mu.Unlock()
-			return nil, nil, nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous, background, or lifecycle tasks are running", act, project)
+			return nil, nil, nil, errcode.Newf(errcode.RepoBusy, "cannot %s devcontainer for %q while synchronous, background, or lifecycle tasks are running", act, project)
 		}
 		for _, t := range m.tasks {
 			t.mu.Lock()
@@ -35,7 +34,7 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 			t.mu.Unlock()
 			if busy {
 				m.mu.Unlock()
-				return nil, nil, nil, fmt.Errorf("cannot %s devcontainer for %q while synchronous, background, or lifecycle tasks are running", act, project)
+				return nil, nil, nil, errcode.Newf(errcode.RepoBusy, "cannot %s devcontainer for %q while synchronous, background, or lifecycle tasks are running", act, project)
 			}
 		}
 	}
@@ -49,7 +48,7 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 	}
 	if m.limits.MaxBGTasks > 0 && active+m.pendingBG >= m.limits.MaxBGTasks {
 		m.mu.Unlock()
-		return nil, nil, nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
+		return nil, nil, nil, errcode.Newf(errcode.QueueFull, "maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
 	}
 	m.pendingBG++
 	if trimmedRoot != "" {
@@ -114,7 +113,7 @@ func (m *Manager) reserveDevContainerLifecycleBGSlot(repoRoot, project, act stri
 			abortUnregisteredBGTask(bt)
 			releaseLifecycle()
 			finishPendingWG()
-			return errors.New("task manager is shutting down")
+			return errcode.New(errcode.ServerShuttingDown, "task manager is shutting down")
 		}
 		bt.trackedInBGWG = true
 		m.bgWG.Add(1)

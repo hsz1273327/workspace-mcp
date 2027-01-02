@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -131,7 +132,7 @@ func buildProjectGitScopePolicy(expectedHost string, creds *ControlCredentials) 
 func validateGitRemoteURLMatchesProject(rawURL, project, expectedHost, expectedSlug string, policy cloneHostPolicy) error {
 	urlHost, urlOwner, urlRepo, _, err := parseCanonicalCloneURLWithPolicy(rawURL, policy)
 	if err != nil {
-		return fmt.Errorf("blocked unparseable, insecure, or cross-project git remote URL %q for project %q", rawURL, project)
+		return errcode.Newf(errcode.PolicyBlocked, "blocked unparseable, insecure, or cross-project git remote URL %q for project %q", rawURL, project)
 	}
 	urlSlug := strings.ToLower(urlOwner + "/" + urlRepo)
 	//Why: parseCanonicalCloneURLWithPolicy strips ports from urlHost; when expectedHost
@@ -143,7 +144,7 @@ func validateGitRemoteURLMatchesProject(rawURL, project, expectedHost, expectedS
 		}
 	}
 	if !hostMatched || urlSlug != expectedSlug {
-		return fmt.Errorf("blocked cross-repository git remote URL %q for project %q: run inside the target repository work_dir instead", rawURL, project)
+		return errcode.Newf(errcode.PolicyBlocked, "blocked cross-repository git remote URL %q for project %q: run inside the target repository work_dir instead", rawURL, project)
 	}
 	return nil
 }
@@ -157,11 +158,11 @@ func validateGitRemoteURLMatchesProject(rawURL, project, expectedHost, expectedS
 // to reach another repository with control-plane credentials.
 func validateRepoRemotesMatchProject(workDir, project string, creds *ControlCredentials) error {
 	if strings.TrimSpace(workDir) == "" {
-		return fmt.Errorf("blocked control-plane operation: empty working directory for project %q", project)
+		return errcode.Newf(errcode.PolicyBlocked, "blocked control-plane operation: empty working directory for project %q", project)
 	}
 	expectedHost, owner, repo, splitErr := splitHostOwnerRepo(project)
 	if splitErr != nil {
-		return fmt.Errorf("blocked control-plane operation: invalid canonical project %q: %w", project, splitErr)
+		return wrapErrCode(errcode.PolicyBlocked, "blocked control-plane operation: invalid canonical project", fmt.Errorf("blocked control-plane operation: invalid canonical project %q: %w", project, splitErr))
 	}
 	expectedHost = strings.ToLower(expectedHost)
 	expectedSlug := strings.ToLower(owner + "/" + repo)
@@ -169,7 +170,7 @@ func validateRepoRemotesMatchProject(workDir, project string, creds *ControlCred
 
 	entries, err := security.ExtractRepoRemoteURLs(workDir)
 	if err != nil {
-		return fmt.Errorf("blocked control-plane operation: failed to inspect repository remotes for %q: %w", project, err)
+		return wrapErrCode(errcode.PolicyBlocked, "blocked control-plane operation: failed to inspect repository remotes", fmt.Errorf("blocked control-plane operation: failed to inspect repository remotes for %q: %w", project, err))
 	}
 	for _, entry := range entries {
 		if err := validateGitRemoteURLMatchesProject(entry.Value, project, expectedHost, expectedSlug, policy); err != nil {

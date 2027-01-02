@@ -24,4 +24,18 @@ func TestErrorAndCodeOf(t *testing.T) {
 	if got := Newf(InvalidParams, "bad field %s", "url").Error(); got != "invalid_params: bad field url" {
 		t.Fatalf("unexpected Error(): %q", got)
 	}
+
+	all := make(map[Code]bool, len(All()))
+	for _, c := range All() {
+		all[c] = true
+	}
+	for _, want := range []Code{PolicyBlocked, UpstreamError, RepoBusy, ExecTimeout, IsolationUnavailable} {
+		if !all[want] {
+			t.Fatalf("All() missing expected code %q", want)
+		}
+		got, ok := CodeOf(New(want, "static message"))
+		if !ok || got != want {
+			t.Fatalf("CodeOf(%q) = (%q, %v), want (%q, true)", want, got, ok, want)
+		}
+	}
 }

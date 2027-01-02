@@ -17,6 +17,7 @@ import (
 	"github.com/go-git/go-git/v5/plumbing"
 	"github.com/go-git/go-git/v5/plumbing/object"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -134,10 +135,10 @@ func execGitLsRemoteBounded(ctx context.Context, resolvedDir string, finalArgs, 
 	cmd.Stderr = stderrBuf
 	waitErr := procutil.RunWithContext(lsCtx, cmd)
 	if baseCtx.Err() != nil {
-		return nil, baseCtx.Err()
+		return nil, wrapErrCode(errcode.ExecFailed, "git ls-remote canceled", baseCtx.Err())
 	}
 	if stdoutBuf.reachedLimit {
-		return nil, fmt.Errorf("git ls-remote origin output exceeded %d byte cap", maxReleaseLsRemoteBytes)
+		return nil, errcode.Newf(errcode.UpstreamError, "git ls-remote origin output exceeded %d byte cap", maxReleaseLsRemoteBytes)
 	}
 	if waitErr != nil {
 		errBytes := bytes.TrimSpace(stderrBuf.buf.Bytes())
@@ -145,9 +146,9 @@ func execGitLsRemoteBounded(ctx context.Context, resolvedDir string, finalArgs, 
 			errBytes = creds.RedactSecrets(errBytes)
 		}
 		if len(errBytes) > 0 {
-			return nil, fmt.Errorf("git ls-remote origin failed: %s", string(errBytes))
+			return nil, wrapErrCode(errcode.UpstreamError, "git ls-remote origin failed", fmt.Errorf("git ls-remote origin failed: %s", string(errBytes)))
 		}
-		return nil, fmt.Errorf("git ls-remote origin failed: %w", waitErr)
+		return nil, wrapErrCode(errcode.UpstreamError, "git ls-remote origin failed", fmt.Errorf("git ls-remote origin failed: %w", waitErr))
 	}
 	return parseGitLsRemoteOutput(stdoutBuf.buf.String()), nil
 }
@@ -191,7 +192,8 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 			}
 			if len(leftover) > 0 {
 				sort.Strings(leftover)
-				return ValidatedReleaseTarget{}, fmt.Errorf(
+				return ValidatedReleaseTarget{}, errcode.Newf(
+					errcode.PolicyBlocked,
 					"git release policy gate blocked release/tag for ref %q: retired design docs still present (%s); archive and remove docs/design/*.md during review/ closure before tagging or releasing",
 					displayRef,
 					strings.Join(leftover, ", "),
@@ -229,7 +231,7 @@ func evaluateGitReleasePolicyWithEnv(ctx context.Context, repoRoot, resolvedDir,
 // commit tree rather than a subtree or ambiguous expression.
 func validateReleaseRefSyntax(ref, label string) error {
 	if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, " \t\r\n\x00:~^@{") || strings.Contains(ref, "..") {
-		return fmt.Errorf("git release policy gate: invalid %s %q (must be a plain branch, tag, or commit SHA)", label, ref)
+		return errcode.Newf(errcode.InvalidParams, "git release policy gate: invalid %s %q (must be a plain branch, tag, or commit SHA)", label, ref)
 	}
 	return nil
 }
@@ -285,13 +287,14 @@ func resolveReleaseCommitOID(ctx context.Context, repoRoot, resolvedDir string, 
 	}
 	if !found {
 		if trimmedTag != "" && strings.TrimSpace(targetRef) == "" {
-			return "", "", fmt.Errorf(
+			return "", "", errcode.Newf(
+				errcode.PolicyBlocked,
 				"git release policy gate blocked release for tag %q: local tag %q could not be resolved to a commit (create or fetch the tag locally, or specify an explicit target ref)",
 				trimmedTag,
 				ref,
 			)
 		}
-		return "", "", fmt.Errorf("git release policy gate: ref %q could not be resolved to a local commit", ref)
+		return "", "", errcode.Newf(errcode.InvalidParams, "git release policy gate: ref %q could not be resolved to a local commit", ref)
 	}
 
 	if trimmedTag != "" && strings.TrimSpace(targetRef) != "" {
@@ -301,7 +304,8 @@ func resolveReleaseCommitOID(ctx context.Context, repoRoot, resolvedDir string, 
 			return "", "", fmt.Errorf("git release policy gate: check existing local tag %q: %w", tagRef, tagErr)
 		}
 		if tagFound && tagOID != oid {
-			return "", "", fmt.Errorf(
+			return "", "", errcode.Newf(
+				errcode.PolicyBlocked,
 				"git release policy gate blocked release for tag %q: existing local tag %q (%s) conflicts with target %q (%s)",
 				trimmedTag,
 				tagRef,
@@ -376,7 +380,8 @@ func resolveRemoteTargetSpec(ctx context.Context, repoRoot, resolvedDir string, 
 	case strings.HasPrefix(symbolic, "refs/tags/"):
 		return symbolic, []string{symbolic, symbolic + "^{}"}, false, nil
 	default:
-		return "", nil, false, fmt.Errorf(
+		return "", nil, false, errcode.Newf(
+			errcode.PolicyBlocked,
 			"git release policy gate blocked release for tag %q: target ref %q resolves to unsupported namespace %q",
 			tag,
 			targetRef,
@@ -396,7 +401,8 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 	// clone has no origin remote; skipping remote verification would fail open and allow
 	// releasing against an already-existing dirty remote tag.
 	if !hasOrigin {
-		return fmt.Errorf(
+		return errcode.Newf(
+			errcode.PolicyBlocked,
 			"git release policy gate blocked release for tag %q: origin remote is not configured, cannot verify remote tag/branch alignment before forge release",
 			trimmedTag,
 		)
@@ -430,7 +436,8 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 	}
 	if remoteTagOID != "" {
 		if remoteTagOID != localCommitOID {
-			return fmt.Errorf(
+			return errcode.Newf(
+				errcode.PolicyBlocked,
 				"git release policy gate blocked release for tag %q: remote tag %q on origin (%s) differs from local validated commit (%s); fetch and reconcile before releasing",
 				trimmedTag,
 				tagRef,
@@ -444,7 +451,8 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 			return nil
 		}
 	} else if trimmedTarget == "" {
-		return fmt.Errorf(
+		return errcode.Newf(
+			errcode.PolicyBlocked,
 			"git release policy gate blocked release for tag %q: tag %q is not pushed to origin and no explicit target ref was provided; push the tag to origin or specify an explicit target ref",
 			trimmedTag,
 			tagRef,
@@ -456,7 +464,8 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 				return nil
 			}
 		}
-		return fmt.Errorf(
+		return errcode.Newf(
+			errcode.PolicyBlocked,
 			"git release policy gate blocked release for tag %q: target commit %q (%s) does not match any branch or tag on origin; push the target branch or tag before releasing",
 			trimmedTag,
 			trimmedTarget,
@@ -473,14 +482,16 @@ func verifyRemoteReleaseAlignment(ctx context.Context, repoRoot, resolvedDir str
 	//Why: Require the remote target ref to exist on origin (not merely "if present, match");
 	// an absent remote branch or tag would fail open on unpushed or mistyped release targets.
 	if remoteTargetOID == "" {
-		return fmt.Errorf(
+		return errcode.Newf(
+			errcode.PolicyBlocked,
 			"git release policy gate blocked release for tag %q: remote target ref %q does not exist on origin; push the target ref before releasing",
 			trimmedTag,
 			remoteTargetRef,
 		)
 	}
 	if remoteTargetOID != localCommitOID {
-		return fmt.Errorf(
+		return errcode.Newf(
+			errcode.PolicyBlocked,
 			"git release policy gate blocked release for tag %q: remote target ref %q on origin (%s) differs from local validated commit (%s); push or fetch before releasing",
 			trimmedTag,
 			remoteTargetRef,
@@ -617,13 +628,13 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 			}
 		}
 		if len(missing) > 0 {
-			return fmt.Errorf("git release policy gate blocked release/tag for ref %q: orphan bilingual documentation found: %s", displayRef, strings.Join(missing, "; "))
+			return errcode.Newf(errcode.PolicyBlocked, "git release policy gate blocked release/tag for ref %q: orphan bilingual documentation found: %s", displayRef, strings.Join(missing, "; "))
 		}
 	}
 
 	if eff.checkBilingualLinks {
 		if len(bilingualDocs) > maxReleaseBilingualDocs {
-			return fmt.Errorf("git release policy gate blocked release/tag for ref %q: bilingual markdown document count (%d) exceeds cap (%d)", displayRef, len(bilingualDocs), maxReleaseBilingualDocs)
+			return errcode.Newf(errcode.PolicyBlocked, "git release policy gate blocked release/tag for ref %q: bilingual markdown document count (%d) exceeds cap (%d)", displayRef, len(bilingualDocs), maxReleaseBilingualDocs)
 		}
 		repo, err := openGoGitRepo(repoRoot)
 		if err != nil {
@@ -667,10 +678,10 @@ func checkReleaseBilingualDocs(ctx context.Context, repoRoot, resolvedDir string
 			}
 		}
 		if len(broken) > 0 {
-			return fmt.Errorf("git release policy gate blocked release/tag for ref %q: broken top-of-file relative markdown links: %s", displayRef, strings.Join(broken, "; "))
+			return errcode.Newf(errcode.PolicyBlocked, "git release policy gate blocked release/tag for ref %q: broken top-of-file relative markdown links: %s", displayRef, strings.Join(broken, "; "))
 		}
 		if len(missingSwitchers) > 0 {
-			return fmt.Errorf("git release policy gate blocked release/tag for ref %q: paired bilingual docs missing top-of-file language switcher: %s", displayRef, strings.Join(missingSwitchers, "; "))
+			return errcode.Newf(errcode.PolicyBlocked, "git release policy gate blocked release/tag for ref %q: paired bilingual docs missing top-of-file language switcher: %s", displayRef, strings.Join(missingSwitchers, "; "))
 		}
 	}
 	return nil

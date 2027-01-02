@@ -1,10 +1,10 @@
 package task
 
 import (
-	"fmt"
 	"path"
 	"strings"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"mvdan.cc/sh/v3/syntax"
 )
 
@@ -15,29 +15,29 @@ const maxShellGuardDepth = 8
 func formatForbiddenShellCLIError(toolName, forbidden string) error {
 	switch forbidden {
 	case "command-substitution":
-		return fmt.Errorf("dynamic command name via command substitution ($(...) or backticks) is not allowed in %s; invoke the target command directly (or use forge_workflow for gh/tea)", toolName)
+		return errcode.Newf(errcode.PolicyBlocked, "dynamic command name via command substitution ($(...) or backticks) is not allowed in %s; invoke the target command directly (or use forge_workflow for gh/tea)", toolName)
 	case "parse-error":
-		return fmt.Errorf("failed to parse shell script in %s (invalid or unsupported bash syntax); refusing to run unparseable command", toolName)
+		return errcode.Newf(errcode.InvalidParams, "failed to parse shell script in %s (invalid or unsupported bash syntax); refusing to run unparseable command", toolName)
 	case "pipe-to-shell":
-		return fmt.Errorf("piping input into a shell interpreter (sh/bash/zsh/...) is not allowed in %s; invoke commands directly or use forge_workflow for gh/tea", toolName)
+		return errcode.Newf(errcode.PolicyBlocked, "piping input into a shell interpreter (sh/bash/zsh/...) is not allowed in %s; invoke commands directly or use forge_workflow for gh/tea", toolName)
 	case "nested-shell":
-		return fmt.Errorf("nested shell execution (eval, sh/bash -c, or env -S) is not allowed in %s; run the command directly in the script instead (or use forge_workflow for gh/tea)", toolName)
+		return errcode.Newf(errcode.PolicyBlocked, "nested shell execution (eval, sh/bash -c, or env -S) is not allowed in %s; run the command directly in the script instead (or use forge_workflow for gh/tea)", toolName)
 	case "shell-stdin":
-		return fmt.Errorf("reading shell commands from stdin or dynamic script paths (bare sh/bash, -s, heredoc, or /dev/fd/*) is not allowed in %s; pass a literal script file path or invoke commands directly", toolName)
+		return errcode.Newf(errcode.PolicyBlocked, "reading shell commands from stdin or dynamic script paths (bare sh/bash, -s, heredoc, or /dev/fd/*) is not allowed in %s; pass a literal script file path or invoke commands directly", toolName)
 	case "brace-expansion":
-		return fmt.Errorf("brace expansion in command or shell-option position is not allowed in %s; write explicit commands instead", toolName)
+		return errcode.Newf(errcode.PolicyBlocked, "brace expansion in command or shell-option position is not allowed in %s; write explicit commands instead", toolName)
 	case "wrapper-unknown-flag":
-		return fmt.Errorf("unrecognized wrapper option flag is not allowed in %s; use standard flags or invoke the target command directly", toolName)
+		return errcode.Newf(errcode.PolicyBlocked, "unrecognized wrapper option flag is not allowed in %s; use standard flags or invoke the target command directly", toolName)
 	case "source-dynamic":
-		return fmt.Errorf("dynamic path in source/. is not allowed in %s; pass a literal script file path", toolName)
+		return errcode.Newf(errcode.PolicyBlocked, "dynamic path in source/. is not allowed in %s; pass a literal script file path", toolName)
 	case "source-stdin":
-		return fmt.Errorf("sourcing from stdin or /dev/fd/* is not allowed in %s; pass a literal script file path", toolName)
+		return errcode.Newf(errcode.PolicyBlocked, "sourcing from stdin or /dev/fd/* is not allowed in %s; pass a literal script file path", toolName)
 	case "dynamic-eval":
-		return fmt.Errorf("dynamic script path or operand is not allowed in %s; pass a literal path or invoke commands directly", toolName)
+		return errcode.Newf(errcode.PolicyBlocked, "dynamic script path or operand is not allowed in %s; pass a literal path or invoke commands directly", toolName)
 	case "nesting-depth":
-		return fmt.Errorf("excessive command/process substitution nesting depth is not allowed in %s; simplify the script", toolName)
+		return errcode.Newf(errcode.PolicyBlocked, "excessive command/process substitution nesting depth is not allowed in %s; simplify the script", toolName)
 	default:
-		return fmt.Errorf("direct invocation of %q is not allowed in %s; use forge_workflow instead so control-plane credentials are used outside DevContainer", forbidden, toolName)
+		return errcode.Newf(errcode.PolicyBlocked, "direct invocation of %q is not allowed in %s; use forge_workflow instead so control-plane credentials are used outside DevContainer", forbidden, toolName)
 	}
 }
 

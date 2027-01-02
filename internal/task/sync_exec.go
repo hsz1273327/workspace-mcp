@@ -12,6 +12,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/notify"
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
@@ -32,7 +33,7 @@ func waitForCommandContext(ctx context.Context, cmd *exec.Cmd, onCancel func()) 
 // via RunControlCLI.
 func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, timeout time.Duration) (*SyncResult, error) {
 	if strings.TrimSpace(script) == "" {
-		return nil, errors.New("script cannot be empty")
+		return nil, errcode.New(errcode.InvalidParams, "script cannot be empty")
 	}
 	if forbidden, ok := detectForbiddenShellCLI(script); ok {
 		return nil, formatForbiddenShellCLIError("run_bash", forbidden)
@@ -42,7 +43,7 @@ func (m *Manager) RunBash(ctx context.Context, project, workDir, script string, 
 
 func (m *Manager) runBashFromBridge(ctx context.Context, project, workDir, script string, timeout time.Duration, exemptBGTaskID string) (*SyncResult, error) {
 	if strings.TrimSpace(script) == "" {
-		return nil, errors.New("script cannot be empty")
+		return nil, errcode.New(errcode.InvalidParams, "script cannot be empty")
 	}
 	if forbidden, ok := detectForbiddenShellCLI(script); ok {
 		return nil, formatForbiddenShellCLIError("run_bash", forbidden)
@@ -55,7 +56,7 @@ func (m *Manager) runBashFromBridge(ctx context.Context, project, workDir, scrip
 // when a project's DevContainer lacks python3 or fails to start.
 func (m *Manager) RunPython(ctx context.Context, project, workDir, script string, timeout time.Duration) (*SyncResult, error) {
 	if strings.TrimSpace(script) == "" {
-		return nil, errors.New("script cannot be empty")
+		return nil, errcode.New(errcode.InvalidParams, "script cannot be empty")
 	}
 	return m.runSync(ctx, project, workDir, "python3", []string{"-c", script}, timeout, true)
 }
@@ -71,7 +72,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 	switch trimmedCLI {
 	case "git", "gh", "tea":
 	default:
-		return nil, fmt.Errorf("unsupported internal control-plane CLI %q", cli)
+		return nil, errcode.Newf(errcode.InvalidParams, "unsupported internal control-plane CLI %q", cli)
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(project))
 
@@ -117,7 +118,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 		}
 	} else {
 		if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
-			return nil, err
+			return nil, wrapErrCode(errcode.PolicyBlocked, "repository git config blocked by policy", err)
 		}
 		effectiveArgs := append([]string(nil), args...)
 		creds = m.controlCredentials()
@@ -134,13 +135,13 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 				expectedGHHost = "github.com"
 			}
 			if !forgeHostMatches(targetHost, expectedGHHost) {
-				return nil, fmt.Errorf("blocked gh operation for project %q: configured GitHub host is %q, not %q", project, expectedGHHost, targetHost)
+				return nil, errcode.Newf(errcode.PolicyBlocked, "blocked gh operation for project %q: configured GitHub host is %q, not %q", project, expectedGHHost, targetHost)
 			}
 		}
 		if trimmedCLI == "tea" && cmdCreds != nil && cmdCreds.teaConfigured && targetHost != "" {
 			loginName, ok := cmdCreds.GiteaLoginNameForHost(targetHost)
 			if !ok {
-				return nil, fmt.Errorf("blocked tea operation for project %q: no configured Gitea login matches host %q", project, targetHost)
+				return nil, errcode.Newf(errcode.PolicyBlocked, "blocked tea operation for project %q: no configured Gitea login matches host %q", project, targetHost)
 			}
 			//Why: Explicitly pin --login to the project host's matching Gitea login so tea never
 			// falls back to an unrelated default login on another Gitea server. In tea v0.16.x,
@@ -184,7 +185,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 			m.NotifyMissingTool(toolName, resolvedDir, missing, missingErr)
 			return nil, missingErr
 		}
-		return nil, fmt.Errorf("start control-plane CLI %q: %w", trimmedCLI, err)
+		return nil, wrapErrCode(errcode.ExecFailed, "start control-plane CLI failed", fmt.Errorf("start control-plane CLI %q: %w", trimmedCLI, err))
 	}
 
 	waitErr, timedOut := waitForCommandContext(execCtx, cmd, func() {
@@ -248,7 +249,7 @@ func (m *Manager) execControlCLI(ctx context.Context, project, resolvedDir, cli 
 func (m *Manager) resolveCanonicalProject(project, workDir, resolvedDir string) (string, error) {
 	derived := m.guard.ProjectID(resolvedDir)
 	if derived == "" {
-		return "", fmt.Errorf("work_dir %q must be inside a <host>/<owner>/<repo> repository", workDir)
+		return "", errcode.Newf(errcode.InvalidParams, "work_dir %q must be inside a <host>/<owner>/<repo> repository", workDir)
 	}
 	trimmed := strings.TrimSpace(project)
 	if trimmed == "" {
@@ -256,7 +257,7 @@ func (m *Manager) resolveCanonicalProject(project, workDir, resolvedDir string) 
 	}
 	normalized := strings.Trim(filepath.ToSlash(trimmed), "/")
 	if normalized != derived {
-		return "", fmt.Errorf("project %q does not match canonical repository %q derived from work_dir %q", project, derived, workDir)
+		return "", errcode.Newf(errcode.InvalidParams, "project %q does not match canonical repository %q derived from work_dir %q", project, derived, workDir)
 	}
 	return derived, nil
 }
@@ -319,7 +320,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 			return nil, err
 		}
 		if requireDevContainer && executor.Mode() != runtime.ModeDevContainer {
-			return nil, fmt.Errorf("devcontainer bridge fail-closed for %q: resolved executor mode is %s (expected devcontainer)", project, executor.Mode())
+			return nil, errcode.Newf(errcode.IsolationUnavailable, "devcontainer bridge fail-closed for %q: resolved executor mode is %s (expected devcontainer)", project, executor.Mode())
 		}
 	}
 	slog.Debug("executing sync command",
@@ -349,6 +350,9 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 			Args:     args,
 			Env:      filteredEnv,
 		})
+		if err != nil {
+			err = wrapErrCode(errcode.IsolationUnavailable, "sandbox isolation unavailable", err)
+		}
 	} else {
 		cmd, err = m.prepareDevContainerCommand(execCtx, executor, repoRoot, 1, 0, exemptBGTaskID, runtime.CommandSpec{
 			ProjectName: project,
@@ -384,6 +388,9 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 	//Why: DevContainerExecutor.PrepareCommand returns a context-less exec.Command to avoid
 	// watchCtx + WaitDelay bypass; fail closed before Start() if execCtx was already canceled.
 	if err := execCtx.Err(); err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, wrapErrCode(errcode.ExecTimeout, "command timed out before start", err)
+		}
 		return nil, err
 	}
 	start := time.Now()
@@ -394,7 +401,7 @@ func (m *Manager) runSyncWithOptions(ctx context.Context, project, workDir, comm
 			m.NotifyMissingTool("sync", resolvedDir, missing, missingErr)
 			return nil, missingErr
 		}
-		return nil, fmt.Errorf("start command: %w", err)
+		return nil, wrapErrCode(errcode.ExecFailed, "start command failed", fmt.Errorf("start command: %w", err))
 	}
 
 	cleanedUp := false

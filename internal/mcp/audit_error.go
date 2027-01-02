@@ -114,9 +114,9 @@ func classifyErrCode(code errcode.Code) (string, string, bool) {
 		return auditErrorTimeout, "errcode:" + string(code), true
 	case errcode.RepoBusy, errcode.QueueFull, errcode.PublishConflict, errcode.ServerShuttingDown, errcode.TaskKilled:
 		return auditErrorConflictBusy, "errcode:" + string(code), true
-	case errcode.RedirectBlocked, errcode.IsolationUnavailable:
+	case errcode.RedirectBlocked, errcode.IsolationUnavailable, errcode.PolicyBlocked:
 		return auditErrorPolicyBlocked, "errcode:" + string(code), true
-	case errcode.UpstreamUnreachable, errcode.ResponseTooLarge, errcode.UnsupportedContentEncoding, errcode.UpstreamDecompressionFailed:
+	case errcode.UpstreamUnreachable, errcode.UpstreamError, errcode.ResponseTooLarge, errcode.UnsupportedContentEncoding, errcode.UpstreamDecompressionFailed:
 		return auditErrorUpstream, "errcode:" + string(code), true
 	case errcode.ExecFailed, errcode.MissingSecretEnv:
 		//Why: missing_secret_env is a server-side credential/env configuration failure,

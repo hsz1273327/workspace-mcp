@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 )
 
 func normalizeWorkflowListState(raw string) (string, error) {
@@ -18,13 +20,13 @@ func normalizeWorkflowListState(raw string) (string, error) {
 	case "open", "closed", "all":
 		return s, nil
 	default:
-		return "", fmt.Errorf("invalid state %q (must be open, closed, or all)", raw)
+		return "", errcode.Newf(errcode.InvalidParams, "invalid state %q (must be open, closed, or all)", raw)
 	}
 }
 
 func normalizeWorkflowListLimit(limit int) (int, error) {
 	if limit < 0 {
-		return 0, fmt.Errorf("invalid limit %d (must be non-negative)", limit)
+		return 0, errcode.Newf(errcode.InvalidParams, "invalid limit %d (must be non-negative)", limit)
 	}
 	if limit == 0 {
 		return defaultWorkflowListLimit, nil
@@ -80,15 +82,15 @@ func (m *Manager) workflowListMilestones(ctx context.Context, project, resolvedD
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s list_milestones failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, "list_milestones", res)
 	}
 
 	items, err := parseForgeMilestonesJSON(res.Output)
 	if err != nil {
 		if res.Truncated && res.LogID != "" {
-			return nil, fmt.Errorf("parse %s list_milestones output (output truncated; log_id=%s): %w", cli, res.LogID, err)
+			return nil, wrapErrCode(errcode.UpstreamError, "invalid forge list_milestones JSON", fmt.Errorf("parse %s list_milestones output (output truncated; log_id=%s): %w", cli, res.LogID, err))
 		}
-		return nil, fmt.Errorf("parse %s list_milestones output: %w", cli, err)
+		return nil, wrapErrCode(errcode.UpstreamError, "invalid forge list_milestones JSON", fmt.Errorf("parse %s list_milestones output: %w", cli, err))
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:     "list_milestones",
@@ -163,7 +165,7 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 		if len(cleanLabels) > 0 {
 			for _, lbl := range cleanLabels {
 				if strings.Contains(lbl, ",") {
-					return nil, fmt.Errorf("list_issues label %q cannot contain ',' on Gitea", lbl)
+					return nil, errcode.Newf(errcode.InvalidParams, "list_issues label %q cannot contain ',' on Gitea", lbl)
 				}
 			}
 			args = append(args, "--labels", strings.Join(cleanLabels, ","))
@@ -175,15 +177,15 @@ func (m *Manager) workflowListIssues(ctx context.Context, project, resolvedDir, 
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s list_issues failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, "list_issues", res)
 	}
 
 	items, err := parseForgeIssuesJSON(res.Output)
 	if err != nil {
 		if res.Truncated && res.LogID != "" {
-			return nil, fmt.Errorf("parse %s list_issues output (output truncated; log_id=%s): %w", cli, res.LogID, err)
+			return nil, wrapErrCode(errcode.UpstreamError, "invalid forge list_issues JSON", fmt.Errorf("parse %s list_issues output (output truncated; log_id=%s): %w", cli, res.LogID, err))
 		}
-		return nil, fmt.Errorf("parse %s list_issues output: %w", cli, err)
+		return nil, wrapErrCode(errcode.UpstreamError, "invalid forge list_issues JSON", fmt.Errorf("parse %s list_issues output: %w", cli, err))
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:   "list_issues",

@@ -1,11 +1,11 @@
 package task
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"strings"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
 
@@ -13,41 +13,41 @@ import (
 // honoring an optional repo-local template under <template_dir>/issue.md (read via os.OpenRoot).
 func RenderIssueBody(repoRoot, templateDir string, req ForgeWorkflowRequest) (string, error) {
 	if strings.TrimSpace(req.Title) == "" {
-		return "", errors.New("create_issue requires non-empty title")
+		return "", errcode.New(errcode.InvalidParams, "create_issue requires non-empty title")
 	}
 	if strings.TrimSpace(req.Background) == "" {
-		return "", errors.New("create_issue requires non-empty background")
+		return "", errcode.New(errcode.InvalidParams, "create_issue requires non-empty background")
 	}
 	if strings.TrimSpace(req.Scope) == "" {
-		return "", errors.New("create_issue requires non-empty scope")
+		return "", errcode.New(errcode.InvalidParams, "create_issue requires non-empty scope")
 	}
 	//Why: Reject checkpoint-like lines, checkpoint section headings, or checkpoint markers
 	// inside free-form narrative fields so callers cannot forge pre-checked items via create_issue.
 	if hasCheckpointInjection(req.Background) {
-		return "", errors.New("create_issue background cannot contain checkpoint lines, checkpoint headings, or checkpoint markers")
+		return "", errcode.New(errcode.PolicyBlocked, "create_issue background cannot contain checkpoint lines, checkpoint headings, or checkpoint markers")
 	}
 	if hasCheckpointInjection(req.Scope) {
-		return "", errors.New("create_issue scope cannot contain checkpoint lines, checkpoint headings, or checkpoint markers")
+		return "", errcode.New(errcode.PolicyBlocked, "create_issue scope cannot contain checkpoint lines, checkpoint headings, or checkpoint markers")
 	}
 	if hasCheckpointInjection(req.Invariants) {
-		return "", errors.New("create_issue invariants cannot contain checkpoint lines, checkpoint headings, or checkpoint markers")
+		return "", errcode.New(errcode.PolicyBlocked, "create_issue invariants cannot contain checkpoint lines, checkpoint headings, or checkpoint markers")
 	}
 	if len(req.Checkpoints) == 0 {
-		return "", errors.New("create_issue requires at least one structured checkpoint")
+		return "", errcode.New(errcode.InvalidParams, "create_issue requires at least one structured checkpoint")
 	}
 
 	var cpLines []string
 	for i, cp := range req.Checkpoints {
 		kind := strings.ToLower(strings.TrimSpace(cp.Kind))
 		if _, ok := validCheckpointKinds[kind]; !ok {
-			return "", fmt.Errorf("checkpoint %d has invalid kind %q (must be research, dev, test, docs, review, or signoff)", i+1, cp.Kind)
+			return "", errcode.Newf(errcode.InvalidParams, "checkpoint %d has invalid kind %q (must be research, dev, test, docs, review, or signoff)", i+1, cp.Kind)
 		}
 		text := strings.TrimSpace(cp.Text)
 		if text == "" {
-			return "", fmt.Errorf("checkpoint %d text cannot be empty", i+1)
+			return "", errcode.Newf(errcode.InvalidParams, "checkpoint %d text cannot be empty", i+1)
 		}
 		if strings.ContainsAny(cp.Text, "\r\n\x00") {
-			return "", fmt.Errorf("checkpoint %d text must be a single line without CR/LF/NUL characters", i+1)
+			return "", errcode.Newf(errcode.InvalidParams, "checkpoint %d text must be a single line without CR/LF/NUL characters", i+1)
 		}
 		cpLines = append(cpLines, fmt.Sprintf("- [ ] [%s] %s", kind, text))
 	}
@@ -64,14 +64,14 @@ func RenderIssueBody(repoRoot, templateDir string, req ForgeWorkflowRequest) (st
 		for _, rawLine := range strings.Split(tpl, "\n") {
 			trimmed := strings.TrimSpace(rawLine)
 			if strings.Contains(trimmed, "workspace-mcp:checkpoints:") || checkpointLineRe.MatchString(trimmed) {
-				return "", errors.New("repo issue template cannot contain pre-defined checkpoint lines or checkpoint markers")
+				return "", errcode.New(errcode.PolicyBlocked, "repo issue template cannot contain pre-defined checkpoint lines or checkpoint markers")
 			}
 		}
 		hasPlaceholder := strings.Contains(tpl, "{{checkpoints}}")
 		if !hasPlaceholder {
 			for _, rawLine := range strings.Split(tpl, "\n") {
 				if isCheckpointSectionHeading(strings.TrimSpace(rawLine)) {
-					return "", errors.New("repo issue template defines a checkpoint heading without the {{checkpoints}} placeholder")
+					return "", errcode.New(errcode.PolicyBlocked, "repo issue template defines a checkpoint heading without the {{checkpoints}} placeholder")
 				}
 			}
 		}
@@ -103,17 +103,17 @@ func RenderIssueBody(repoRoot, templateDir string, req ForgeWorkflowRequest) (st
 	//Why: Post-render round-trip verification guarantees that the rendered issue body parses
 	// to the exact structured unchecked checkpoints with zero stray checkpoint lines.
 	if hasStrayCheckpointLines(rendered) {
-		return "", errors.New("rendered issue body contains stray checkpoint lines outside the bounded checkpoint section")
+		return "", errcode.New(errcode.PolicyBlocked, "rendered issue body contains stray checkpoint lines outside the bounded checkpoint section")
 	}
 	parsed := ParseIssueCheckpoints(rendered)
 	if len(parsed) != len(req.Checkpoints) {
-		return "", fmt.Errorf("rendered issue body checkpoint count mismatch: got %d, want %d", len(parsed), len(req.Checkpoints))
+		return "", errcode.Newf(errcode.PolicyBlocked, "rendered issue body checkpoint count mismatch: got %d, want %d", len(parsed), len(req.Checkpoints))
 	}
 	for i, cp := range req.Checkpoints {
 		if parsed[i].Checked || parsed[i].Evidence != "" ||
 			parsed[i].Kind != strings.ToLower(strings.TrimSpace(cp.Kind)) ||
 			parsed[i].Text != strings.TrimSpace(cp.Text) {
-			return "", fmt.Errorf("rendered issue body checkpoint #%d does not match structured input", i+1)
+			return "", errcode.Newf(errcode.PolicyBlocked, "rendered issue body checkpoint #%d does not match structured input", i+1)
 		}
 	}
 	return rendered, nil
@@ -170,16 +170,16 @@ func loadRepoIssueTemplate(repoRoot, templateDir string) string {
 // the fixed bilingual Release Notes Markdown template.
 func RenderBilingualReleaseNotes(tag, title string, zh, en *ReleaseNotesLang) (string, error) {
 	if !semverTagRe.MatchString(strings.TrimSpace(tag)) {
-		return "", fmt.Errorf("invalid release tag %q (expected semver tag like v0.5.0)", tag)
+		return "", errcode.Newf(errcode.InvalidParams, "invalid release tag %q (expected semver tag like v0.5.0)", tag)
 	}
 	if strings.TrimSpace(title) == "" {
-		return "", errors.New("create_release requires non-empty title")
+		return "", errcode.New(errcode.InvalidParams, "create_release requires non-empty title")
 	}
 	if zh == nil || !hasAnyReleaseItem(zh) {
-		return "", errors.New("create_release requires non-empty Chinese (zh) release notes")
+		return "", errcode.New(errcode.InvalidParams, "create_release requires non-empty Chinese (zh) release notes")
 	}
 	if en == nil || !hasAnyReleaseItem(en) {
-		return "", errors.New("create_release requires non-empty English (en) release notes")
+		return "", errcode.New(errcode.InvalidParams, "create_release requires non-empty English (en) release notes")
 	}
 
 	var b strings.Builder

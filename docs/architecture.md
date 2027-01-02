@@ -69,6 +69,21 @@
 | `<prefix>_<tool>`（`direct`）或 `<prefix>`（`action`） | 在 `sideload.mcp_servers[]` 中启用并于启动期发现（按规范键 `<prefix>_<action>` 受 `sideload_allowed_tools` / `denied_tools` 门控；非只读动作需经 `AuthorizeSideloadWrite` 校验） | 下游 schema（`direct`）或 `{action, arguments, target_action}`（`action`） | 透传下游 schema（`direct`）或内置 `describe` + 本地 `internal/schema` 校验自愈提示（`action`） | 通过 `internal/sideload/mcpbridge` 与 `server_mcp_bridge*.go` 代理 Streamable HTTP MCP 调用，执行双命名空间启动冲突校验、`compact_descriptions` 压缩、`httpx` SSRF/IP 锁定、全局 `execution.max_sync_tasks` + 每服务 `max_concurrent` 预算、fail-closed 写 RBAC、`action_key` 审计脱敏与优雅停机取消 |
 | `<custom_tool_name>` | 在 `sideload.custom_api_tools[]` 中声明且 `enabled` 不为 `false`（受 `sideload_allowed_tools` 门控；含非只读端点时整体按写工具经 `AuthorizeSideloadWrite` 校验） | 多端点时必填 `endpoint`（单端点可省略） | `endpoint`、`path_params`、`query`、`body` | 同步调用已配置的宿主机可达 HTTP API 端点：按启动期编译的 `path_schema`/`query_schema`/`body_schema` 校验入参，经 `httpx` 执行 SSRF/IP 锁定、密钥环境变量头注入、默认禁重定向与超时/体积上限保护，并以 `{status_code, content_type, encoding, body}` 返回全部上游 HTTP 响应（含 `4xx`/`5xx`），失败以规范 `errcode` JSON 返回 |
 
+### 结构化错误码与审计分类（`errcode` → `error_kind`）
+
+`internal/errcode` 定义稳定错误码集合（`errcode.All()`），`internal/mcp/audit_error.go` 仅基于结构化 `errcode.Code` 与显式类型哨兵将其映射为 10 类低基数审计枚举 `error_kind`（严禁对 `err.Error()` 或命令 stderr 做正则/子串分类），并保持 `error_summary` 为严格静态模板（`errcode:<code>`），杜绝原始 stderr、凭据或 diff 泄漏：
+
+| `errcode.Code` | 映射 `error_kind` | 适用生产者边界 |
+| --- | --- | --- |
+| `invalid_params` | `invalid_input` | `forge_workflow`、`git_workflow`、`review_code`、`run_bash`、`sideload` 等工具的参数缺失、非法值或非法分支/引用/路径校验失败 |
+| `policy_blocked` | `policy_blocked` | `forge_workflow` PR/检查点/发布门禁；`git_workflow` commit 策略/分支隔离/禁令（`rebase`、`push --force`、`reset --hard`、`.git` 路径）；`run_bash` 禁用 CLI 守卫；跨仓库远端或 Host 校验拒绝 |
+| `upstream_error` | `upstream_error` | 上游 `gh`/`tea` CLI 非零退出或非法/截断 JSON；`git ls-remote` 上游失败；`sideload.mcp_servers` 远端工具返回 `isError=true` |
+| `upstream_unreachable` | `upstream_error` | 侧载远端 MCP 或自定义 HTTP API 网络不可达或连接失败 |
+| `repo_busy` / `queue_full` / `server_shutting_down` | `conflict_busy` | 仓库写锁/活跃任务冲突、同步/后台并发队列已满或服务正在优雅停机 |
+| `exec_timeout` / `upstream_timeout` | `timeout` | 本地受控 CLI/命令/锁等待超时或侧载上游调用超时 |
+| `isolation_unavailable` / `redirect_blocked` | `policy_blocked` | 必需的 Landlock 或 DevContainer 隔离运行时不可用（fail-closed）或出站重定向/来源被安全门控拦截 |
+| `exec_failed` | `internal_error` | 本地子进程启动或控制面执行异常 |
+
 ### Breaking Changes 迁移映射（`v0.4.5` → `v0.5.0`）
 
 | 原工具名（已移除） | 新工具及参数映射 |

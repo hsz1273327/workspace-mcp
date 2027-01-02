@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
@@ -186,7 +187,7 @@ func (m *Manager) launchBGTask(spec bgLaunchSpec) (*BGTaskInfo, error) {
 		if prep.OnStartError != nil {
 			return nil, prep.OnStartError(cmd, err)
 		}
-		return nil, fmt.Errorf("start background command: %w", err)
+		return nil, wrapErrCode(errcode.ExecFailed, "start background command failed", fmt.Errorf("start background command: %w", err))
 	}
 
 	bt := buildLaunchedBGTask(spec, prep, bgTaskLaunchArtifacts{
@@ -355,12 +356,13 @@ func (m *Manager) configureBGCommandIO(cmd *exec.Cmd, prep *bgPreparedCmd, custo
 // is accurately reported as BGStatusTimedOut rather than BGStatusKilled.
 func (m *Manager) checkBGPreStartGate(taskCtx context.Context) (BGStatus, error) {
 	if m.isShuttingDown() {
-		return BGStatusKilled, errors.New("task manager is shutting down")
+		return BGStatusKilled, errcode.New(errcode.ServerShuttingDown, "task manager is shutting down")
 	}
 	if ctxErr := taskCtx.Err(); ctxErr != nil {
 		status := BGStatusKilled
 		if errors.Is(ctxErr, context.DeadlineExceeded) {
 			status = BGStatusTimedOut
+			return status, wrapErrCode(errcode.ExecTimeout, "background task timed out before start", ctxErr)
 		}
 		return status, ctxErr
 	}
@@ -485,7 +487,7 @@ func (m *Manager) reserveBGSlot(taskID, repoRoot string, readOnly bool, extraChe
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
-		return nil, nil, errors.New("task manager is shutting down")
+		return nil, nil, errcode.New(errcode.ServerShuttingDown, "task manager is shutting down")
 	}
 	if extraCheckLocked != nil {
 		if checkErr := extraCheckLocked(); checkErr != nil {
@@ -504,7 +506,7 @@ func (m *Manager) reserveBGSlot(taskID, repoRoot string, readOnly bool, extraChe
 	}
 	if m.limits.MaxBGTasks > 0 && active+m.pendingBG >= m.limits.MaxBGTasks {
 		m.mu.Unlock()
-		return nil, nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
+		return nil, nil, errcode.Newf(errcode.QueueFull, "maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
 	}
 	m.pendingBG++
 	if trimmedRoot != "" {
@@ -575,7 +577,7 @@ func (m *Manager) reserveBGSlot(taskID, repoRoot string, readOnly bool, extraChe
 			}
 			abortUnregisteredBGTask(bt)
 			finishPendingWG()
-			return errors.New("task manager is shutting down")
+			return errcode.New(errcode.ServerShuttingDown, "task manager is shutting down")
 		}
 		bt.trackedInBGWG = true
 		m.bgWG.Add(1)

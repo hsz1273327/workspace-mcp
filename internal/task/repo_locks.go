@@ -2,7 +2,6 @@ package task
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"strings"
@@ -66,13 +65,13 @@ func (m *Manager) reserveSyncSlot(repoRoot string) (release func(), busy bool, e
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
-		return nil, false, errors.New("task manager is shutting down")
+		return nil, false, errcode.New(errcode.ServerShuttingDown, "task manager is shutting down")
 	}
 	//Why: Enforce execution.max_sync_tasks and maintain activeSyncTotal parity with
 	// acquireSyncActivitySlot so synchronous devcontainer_control calls cannot bypass the cap.
 	if m.limits.MaxSyncTasks > 0 && m.activeSyncTotal >= m.limits.MaxSyncTasks {
 		m.mu.Unlock()
-		return nil, false, fmt.Errorf("too many concurrent sync tasks (%d/%d)", m.activeSyncTotal, m.limits.MaxSyncTasks)
+		return nil, false, errcode.Newf(errcode.QueueFull, "too many concurrent sync tasks (%d/%d)", m.activeSyncTotal, m.limits.MaxSyncTasks)
 	}
 	if key != "" {
 		if m.activeLifecycle[key] > 0 || m.activeSync[key] > 0 || m.activeScopedDispatch[key] > 0 || m.pendingBGRoots[key] > 0 || m.activeGitWrite[key] != "" || m.activeSyncGitWrite[key] > 0 {
@@ -220,7 +219,7 @@ func (m *Manager) BeginRepoWriteActivityWithHandoff(ctx context.Context, rawPath
 	}
 	proj := m.guard.ProjectID(resolved)
 	if proj == "" {
-		return nil, nil, fmt.Errorf("begin repo write activity: path %q is not inside a repository project", rawPath)
+		return nil, nil, errcode.Newf(errcode.InvalidParams, "begin repo write activity: path %q is not inside a repository project", rawPath)
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
 	//Why: Publish activeSyncGitWrite=true so apply_patch, shared_assets import, and
@@ -287,7 +286,7 @@ func (m *Manager) BeginRepoReadActivity(rawPath string) (func(), error) {
 	}
 	proj := m.guard.ProjectID(resolved)
 	if proj == "" {
-		return nil, fmt.Errorf("begin repo read activity: path %q is not inside a repository project", rawPath)
+		return nil, errcode.Newf(errcode.InvalidParams, "begin repo read activity: path %q is not inside a repository project", rawPath)
 	}
 	repoRoot := filepath.Join(m.guard.Root(), filepath.FromSlash(proj))
 	if err := m.acquireSyncActivitySlot(repoRoot, proj, false, true, true); err != nil {
@@ -311,20 +310,20 @@ func (m *Manager) BeginScopedDispatch(repoRoot string) (func(), error) {
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
-		return nil, errors.New("task manager is shutting down")
+		return nil, errcode.New(errcode.ServerShuttingDown, "task manager is shutting down")
 	}
 	if repoRoot != "" {
 		if m.activeLifecycle[repoRoot] > 0 {
 			m.mu.Unlock()
-			return nil, fmt.Errorf("cannot start role-scoped dispatch while a Dev Container lifecycle operation is in progress for %q", repoRoot)
+			return nil, errcode.Newf(errcode.RepoBusy, "cannot start role-scoped dispatch while a Dev Container lifecycle operation is in progress for %q", repoRoot)
 		}
 		if m.activeScopedDispatch[repoRoot] > 0 {
 			m.mu.Unlock()
-			return nil, fmt.Errorf("another role-scoped subagent dispatch is already active for %q; wait for it to finish before starting another", repoRoot)
+			return nil, errcode.Newf(errcode.RepoBusy, "another role-scoped subagent dispatch is already active for %q; wait for it to finish before starting another", repoRoot)
 		}
 		if m.activeSync[repoRoot] > 0 || m.pendingBGRoots[repoRoot] > 0 {
 			m.mu.Unlock()
-			return nil, fmt.Errorf("cannot start role-scoped dispatch while commands are actively running in %q", repoRoot)
+			return nil, errcode.Newf(errcode.RepoBusy, "cannot start role-scoped dispatch while commands are actively running in %q", repoRoot)
 		}
 		if err := m.activeRepoWriteErrorLocked(repoRoot, repoRoot); err != nil {
 			m.mu.Unlock()
@@ -337,7 +336,7 @@ func (m *Manager) BeginScopedDispatch(repoRoot string) (func(), error) {
 			bt.mu.Unlock()
 			if status == BGStatusRunning && repo == repoRoot {
 				m.mu.Unlock()
-				return nil, fmt.Errorf("cannot start role-scoped dispatch while background tasks are actively running in %q", repoRoot)
+				return nil, errcode.Newf(errcode.RepoBusy, "cannot start role-scoped dispatch while background tasks are actively running in %q", repoRoot)
 			}
 		}
 		if m.activeScopedDispatch == nil {
@@ -377,13 +376,13 @@ func (m *Manager) acquireSyncActivitySlot(repoRoot, project string, allowDuringS
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	if m.shuttingDown {
-		return errors.New("task manager is shutting down")
+		return errcode.New(errcode.ServerShuttingDown, "task manager is shutting down")
 	}
 	if repoRoot != "" && m.activeLifecycle[repoRoot] > 0 {
-		return fmt.Errorf("cannot execute command while a Dev Container lifecycle operation is in progress for %q", repoRoot)
+		return errcode.Newf(errcode.RepoBusy, "cannot execute command while a Dev Container lifecycle operation is in progress for %q", repoRoot)
 	}
 	if !allowDuringScopedDispatch && repoRoot != "" && m.activeScopedDispatch[repoRoot] > 0 {
-		return fmt.Errorf("cannot execute command while a role-scoped subagent dispatch is active for %q", repoRoot)
+		return errcode.Newf(errcode.RepoBusy, "cannot execute command while a role-scoped subagent dispatch is active for %q", repoRoot)
 	}
 	if rejectActiveGitWrite && repoRoot != "" {
 		if err := m.activeRepoWriteErrorLocked(repoRoot, project); err != nil {
@@ -393,7 +392,7 @@ func (m *Manager) acquireSyncActivitySlot(repoRoot, project string, allowDuringS
 	//Why: Enforce a hard global concurrency cap on in-flight synchronous executions
 	// atomically under m.mu to bound child processes and per-command 4 MiB output buffers.
 	if m.limits.MaxSyncTasks > 0 && m.activeSyncTotal >= m.limits.MaxSyncTasks {
-		return fmt.Errorf("maximum concurrent synchronous tasks (%d) reached", m.limits.MaxSyncTasks)
+		return errcode.Newf(errcode.QueueFull, "maximum concurrent synchronous tasks (%d) reached", m.limits.MaxSyncTasks)
 	}
 	if m.activeSync == nil {
 		m.activeSync = make(map[string]int)
@@ -488,11 +487,11 @@ func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPen
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
-		return nil, errors.New("task manager is shutting down")
+		return nil, errcode.New(errcode.ServerShuttingDown, "task manager is shutting down")
 	}
 	if m.activeLifecycle[repoRoot] > 0 {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("cannot start Dev Container for %q while another lifecycle operation is in progress", repoRoot)
+		return nil, errcode.Newf(errcode.RepoBusy, "cannot start Dev Container for %q while another lifecycle operation is in progress", repoRoot)
 	}
 	effectivePending := m.pendingBGRoots[repoRoot]
 	if exemptBGTaskID != "" && m.pendingBGTaskRoots[exemptBGTaskID] == repoRoot && effectivePending > 0 {
@@ -500,7 +499,7 @@ func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPen
 	}
 	if m.activeSync[repoRoot] > ownSyncCount || effectivePending > ownPendingBGCount {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while other commands are active on the repository; wait for active commands to finish or call devcontainer_control(action=\"up\")", repoRoot)
+		return nil, errcode.Newf(errcode.RepoBusy, "cannot implicitly start Dev Container for %q while other commands are active on the repository; wait for active commands to finish or call devcontainer_control(action=\"up\")", repoRoot)
 	}
 	if existing := m.activeGitWrite[repoRoot]; existing != "" && existing != exemptBGTaskID {
 		m.mu.Unlock()
@@ -508,7 +507,7 @@ func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPen
 	}
 	if m.activeSyncGitWrite[repoRoot] > 0 {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("another repository write operation is already in progress for %q", repoRoot)
+		return nil, errcode.Newf(errcode.RepoBusy, "another repository write operation is already in progress for %q", repoRoot)
 	}
 	for btID, bt := range m.tasks {
 		if exemptBGTaskID != "" && btID == exemptBGTaskID {
@@ -520,7 +519,7 @@ func (m *Manager) acquireImplicitLifecycle(repoRoot string, ownSyncCount, ownPen
 		bt.mu.Unlock()
 		if status == BGStatusRunning && repo == repoRoot {
 			m.mu.Unlock()
-			return nil, fmt.Errorf("cannot implicitly start Dev Container for %q while background tasks are running on the repository", repoRoot)
+			return nil, errcode.Newf(errcode.RepoBusy, "cannot implicitly start Dev Container for %q while background tasks are running on the repository", repoRoot)
 		}
 	}
 	if m.activeLifecycle == nil {

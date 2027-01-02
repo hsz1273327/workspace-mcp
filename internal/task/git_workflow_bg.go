@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 )
@@ -21,7 +22,7 @@ import (
 // and asynchronous startGitWorkflowBG share this single helper so security invariants never drift.
 func (m *Manager) prepareControlGitExec(project, repoRoot, resolvedDir string, args []string, checkRemotes bool) (finalArgs []string, cmdEnv []string, creds *ControlCredentials, err error) {
 	if err := security.ValidateRepoGitConfig(resolvedDir); err != nil {
-		return nil, nil, nil, err
+		return nil, nil, nil, wrapErrCode(errcode.PolicyBlocked, "repository git config blocked", err)
 	}
 	effectiveArgs := make([]string, 0, len(args)+20)
 	effectiveArgs = append(effectiveArgs, security.SafeGitArgs(security.IsReadOnlyGitSubcommand(args))...)
@@ -73,9 +74,9 @@ func (m *Manager) prepareControlGitExec(project, repoRoot, resolvedDir string, a
 
 func formatActiveGitWriteError(existing, project string) error {
 	if existing == "pending" {
-		return fmt.Errorf("a background git operation is starting for %q", project)
+		return errcode.Newf(errcode.RepoBusy, "a background git operation is starting for %q", project)
 	}
-	return fmt.Errorf("a background git operation (%s) is already in progress for %q", existing, project)
+	return errcode.Newf(errcode.RepoBusy, "a background git operation (%s) is already in progress for %q", existing, project)
 }
 
 func (m *Manager) activeRepoWriteErrorLocked(repoRoot, project string) error {
@@ -86,7 +87,7 @@ func (m *Manager) activeRepoWriteErrorLocked(repoRoot, project string) error {
 		return formatActiveGitWriteError(existing, project)
 	}
 	if m.activeSyncGitWrite[repoRoot] > 0 {
-		return fmt.Errorf("another repository write operation is already in progress for %q", project)
+		return errcode.Newf(errcode.RepoBusy, "another repository write operation is already in progress for %q", project)
 	}
 	return nil
 }
@@ -133,7 +134,7 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 		return func() {}, nil
 	}
 	if err := ctx.Err(); err != nil {
-		return nil, err
+		return nil, wrapErrCode(errcode.ExecFailed, "git write lock canceled", err)
 	}
 
 	sem := m.repoWriteLock(repoRoot)
@@ -152,7 +153,7 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	// cannot mutate .git/ or the working tree while a shell command or background task is active.
 	if publishSyncGitWrite && m.hasActiveRepoCommandOrBGTaskLocked(repoRoot) {
 		m.mu.Unlock()
-		return nil, fmt.Errorf("cannot run git write operation while another command or background task is active for %q", project)
+		return nil, errcode.Newf(errcode.RepoBusy, "cannot run git write operation while another command or background task is active for %q", project)
 	}
 	select {
 	case sem <- struct{}{}:
@@ -161,7 +162,7 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 		if err := ctx.Err(); err != nil {
 			<-sem
 			m.mu.Unlock()
-			return nil, err
+			return nil, wrapErrCode(errcode.ExecFailed, "git write lock canceled", err)
 		}
 		if publishSyncGitWrite {
 			if m.activeSyncGitWrite == nil {
@@ -206,10 +207,10 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 		// may still pick the send case; re-check ctx.Err() so canceled callers never proceed.
 		if err := ctx.Err(); err != nil {
 			<-sem
-			return nil, err
+			return nil, wrapErrCode(errcode.ExecFailed, "git write lock canceled", err)
 		}
 	case <-ctx.Done():
-		return nil, ctx.Err()
+		return nil, wrapErrCode(errcode.ExecFailed, "git write lock canceled", ctx.Err())
 	}
 
 	//Why: Re-check activeGitWrite after acquiring sem so a racing background git launch
@@ -223,7 +224,7 @@ func (m *Manager) acquireSyncGitWriteLock(ctx context.Context, repoRoot, project
 	if publishSyncGitWrite && m.hasActiveRepoCommandOrBGTaskLocked(repoRoot) {
 		<-sem
 		m.mu.Unlock()
-		return nil, fmt.Errorf("cannot run git write operation while another command or background task is active for %q", project)
+		return nil, errcode.Newf(errcode.RepoBusy, "cannot run git write operation while another command or background task is active for %q", project)
 	}
 	if publishSyncGitWrite {
 		if m.activeSyncGitWrite == nil {
@@ -266,16 +267,16 @@ func (m *Manager) reserveGitWorkflowBGSlot(taskID, repoRoot, project, action str
 	m.mu.Lock()
 	if m.shuttingDown {
 		m.mu.Unlock()
-		return nil, nil, nil, errors.New("task manager is shutting down")
+		return nil, nil, nil, errcode.New(errcode.ServerShuttingDown, "task manager is shutting down")
 	}
 	if trimmedRoot != "" {
 		if m.activeLifecycle[trimmedRoot] > 0 {
 			m.mu.Unlock()
-			return nil, nil, nil, fmt.Errorf("cannot start background git %s while a Dev Container lifecycle operation is in progress for %q", action, project)
+			return nil, nil, nil, errcode.Newf(errcode.RepoBusy, "cannot start background git %s while a Dev Container lifecycle operation is in progress for %q", action, project)
 		}
 		if m.activeScopedDispatch[trimmedRoot] > 0 {
 			m.mu.Unlock()
-			return nil, nil, nil, fmt.Errorf("cannot start background git %s while a role-scoped subagent dispatch is active for %q", action, project)
+			return nil, nil, nil, errcode.Newf(errcode.RepoBusy, "cannot start background git %s while a role-scoped subagent dispatch is active for %q", action, project)
 		}
 		if existing := m.activeGitWrite[trimmedRoot]; existing != "" {
 			m.mu.Unlock()
@@ -283,15 +284,15 @@ func (m *Manager) reserveGitWorkflowBGSlot(taskID, repoRoot, project, action str
 		}
 		if m.activeSyncGitWrite[trimmedRoot] > 0 {
 			m.mu.Unlock()
-			return nil, nil, nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
+			return nil, nil, nil, errcode.Newf(errcode.RepoBusy, "another repository write operation is already in progress for %q", project)
 		}
 		if m.repoWriteWaiters[trimmedRoot] > 0 {
 			m.mu.Unlock()
-			return nil, nil, nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
+			return nil, nil, nil, errcode.Newf(errcode.RepoBusy, "another repository write operation is already in progress for %q", project)
 		}
 		if m.hasActiveRepoCommandOrBGTaskLocked(trimmedRoot) {
 			m.mu.Unlock()
-			return nil, nil, nil, fmt.Errorf("cannot start background git %s while another command or background task is active for %q", action, project)
+			return nil, nil, nil, errcode.Newf(errcode.RepoBusy, "cannot start background git %s while another command or background task is active for %q", action, project)
 		}
 	}
 	active := 0
@@ -304,13 +305,13 @@ func (m *Manager) reserveGitWorkflowBGSlot(taskID, repoRoot, project, action str
 	}
 	if m.limits.MaxBGTasks > 0 && active+m.pendingBG >= m.limits.MaxBGTasks {
 		m.mu.Unlock()
-		return nil, nil, nil, fmt.Errorf("maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
+		return nil, nil, nil, errcode.Newf(errcode.QueueFull, "maximum concurrent background tasks (%d) reached", m.limits.MaxBGTasks)
 	}
 	select {
 	case sem <- struct{}{}:
 	default:
 		m.mu.Unlock()
-		return nil, nil, nil, fmt.Errorf("another repository write operation is already in progress for %q", project)
+		return nil, nil, nil, errcode.Newf(errcode.RepoBusy, "another repository write operation is already in progress for %q", project)
 	}
 
 	m.pendingBG++
@@ -387,7 +388,7 @@ func (m *Manager) reserveGitWorkflowBGSlot(taskID, repoRoot, project, action str
 			abortUnregisteredBGTask(bt)
 			releaseWriteLock()
 			finishPendingWG()
-			return errors.New("task manager is shutting down")
+			return errcode.New(errcode.ServerShuttingDown, "task manager is shutting down")
 		}
 		bt.trackedInBGWG = true
 		m.bgWG.Add(1)
@@ -464,7 +465,7 @@ func (m *Manager) startGitWorkflowBG(action, project, repoRoot, resolvedDir stri
 						m.NotifyMissingTool("git_workflow", resolvedDir, missing, missingErr)
 						return missingErr
 					}
-					return fmt.Errorf("start background git %s: %w", action, startErr)
+					return wrapErrCode(errcode.ExecFailed, "start background git failed", fmt.Errorf("start background git %s: %w", action, startErr))
 				},
 			}, nil
 		},

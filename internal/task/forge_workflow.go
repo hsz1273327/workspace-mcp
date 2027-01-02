@@ -9,6 +9,8 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+
+	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 )
 
 const (
@@ -271,7 +273,7 @@ func (m *Manager) RunForgeWorkflow(ctx context.Context, req ForgeWorkflowRequest
 	case "auth_status":
 		return m.workflowAuthStatus(ctx, project, resolvedDir, platform)
 	default:
-		return nil, fmt.Errorf("invalid forge_workflow action %q", req.Action)
+		return nil, errcode.Newf(errcode.InvalidParams, "invalid forge_workflow action %q", req.Action)
 	}
 }
 
@@ -324,10 +326,10 @@ func (m *Manager) detectForgePlatform(project, explicit string) (string, error) 
 		switch p {
 		case ForgePlatformGitHub, ForgePlatformGitea:
 			if p != inferred {
-				return "", fmt.Errorf("platform override %q conflicts with canonical project host %q (expected %q)", explicit, rawHost, inferred)
+				return "", errcode.Newf(errcode.PolicyBlocked, "platform override %q conflicts with canonical project host %q (expected %q)", explicit, rawHost, inferred)
 			}
 		default:
-			return "", fmt.Errorf("invalid platform %q (must be github or gitea)", explicit)
+			return "", errcode.Newf(errcode.InvalidParams, "invalid platform %q (must be github or gitea)", explicit)
 		}
 	}
 	//Why: Enforce strict host scoping against configured control-plane credentials so a GHE
@@ -339,12 +341,12 @@ func (m *Manager) detectForgePlatform(project, explicit string) (string, error) 
 				expectedGHHost = "github.com"
 			}
 			if !forgeHostMatches(rawHost, expectedGHHost) {
-				return "", fmt.Errorf("project host %q does not match configured GitHub host %q", rawHost, expectedGHHost)
+				return "", errcode.Newf(errcode.PolicyBlocked, "project host %q does not match configured GitHub host %q", rawHost, expectedGHHost)
 			}
 		}
 		if inferred == ForgePlatformGitea && creds.teaConfigured {
 			if _, ok := creds.GiteaLoginNameForHost(rawHost); !ok {
-				return "", fmt.Errorf("project host %q does not match any configured Gitea login", rawHost)
+				return "", errcode.Newf(errcode.PolicyBlocked, "project host %q does not match any configured Gitea login", rawHost)
 			}
 		}
 	}
@@ -354,7 +356,7 @@ func (m *Manager) detectForgePlatform(project, explicit string) (string, error) 
 func splitHostOwnerRepo(project string) (string, string, string, error) {
 	parts := strings.Split(strings.Trim(filepath.ToSlash(strings.TrimSpace(project)), "/"), "/")
 	if len(parts) < 3 {
-		return "", "", "", fmt.Errorf("cannot derive owner/repo from project %q", project)
+		return "", "", "", errcode.Newf(errcode.InvalidParams, "cannot derive owner/repo from project %q", project)
 	}
 	return parts[0], parts[1], parts[2], nil
 }
@@ -390,7 +392,7 @@ func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, re
 			//Why: Reject Gitea comma-containing labels before dry_run returns so previews
 			// match real issue creation validation.
 			if platform != ForgePlatformGitHub && strings.Contains(t, ",") {
-				return nil, fmt.Errorf("create_issue label %q cannot contain ',' on Gitea", t)
+				return nil, errcode.Newf(errcode.InvalidParams, "create_issue label %q cannot contain ',' on Gitea", t)
 			}
 			cleanLabels = append(cleanLabels, t)
 		}
@@ -438,7 +440,7 @@ func (m *Manager) workflowCreateIssue(ctx context.Context, project, repoRoot, re
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s create_issue failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, "create_issue", res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:       "create_issue",
@@ -528,7 +530,7 @@ func (m *Manager) workflowCreateRelease(ctx context.Context, project, resolvedDi
 		return nil, err
 	}
 	if res.ExitCode != 0 {
-		return nil, fmt.Errorf("%s create_release failed (exit %d): %s", cli, res.ExitCode, strings.TrimSpace(res.Output))
+		return nil, forgeCLIError(cli, "create_release", res)
 	}
 	return applySyncLogFields(&ForgeWorkflowResult{
 		Action:       "create_release",
@@ -558,13 +560,13 @@ func (m *Manager) fetchIssueBody(ctx context.Context, project, resolvedDir, plat
 		return "", err
 	}
 	if res.ExitCode != 0 {
-		return "", fmt.Errorf("fetch issue #%d via %s failed (exit %d): %s", issueNumber, cli, res.ExitCode, strings.TrimSpace(res.Output))
+		return "", forgeCLIError(cli, fmt.Sprintf("fetch issue #%d", issueNumber), res)
 	}
 	if res.Truncated {
 		//Why: Fail closed when issue body output exceeds the inline cap so check_item,
 		// verify_gate, pr_merge, and issue_edit never evaluate truncated JSON or silently
 		// treat an unparseable payload as an empty checkpoint list.
-		return "", fmt.Errorf("fetch issue #%d via %s output was truncated; refusing to evaluate incomplete issue body", issueNumber, cli)
+		return "", errcode.Newf(errcode.UpstreamError, "fetch issue #%d via %s output was truncated; refusing to evaluate incomplete issue body", issueNumber, cli)
 	}
 	var payload struct {
 		Body        string `json:"body"`
@@ -573,7 +575,7 @@ func (m *Manager) fetchIssueBody(ctx context.Context, project, resolvedDir, plat
 	if err := json.Unmarshal([]byte(strings.TrimSpace(res.Output)), &payload); err != nil {
 		//Why: Fail closed on invalid JSON instead of returning raw CLI output so warning
 		// noise or malformed payloads cannot corrupt checkpoint parsing or bypass guards.
-		return "", fmt.Errorf("fetch issue #%d via %s returned invalid JSON: %w", issueNumber, cli, err)
+		return "", wrapErrCode(errcode.UpstreamError, "invalid forge issue JSON", fmt.Errorf("fetch issue #%d via %s returned invalid JSON: %w", issueNumber, cli, err))
 	}
 	if payload.Body != "" {
 		return payload.Body, nil
