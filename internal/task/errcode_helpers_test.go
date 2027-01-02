@@ -132,6 +132,9 @@ case "$TEST_GIT_MODE" in
     echo "fatal: ghp_SECRET_LS_REMOTE_ERR" >&2
     exit 128
     ;;
+  success)
+    echo "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa	refs/tags/v1.0.0"
+    ;;
 esac
 exit 0
 `
@@ -140,6 +143,17 @@ exit 0
 	}
 	t.Setenv("PATH", binDir+string(os.PathListSeparator)+os.Getenv("PATH"))
 	workDir := t.TempDir()
+
+	t.Run("success", func(t *testing.T) {
+		t.Setenv("TEST_GIT_MODE", "success")
+		refs, err := execGitLsRemoteBounded(context.Background(), workDir, []string{"ls-remote", "origin"}, os.Environ(), nil, 2*time.Second)
+		if err != nil {
+			t.Fatalf("success returned unexpected error: %v", err)
+		}
+		if got := refs["refs/tags/v1.0.0"]; got != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
+			t.Fatalf("refs[refs/tags/v1.0.0] = %q, want 40*a", got)
+		}
+	})
 
 	t.Run("timeout", func(t *testing.T) {
 		t.Setenv("TEST_GIT_MODE", "timeout")

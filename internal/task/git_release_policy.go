@@ -121,6 +121,12 @@ func execGitLsRemoteBounded(ctx context.Context, resolvedDir string, finalArgs, 
 	if baseCtx == nil {
 		baseCtx = context.Background()
 	}
+	if baseCtx.Err() != nil {
+		return nil, wrapErrCode(errcode.ExecFailed, "git ls-remote canceled", baseCtx.Err())
+	}
+	if timeout <= 0 {
+		return nil, wrapErrCode(errcode.ExecTimeout, "git ls-remote origin timed out", context.DeadlineExceeded)
+	}
 	lsCtx, cancel := context.WithTimeout(baseCtx, timeout)
 	defer cancel()
 	cmd := exec.Command("git", finalArgs...)
@@ -133,15 +139,26 @@ func execGitLsRemoteBounded(ctx context.Context, resolvedDir string, finalArgs, 
 	stderrBuf := &cappedPrefixWriter{maxBytes: 8 << 10}
 	cmd.Stdout = stdoutBuf
 	cmd.Stderr = stderrBuf
-	waitErr := procutil.RunWithContext(lsCtx, cmd)
+	procutil.ConfigureManagedProcessGroup(cmd)
+	var waitErr error
+	var timedOut bool
+	if startErr := cmd.Start(); startErr != nil {
+		waitErr = startErr
+	} else {
+		waitErr, timedOut = procutil.WaitWithContext(lsCtx, cmd, nil, nil)
+	}
 	if baseCtx.Err() != nil {
 		return nil, wrapErrCode(errcode.ExecFailed, "git ls-remote canceled", baseCtx.Err())
 	}
 	if stdoutBuf.reachedLimit {
 		return nil, errcode.Newf(errcode.UpstreamError, "git ls-remote origin output exceeded %d byte cap", maxReleaseLsRemoteBytes)
 	}
-	if errors.Is(lsCtx.Err(), context.DeadlineExceeded) {
-		return nil, wrapErrCode(errcode.ExecTimeout, "git ls-remote origin timed out", lsCtx.Err())
+	if timedOut {
+		cause := lsCtx.Err()
+		if cause == nil {
+			cause = context.DeadlineExceeded
+		}
+		return nil, wrapErrCode(errcode.ExecTimeout, "git ls-remote origin timed out", cause)
 	}
 	if waitErr != nil {
 		errBytes := bytes.TrimSpace(stderrBuf.buf.Bytes())
