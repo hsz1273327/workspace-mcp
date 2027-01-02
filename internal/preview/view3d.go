@@ -166,11 +166,10 @@ func parseView3DPath(urlPath string) (id string, isModel bool, ok bool) {
 }
 
 func (s *Service) serveView3DModel(w http.ResponseWriter, r *http.Request, art Artifact, safeName string) {
-	mimeType := strings.TrimSpace(art.MIMEType)
-	if mimeType == "" {
-		mimeType, _ = model3d.DetectMIME(safeName)
-	}
-	if mimeType == "" {
+	// Always derive Content-Type from the validated extension rather than trusting
+	// stored metadata so forged or drifted store records cannot alter MIME handling.
+	mimeType, ok := model3d.DetectMIME(safeName)
+	if !ok || mimeType == "" {
 		mimeType = "application/octet-stream"
 	}
 
@@ -193,9 +192,9 @@ func (s *Service) serveView3DHTML(w http.ResponseWriter, r *http.Request, art Ar
 	parsersURL := fmt.Sprintf("%s%sviewer3d_parsers.js", s.publicBaseURL, AssetsPathPrefix)
 	appURL := fmt.Sprintf("%s%sviewer3d.js", s.publicBaseURL, AssetsPathPrefix)
 
-	mimeType := strings.TrimSpace(art.MIMEType)
-	if mimeType == "" {
-		mimeType, _ = model3d.DetectMIME(safeName)
+	mimeType, ok := model3d.DetectMIME(safeName)
+	if !ok || mimeType == "" {
+		mimeType = "application/octet-stream"
 	}
 
 	page := renderView3DHTML(view3DPageData{

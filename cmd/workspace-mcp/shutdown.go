@@ -189,9 +189,8 @@ func (o *ShutdownOrchestrator) WireHTTPServer(srv *http.Server) {
 			if parent := prevBase(l); parent != nil {
 				ctx, cancel := context.WithCancel(parent)
 				stop := context.AfterFunc(reqBaseCtx, cancel)
-				context.AfterFunc(parent, func() {
+				context.AfterFunc(ctx, func() {
 					stop()
-					cancel()
 				})
 				return ctx
 			}
@@ -360,6 +359,10 @@ func (o *ShutdownOrchestrator) runShutdown(parentCtx context.Context) ShutdownRe
 	res.AllProcessesDrained = res.HTTPDrained && res.TasksDrained && res.SubagentRunsDrained
 
 	// Phase 4: Reverse-order (LIFO) shared resource teardown.
+	// Share one bounded teardown budget across all CloseErr resources so N slow
+	// closers cannot multiply shutdown latency to N * taskTimeout.
+	var teardownCtx context.Context
+	var teardownCancel context.CancelFunc
 	for i := len(resources) - 1; i >= 0; i-- {
 		r := resources[i]
 		if r.RequireDrained && !res.AllProcessesDrained {
@@ -370,9 +373,11 @@ func (o *ShutdownOrchestrator) runShutdown(parentCtx context.Context) ShutdownRe
 			continue
 		}
 		if r.CloseErr != nil {
-			closeCtx, closeCancel := context.WithTimeout(parentCtx, taskTimeout)
-			err := r.CloseErr(closeCtx)
-			closeCancel()
+			if teardownCtx == nil {
+				teardownCtx, teardownCancel = context.WithTimeout(parentCtx, taskTimeout)
+				defer teardownCancel()
+			}
+			err := r.CloseErr(teardownCtx)
 			if err != nil {
 				res.FailedResources = append(res.FailedResources, r.Name)
 				logger.Warn("failed to close shared resource during shutdown", "resource", r.Name, "error", err)

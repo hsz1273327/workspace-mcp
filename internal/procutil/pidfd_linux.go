@@ -166,6 +166,8 @@ func probeProcessKernelHandle(cmd *exec.Cmd) (bool, error) {
 // succeeded for this started child). Callers must invoke this after cmd.Start()
 // and BEFORE PinProcessGroup(cmd) or cmd.Wait() so no local ProcessGroupPin fd
 // aliases Go's internal pidfd.
+// Note: Go 1.25's os.Process does not export a handle-inspection method, so
+// inspecting /proc/self/fdinfo is required to verify CLONE_PIDFD attachment.
 func processHasKernelHandle(cmd *exec.Cmd) bool {
 	hasHandle, err := probeProcessKernelHandle(cmd)
 	return err == nil && hasHandle
@@ -264,7 +266,11 @@ func (p *ProcessGroupPin) Signal(sig syscall.Signal) error {
 	if p.closed.Load() {
 		return os.ErrProcessDone
 	}
-	return pidfdSendSignalFn(p.fd, sig, nil, 0)
+	err := pidfdSendSignalFn(p.fd, sig, nil, 0)
+	if errors.Is(err, unix.ESRCH) {
+		return os.ErrProcessDone
+	}
+	return err
 }
 
 // Close releases the pinned pidfd idempotently.

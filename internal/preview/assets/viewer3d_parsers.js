@@ -147,6 +147,12 @@
     return parseASCIISTL(new TextDecoder("utf-8").decode(buffer));
   }
 
+  function parseFiniteFloat(raw, label) {
+    const v = Number(raw);
+    if (!Number.isFinite(v)) throw new Error("Invalid non-finite coordinate in " + label);
+    return v;
+  }
+
   function parseASCIISTL(text) {
     const pos = [], nrm = [], verts = [];
     let triangles = 0;
@@ -155,7 +161,11 @@
       if (line.length < 7 || line.slice(0, 6).toLowerCase() !== "vertex") return;
       const parts = line.split(/\s+/);
       if (parts.length < 4 || parts[0].toLowerCase() !== "vertex") return;
-      verts.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
+      verts.push(
+        parseFiniteFloat(parts[1], "ASCII STL"),
+        parseFiniteFloat(parts[2], "ASCII STL"),
+        parseFiniteFloat(parts[3], "ASCII STL")
+      );
       if (verts.length === 9) {
         if (++triangles > MAX_TRIANGLES) throw new Error("ASCII STL exceeds triangle limit");
         const n = computeFaceNormal(
@@ -186,10 +196,18 @@
       const parts = line.split(/\s+/);
       if (parts[0] === "v" && parts.length >= 4) {
         if (verts.length / 3 >= MAX_VERTICES) throw new Error("OBJ exceeds vertex limit");
-        verts.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
+        verts.push(
+          parseFiniteFloat(parts[1], "OBJ vertex"),
+          parseFiniteFloat(parts[2], "OBJ vertex"),
+          parseFiniteFloat(parts[3], "OBJ vertex")
+        );
       } else if (parts[0] === "vn" && parts.length >= 4) {
         if (vnorms.length / 3 >= MAX_VERTICES) throw new Error("OBJ exceeds normal limit");
-        vnorms.push(parseFloat(parts[1]), parseFloat(parts[2]), parseFloat(parts[3]));
+        vnorms.push(
+          parseFiniteFloat(parts[1], "OBJ normal"),
+          parseFiniteFloat(parts[2], "OBJ normal"),
+          parseFiniteFloat(parts[3], "OBJ normal")
+        );
       } else if (parts[0] === "f" && parts.length >= 4) {
         const vCount = verts.length / 3, nCount = vnorms.length / 3;
         const face = [];

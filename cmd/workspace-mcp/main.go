@@ -59,6 +59,9 @@ func runServer(configPath string) error {
 	logger := newLogger(cfg.Logging.Level)
 	slog.SetDefault(logger)
 
+	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stopSig()
+
 	guard, err := security.NewPathGuard(cfg.Workspace.Root, cfg.Workspace.AllowedProjects)
 	if err != nil {
 		logger.Error("failed to initialize path guard", "error", err)
@@ -91,7 +94,23 @@ func runServer(configPath string) error {
 	shutdownOrch.RegisterStopAccepting(taskMgr.BeginShutdown)
 	shutdownOrch.RegisterCancelActive(taskMgr.CancelActiveRuns)
 	shutdownOrch.SetTaskDrainer(taskMgr.Drain)
-	defer func() { _ = shutdownOrch.Shutdown() }()
+	shutdownLogged := false
+	defer func() {
+		res := shutdownOrch.Shutdown()
+		if shutdownLogged {
+			return
+		}
+		if res.HTTPShutdownErr != nil || !res.AllProcessesDrained || len(res.RetainedResources) > 0 || len(res.FailedResources) > 0 {
+			logger.Warn("workspace-mcp teardown completed with incomplete drain",
+				"http_err", res.HTTPShutdownErr,
+				"http_drained", res.HTTPDrained,
+				"tasks_drained", res.TasksDrained,
+				"subagent_runs_drained", res.SubagentRunsDrained,
+				"retained_resources", res.RetainedResources,
+				"failed_resources", res.FailedResources,
+			)
+		}
+	}()
 
 	if err := wireCredentialsAndNotifiers(cfg, logger, taskMgr, outputProc, shutdownOrch); err != nil {
 		return err
@@ -109,15 +128,16 @@ func runServer(configPath string) error {
 		logger.Info("subagent engine enabled", "summary", subagentEng.Summary())
 	}
 
-	previewSvc, err := buildPreviewService(cfg, logger)
+	previewSvc, err := buildPreviewService(sigCtx, cfg, logger)
 	if err != nil {
 		logger.Error("failed to initialize preview service", "error", err)
 		return err
 	}
 	if previewSvc != nil {
 		shutdownOrch.RegisterResource(SharedResource{
-			Name:  "preview-redis-store",
-			Close: func() { _ = previewSvc.Close() },
+			Name:           "preview-redis-store",
+			RequireDrained: true,
+			Close:          func() { _ = previewSvc.Close() },
 		})
 	}
 
@@ -153,7 +173,7 @@ func runServer(configPath string) error {
 		CloseErr:       httpRT.Close,
 	})
 
-	return serveAndDrain(cfg, logger, guard, httpRT.Handler, httpRT.InternalHandler, taskMgr, router, subagentEng, shutdownOrch)
+	return serveAndDrain(sigCtx, cfg, logger, guard, httpRT.Handler, httpRT.InternalHandler, taskMgr, router, subagentEng, shutdownOrch, &shutdownLogged)
 }
 
 func initRuntimeAndSandbox(cfg *config.Config, logger *slog.Logger) (*runtime.Router, *security.OutputProcessor, security.SandboxMode, error) {
@@ -305,10 +325,7 @@ func wireCredentialsAndNotifiers(cfg *config.Config, logger *slog.Logger, taskMg
 	return nil
 }
 
-func serveAndDrain(cfg *config.Config, logger *slog.Logger, guard *security.PathGuard, handler, internalHandler http.Handler, taskMgr *task.Manager, router *runtime.Router, subagentEng *subagent.Engine, shutdownOrch *ShutdownOrchestrator) error {
-
-	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+func serveAndDrain(ctx context.Context, cfg *config.Config, logger *slog.Logger, guard *security.PathGuard, handler, internalHandler http.Handler, taskMgr *task.Manager, router *runtime.Router, subagentEng *subagent.Engine, shutdownOrch *ShutdownOrchestrator, shutdownLogged *bool) error {
 
 	housekeepingCtx, cancelHousekeeping := context.WithCancel(ctx)
 	housekeepingDone := make(chan struct{})
@@ -358,19 +375,24 @@ func serveAndDrain(cfg *config.Config, logger *slog.Logger, guard *security.Path
 		}
 	case <-ctx.Done():
 		logger.Info("shutdown signal received; draining HTTP server and background tasks")
+		if shutdownLogged != nil {
+			*shutdownLogged = true
+		}
 		res := shutdownOrch.Shutdown()
 		if res.HTTPShutdownErr == nil && res.AllProcessesDrained && len(res.RetainedResources) == 0 && len(res.FailedResources) == 0 {
 			logger.Info("workspace-mcp stopped cleanly")
-		} else {
-			logger.Warn("workspace-mcp stopped with incomplete drain",
-				"http_err", res.HTTPShutdownErr,
-				"http_drained", res.HTTPDrained,
-				"tasks_drained", res.TasksDrained,
-				"subagent_runs_drained", res.SubagentRunsDrained,
-				"retained_resources", res.RetainedResources,
-				"failed_resources", res.FailedResources,
-			)
+			return nil
 		}
+		logger.Warn("workspace-mcp stopped with incomplete drain",
+			"http_err", res.HTTPShutdownErr,
+			"http_drained", res.HTTPDrained,
+			"tasks_drained", res.TasksDrained,
+			"subagent_runs_drained", res.SubagentRunsDrained,
+			"retained_resources", res.RetainedResources,
+			"failed_resources", res.FailedResources,
+		)
+		return fmt.Errorf("shutdown completed with incomplete drain (http_err=%v, all_processes_drained=%t, retained=%v, failed=%v)",
+			res.HTTPShutdownErr, res.AllProcessesDrained, res.RetainedResources, res.FailedResources)
 	}
 	return nil
 }
@@ -606,7 +628,10 @@ func buildBuiltinOAuthServer(cfg *config.Config, logger *slog.Logger) (*security
 	return builtinOAuth, nil
 }
 
-func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Service, error) {
+func buildPreviewService(ctx context.Context, cfg *config.Config, logger *slog.Logger) (*preview.Service, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	redisURL := strings.TrimSpace(cfg.Preview.RedisURL)
 	if redisURL == "" {
 		return nil, nil
@@ -646,7 +671,7 @@ func buildPreviewService(cfg *config.Config, logger *slog.Logger) (*preview.Serv
 		return nil, fmt.Errorf("configure preview redis store: %w", err)
 	}
 
-	pingCtx, cancel := context.WithTimeout(context.Background(), cfg.Preview.DialTimeout.Duration)
+	pingCtx, cancel := context.WithTimeout(ctx, cfg.Preview.DialTimeout.Duration)
 	defer cancel()
 	if err := store.Ping(pingCtx); err != nil {
 		_ = store.Close()

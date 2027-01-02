@@ -123,6 +123,24 @@ func (m *mockRESPServer) handleConn(conn net.Conn) {
 			newLen := len(m.store[key])
 			m.mu.Unlock()
 			return fmt.Sprintf(":%d\r\n", newLen)
+		case "EVAL":
+			if !authed {
+				return "-NOAUTH Authentication required\r\n"
+			}
+			// EVAL script numkeys key header data ttlSec
+			if len(args) < 7 {
+				return "-ERR wrong number of arguments\r\n"
+			}
+			key := string(args[3])
+			ttlSec, _ := strconv.Atoi(string(args[6]))
+			combined := make([]byte, 0, len(args[4])+len(args[5]))
+			combined = append(combined, args[4]...)
+			combined = append(combined, args[5]...)
+			m.mu.Lock()
+			m.store[key] = combined
+			m.ttls[key] = ttlSec
+			m.mu.Unlock()
+			return "+OK\r\n"
 		case "GET":
 			if !authed {
 				return "-NOAUTH Authentication required\r\n"

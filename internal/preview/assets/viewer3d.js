@@ -101,10 +101,13 @@
         cam.pitch = Math.max(-1.45, Math.min(1.45, cam.pitch + dy * 0.008));
       }
     });
-    canvas.addEventListener("pointerup", () => {
+    const stopDragging = () => {
       dragging = false;
       canvas.classList.remove("dragging");
-    });
+    };
+    canvas.addEventListener("pointerup", stopDragging);
+    canvas.addEventListener("pointercancel", stopDragging);
+    canvas.addEventListener("lostpointercapture", stopDragging);
     canvas.addEventListener("contextmenu", (e) => e.preventDefault());
     canvas.addEventListener("wheel", (e) => {
       e.preventDefault();

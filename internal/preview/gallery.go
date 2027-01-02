@@ -13,6 +13,8 @@ import (
 	"net/url"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
 )
@@ -351,9 +353,20 @@ func classifyGalleryKind(mimeType string, inline bool, viewerURL string) string 
 }
 
 func sanitizeGalleryLabel(raw string) string {
-	s := strings.TrimSpace(raw)
-	s = strings.ReplaceAll(s, "\r", " ")
-	s = strings.ReplaceAll(s, "\n", " ")
+	var b strings.Builder
+	b.Grow(len(raw))
+	for _, r := range raw {
+		switch {
+		case r == '\r' || r == '\n' || r == '\t' || unicode.Is(unicode.Zl, r) || unicode.Is(unicode.Zp, r):
+			b.WriteByte(' ')
+		case r == utf8.RuneError || unicode.IsControl(r) || unicode.Is(unicode.Cf, r) || unicode.Is(unicode.Cs, r):
+			// Strip control, bidi/format (Cf), surrogate (Cs), and invalid UTF-8 runes.
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	s := strings.TrimSpace(b.String())
 	if runes := []rune(s); len(runes) > 120 {
 		s = string(runes[:120])
 	}
