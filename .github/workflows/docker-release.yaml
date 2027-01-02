@@ -4,26 +4,27 @@ on:
   release:
     # Why: GitHub emits published on initial publish (including prereleases) and
     # released on both initial stable publish and prerelease-to-stable promotion.
-    # Build :TAG only on published; promote-latest verifies the OCI revision
-    # annotation against refs/tags/$TAG^{commit} and skips if :latest already matches.
+    # Build and attest :TAG only on published; promote-latest verifies the signed
+    # GitHub build provenance attestation against refs/tags/$TAG^{commit} before
+    # updating :latest, and skips on released when a sibling published run is active.
     types: [published, released]
-
-# Why: Key workflow-level concurrency by release tag so concurrent releases never
-# cancel queued immutable version builds, while :latest promotion is serialized in
-# a dedicated job that verifies the current latest non-prerelease GitHub release.
-concurrency:
-  group: docker-release-${{ github.event.release.tag_name || github.ref }}
-  cancel-in-progress: false
 
 permissions:
   contents: read
-  packages: write
 
 jobs:
   docker:
     name: Build & Push (linux/amd64, linux/arm64)
     if: ${{ github.event.action == 'published' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+    concurrency:
+      group: docker-build-${{ github.event.release.tag_name || github.ref }}
+      cancel-in-progress: false
     outputs:
       digest: ${{ steps.build.outputs.digest }}
     steps:
@@ -79,6 +80,7 @@ jobs:
         run: |
           set -euo pipefail
           REPO_LOWER="$(echo "$REPO" | tr '[:upper:]' '[:lower:]')"
+          echo "repo_lower=${REPO_LOWER}" >> "$GITHUB_OUTPUT"
           TAGS="ghcr.io/${REPO_LOWER}:${TAG}"
           if [ -n "$DOCKERHUB_USER" ] && [ -n "$DOCKERHUB_TOK" ]; then
             USER_LOWER="$(echo "$DOCKERHUB_USER" | tr '[:upper:]' '[:lower:]')"
@@ -122,14 +124,22 @@ jobs:
           fi
           echo "Published immutable manifest digest: ${DIGEST}"
 
+      - name: Attest Build Provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ghcr.io/${{ steps.meta.outputs.repo_lower }}
+          subject-digest: ${{ steps.build.outputs.digest }}
+          push-to-registry: true
+
   promote-latest:
     name: Promote :latest Tag
     needs: docker
     # Why: Run after docker succeeds on published, and when docker is skipped on
     # released (prerelease promoted to stable or sibling stable-publish event).
     # Every path independently verifies HEAD == refs/tags/$TAG^{commit} and binds
-    # each registry's :TAG manifest digest to that commit OID via OCI revision
-    # annotation before idempotently updating :latest.
+    # the promoted digest to that commit OID via signed GitHub build provenance
+    # attestation (plus sibling-run deduplication on released) before updating
+    # :latest.
     if: >-
       ${{
         !cancelled() &&
@@ -140,6 +150,11 @@ jobs:
         )
       }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      attestations: read
+      actions: read
     # Why: Serialize :latest tag updates and verify against the GitHub Releases API
     # that this tag is still the newest stable release before promoting :latest,
     # preventing out-of-order concurrent builds from regressing :latest.
@@ -225,7 +240,10 @@ jobs:
       - name: Resolve & Promote Immutable Digest as :latest
         if: steps.latest_check.outputs.should_promote == 'true'
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
           ACTION: ${{ github.event.action }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
           TAG: ${{ github.event.release.tag_name }}
           EXPECTED_DIGEST: ${{ needs.docker.outputs.digest }}
           EXPECTED_COMMIT_OID: ${{ steps.verify_tag.outputs.commit_oid }}
@@ -234,60 +252,119 @@ jobs:
           DOCKERHUB_REPO: ${{ steps.latest_check.outputs.dockerhub_repo }}
         run: |
           set -euo pipefail
+          has_active_sibling_release_run() {
+            local count
+            count="$(gh api "repos/${REPO}/actions/workflows/docker-release.yaml/runs?event=release&head_sha=${EXPECTED_COMMIT_OID}&per_page=20" \
+              --jq "[.workflow_runs[] | select((.id | tostring) != \"${CURRENT_RUN_ID}\" and .status != \"completed\")] | length")"
+            [ "${count:-0}" -gt 0 ]
+          }
+
           if [ "$ACTION" = "published" ]; then
             if [[ ! "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "Missing or invalid immutable digest from docker job: ${EXPECTED_DIGEST}" >&2
               exit 1
             fi
+          elif [ "$ACTION" = "released" ]; then
+            if has_active_sibling_release_run; then
+              echo "Sibling published release run is active for ${EXPECTED_COMMIT_OID}; skipping duplicate :latest promotion"
+              exit 0
+            fi
+            if ! docker buildx imagetools inspect "${GHCR_REPO}:${TAG}" --format '{{.Manifest.Digest}}' >/dev/null 2>&1; then
+              sleep 10
+              if has_active_sibling_release_run; then
+                echo "Sibling published release run started for ${EXPECTED_COMMIT_OID}; skipping duplicate :latest promotion"
+                exit 0
+              fi
+            fi
           fi
 
-          resolve_verified_digest() {
+          resolve_tag_digest() {
             local repo="$1"
             local tag="$2"
-            local expected="$3"
-            local expected_oid="$4"
             local digest
-            local revision
             digest="$(docker buildx imagetools inspect "${repo}:${tag}" --format '{{.Manifest.Digest}}')"
             if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
               echo "Failed to resolve valid immutable manifest digest for ${repo}:${tag}: ${digest}" >&2
               exit 1
             fi
-            revision="$(docker buildx imagetools inspect "${repo}:${tag}" --format '{{index .Manifest.Annotations "org.opencontainers.image.revision"}}')"
-            if [ "$revision" != "$expected_oid" ]; then
-              echo "Manifest revision for ${repo}:${tag} (${revision}) does not match verified tag commit (${expected_oid})" >&2
-              exit 1
-            fi
-            if [ -n "$expected" ] && [ "$digest" != "$expected" ]; then
-              echo "Resolved digest for ${repo}:${tag} (${digest}) does not match built digest (${expected})" >&2
-              exit 1
-            fi
             printf '%s\n' "$digest"
+          }
+
+          verify_attestation_commit() {
+            local repo="$1"
+            local digest="$2"
+            local expected_oid="$3"
+            local attest_json
+            attest_json="$(gh attestation verify "oci://${repo}@${digest}" \
+              --repo "${REPO}" \
+              --signer-workflow "${REPO}/.github/workflows/docker-release.yaml" \
+              --source-ref "refs/tags/${TAG}" \
+              --format json)"
+            if ! printf '%s\n' "$attest_json" | jq -e --arg oid "$expected_oid" \
+              'length > 0 and any(.[]; .verificationResult.signature.certificate.sourceRepositoryDigest == $oid)' >/dev/null; then
+              echo "Signed build provenance for ${repo}@${digest} does not match verified commit ${expected_oid}" >&2
+              exit 1
+            fi
+            echo "Verified signed build provenance for ${repo}@${digest} (commit ${expected_oid})"
+          }
+
+          manifest_fingerprint() {
+            local ref="$1"
+            local raw
+            raw="$(docker buildx imagetools inspect --raw "$ref" 2>/dev/null)" || return 1
+            if printf '%s\n' "$raw" | jq -e '(.manifests | type == "array") and (.manifests | length > 0)' >/dev/null 2>&1; then
+              printf '%s\n' "$raw" | jq -r '[.manifests[] | .digest] | sort | join(",")'
+            else
+              docker buildx imagetools inspect "$ref" --format '{{.Manifest.Digest}}'
+            fi
           }
 
           promote_if_changed() {
             local repo="$1"
             local digest="$2"
-            local current_latest=""
-            current_latest="$(docker buildx imagetools inspect "${repo}:latest" --format '{{.Manifest.Digest}}' 2>/dev/null || true)"
-            if [ "$current_latest" = "$digest" ]; then
-              echo "${repo}:latest already points to verified digest ${digest}; skipping redundant retag"
+            local expected_oid="$3"
+            local target_fp current_fp current_rev promoted_fp promoted_rev
+            target_fp="$(manifest_fingerprint "${repo}@${digest}")"
+            if [ -z "$target_fp" ]; then
+              echo "Failed to compute manifest fingerprint for ${repo}@${digest}" >&2
+              exit 1
+            fi
+            current_fp="$(manifest_fingerprint "${repo}:latest" || true)"
+            current_rev="$(docker buildx imagetools inspect "${repo}:latest" --format '{{index .Manifest.Annotations "org.opencontainers.image.revision"}}' 2>/dev/null || true)"
+            if [ "$current_fp" = "$target_fp" ] && [ "$current_rev" = "$expected_oid" ]; then
+              echo "${repo}:latest already matches verified manifests and revision ${expected_oid}; skipping redundant retag"
               return 0
             fi
             echo "Promoting ${repo}@${digest} -> ${repo}:latest"
-            docker buildx imagetools create -t "${repo}:latest" "${repo}@${digest}"
+            docker buildx imagetools create \
+              --annotation "index:org.opencontainers.image.revision=${expected_oid}" \
+              -t "${repo}:latest" \
+              "${repo}@${digest}"
+            promoted_fp="$(manifest_fingerprint "${repo}:latest")"
+            promoted_rev="$(docker buildx imagetools inspect "${repo}:latest" --format '{{index .Manifest.Annotations "org.opencontainers.image.revision"}}')"
+            if [ "$promoted_fp" != "$target_fp" ] || [ "$promoted_rev" != "$expected_oid" ]; then
+              echo "Post-promotion verification failed for ${repo}:latest (fp=${promoted_fp} want=${target_fp}, rev=${promoted_rev} want=${expected_oid})" >&2
+              exit 1
+            fi
+            echo "Verified ${repo}:latest matches target manifests and revision ${expected_oid}"
           }
 
-          GHCR_DIGEST="$(resolve_verified_digest "${GHCR_REPO}" "${TAG}" "${EXPECTED_DIGEST}" "${EXPECTED_COMMIT_OID}")"
+          GHCR_DIGEST="$(resolve_tag_digest "${GHCR_REPO}" "${TAG}")"
+          if [ "$ACTION" = "published" ] && [ "$GHCR_DIGEST" != "$EXPECTED_DIGEST" ]; then
+            echo "Resolved GHCR digest for ${GHCR_REPO}:${TAG} (${GHCR_DIGEST}) does not match built digest (${EXPECTED_DIGEST})" >&2
+            exit 1
+          fi
+          verify_attestation_commit "${GHCR_REPO}" "${GHCR_DIGEST}" "${EXPECTED_COMMIT_OID}"
+
           if [ "$HAS_DOCKERHUB" = "true" ]; then
-            DOCKERHUB_DIGEST="$(resolve_verified_digest "${DOCKERHUB_REPO}" "${TAG}" "${EXPECTED_DIGEST}" "${EXPECTED_COMMIT_OID}")"
+            DOCKERHUB_DIGEST="$(resolve_tag_digest "${DOCKERHUB_REPO}" "${TAG}")"
             if [ "$GHCR_DIGEST" != "$DOCKERHUB_DIGEST" ]; then
               echo "GHCR digest (${GHCR_DIGEST}) differs from Docker Hub digest (${DOCKERHUB_DIGEST}) for ${TAG}" >&2
               exit 1
             fi
           fi
 
-          promote_if_changed "${GHCR_REPO}" "${GHCR_DIGEST}"
+          promote_if_changed "${GHCR_REPO}" "${GHCR_DIGEST}" "${EXPECTED_COMMIT_OID}"
           if [ "$HAS_DOCKERHUB" = "true" ]; then
-            promote_if_changed "${DOCKERHUB_REPO}" "${DOCKERHUB_DIGEST}"
+            promote_if_changed "${DOCKERHUB_REPO}" "${DOCKERHUB_DIGEST}" "${EXPECTED_COMMIT_OID}"
           fi
