@@ -140,13 +140,16 @@ func execGitLsRemoteBounded(ctx context.Context, resolvedDir string, finalArgs, 
 	if stdoutBuf.reachedLimit {
 		return nil, errcode.Newf(errcode.UpstreamError, "git ls-remote origin output exceeded %d byte cap", maxReleaseLsRemoteBytes)
 	}
+	if errors.Is(lsCtx.Err(), context.DeadlineExceeded) {
+		return nil, wrapErrCode(errcode.ExecTimeout, "git ls-remote origin timed out", lsCtx.Err())
+	}
 	if waitErr != nil {
 		errBytes := bytes.TrimSpace(stderrBuf.buf.Bytes())
 		if creds != nil && len(errBytes) > 0 {
 			errBytes = creds.RedactSecrets(errBytes)
 		}
 		if len(errBytes) > 0 {
-			return nil, wrapErrCode(errcode.UpstreamError, "git ls-remote origin failed", fmt.Errorf("git ls-remote origin failed: %s", string(errBytes)))
+			return nil, wrapErrCode(errcode.UpstreamError, "git ls-remote origin failed", fmt.Errorf("git ls-remote origin failed: %s (%w)", string(errBytes), waitErr))
 		}
 		return nil, wrapErrCode(errcode.UpstreamError, "git ls-remote origin failed", fmt.Errorf("git ls-remote origin failed: %w", waitErr))
 	}

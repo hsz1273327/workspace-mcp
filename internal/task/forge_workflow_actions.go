@@ -382,6 +382,9 @@ func (m *Manager) workflowIssueClose(ctx context.Context, project, resolvedDir, 
 		if cErr != nil {
 			return nil, fmt.Errorf("issue #%d closed as duplicate, but posting comment failed (do not retry close; re-run issue_comment if needed): %w", req.IssueNumber, cErr)
 		}
+		if cRes.TimedOut {
+			return nil, fmt.Errorf("%w: issue #%d closed as duplicate, but posting comment timed out (do not retry close; re-run issue_comment if needed)", errcode.New(errcode.ExecTimeout, "forge issue comment timed out"), req.IssueNumber)
+		}
 		if cRes.ExitCode != 0 {
 			return nil, wrapErrCode(errcode.UpstreamError, "forge issue comment failed", fmt.Errorf("issue #%d closed as duplicate, but posting comment failed (exit %d; do not retry close; re-run issue_comment if needed): %s", req.IssueNumber, cRes.ExitCode, strings.TrimSpace(cRes.Output)))
 		}
