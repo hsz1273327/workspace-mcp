@@ -29,7 +29,7 @@ var fallbackPlaceholders = []string{
 //   - Primary defense is at the source: callers must not interpolate secret
 //     headers or raw upstream responses into error messages or logs.
 //   - Redactor covers common single-layer representations: raw literal,
-//     standard url.QueryEscape / url.PathEscape (upper and lowercase hex),
+//     standard url.QueryEscape / url.PathEscape (case-insensitive percent-hex),
 //     standard Base64 (for secrets >= 4 bytes), and standard json.Marshal
 //     string escaping.
 //   - Arbitrary multi-layer or nested mixed encodings (e.g. double/triple
@@ -38,8 +38,13 @@ var fallbackPlaceholders = []string{
 // Redactor is safe for concurrent use.
 type Redactor struct {
 	mu       sync.RWMutex
-	variants []string
+	variants []redactorVariant
 	marker   string
+}
+
+type redactorVariant struct {
+	value            string
+	percentHexInsens bool
 }
 
 // New creates a Redactor initialized with the provided secret values.
@@ -58,13 +63,13 @@ func (r *Redactor) AddValues(values ...string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	seen := make(map[string]struct{}, len(r.variants)+len(values)*4)
+	seen := make(map[redactorVariant]struct{}, len(r.variants)+len(values)*4)
 	for _, v := range r.variants {
 		seen[v] = struct{}{}
 	}
 	//Why: Copy-on-write publishes an immutable snapshot slice so concurrent
 	// Scrub* readers never race with AddValues sorting or appending.
-	next := make([]string, len(r.variants), len(r.variants)+len(values)*4)
+	next := make([]redactorVariant, len(r.variants), len(r.variants)+len(values)*4)
 	copy(next, r.variants)
 	added := false
 	for _, raw := range values {
@@ -72,7 +77,7 @@ func (r *Redactor) AddValues(values ...string) {
 			continue
 		}
 		for _, variant := range expandVariants(raw) {
-			if variant == "" {
+			if variant.value == "" {
 				continue
 			}
 			if _, ok := seen[variant]; ok {
@@ -86,10 +91,13 @@ func (r *Redactor) AddValues(values ...string) {
 	if added {
 		//Why: Longest-first ordering avoids partial matches leaving secret fragments behind.
 		sort.Slice(next, func(i, j int) bool {
-			if len(next[i]) != len(next[j]) {
-				return len(next[i]) > len(next[j])
+			if len(next[i].value) != len(next[j].value) {
+				return len(next[i].value) > len(next[j].value)
 			}
-			return next[i] < next[j]
+			if next[i].value != next[j].value {
+				return next[i].value < next[j].value
+			}
+			return next[i].percentHexInsens && !next[j].percentHexInsens
 		})
 		marker := selectSafePlaceholder(next)
 		r.variants = next
@@ -97,7 +105,7 @@ func (r *Redactor) AddValues(values ...string) {
 	}
 }
 
-func selectSafePlaceholder(variants []string) string {
+func selectSafePlaceholder(variants []redactorVariant) string {
 	for _, cand := range fallbackPlaceholders {
 		if !containsAnyVariant(cand, variants) {
 			return cand
@@ -107,39 +115,39 @@ func selectSafePlaceholder(variants []string) string {
 	return ""
 }
 
-func containsAnyVariant(s string, variants []string) bool {
-	for _, v := range variants {
-		if v != "" && strings.Contains(s, v) {
-			return true
+func containsAnyVariant(s string, variants []redactorVariant) bool {
+	for pos := 0; pos < len(s); pos++ {
+		for _, v := range variants {
+			if matchesVariantAt(s, pos, v) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
-func expandVariants(secret string) []string {
+func expandVariants(secret string) []redactorVariant {
 	qe := url.QueryEscape(secret)
 	pe := url.PathEscape(secret)
-	out := []string{
-		secret,
-		qe,
-		lowercasePercentHex(qe),
-		pe,
-		lowercasePercentHex(pe),
+	out := []redactorVariant{
+		{value: secret},
+		{value: qe, percentHexInsens: strings.ContainsRune(qe, '%')},
+		{value: pe, percentHexInsens: strings.ContainsRune(pe, '%')},
 	}
 	//Why: Only generate Base64 variants for secrets >= 4 bytes to avoid scrubbing
 	// short common ASCII substrings when tiny test tokens are registered.
 	if len(secret) >= 4 {
 		out = append(out,
-			base64.StdEncoding.EncodeToString([]byte(secret)),
-			base64.RawStdEncoding.EncodeToString([]byte(secret)),
-			base64.URLEncoding.EncodeToString([]byte(secret)),
-			base64.RawURLEncoding.EncodeToString([]byte(secret)),
+			redactorVariant{value: base64.StdEncoding.EncodeToString([]byte(secret))},
+			redactorVariant{value: base64.RawStdEncoding.EncodeToString([]byte(secret))},
+			redactorVariant{value: base64.URLEncoding.EncodeToString([]byte(secret))},
+			redactorVariant{value: base64.RawURLEncoding.EncodeToString([]byte(secret))},
 		)
 	}
 	if encoded, err := json.Marshal(secret); err == nil && len(encoded) >= 2 {
 		inner := string(encoded[1 : len(encoded)-1])
 		if inner != secret {
-			out = append(out, inner)
+			out = append(out, redactorVariant{value: inner})
 		}
 	}
 	return out
@@ -176,17 +184,54 @@ func (r *Redactor) ScrubBytes(b []byte) []byte {
 
 type redactSpan struct{ start, end int }
 
-func scrubRawSpans(s string, variants []string, marker string) string {
+func scrubRawSpans(s string, variants []redactorVariant, marker string) string {
 	var hits []redactSpan
 	for pos := 0; pos < len(s); pos++ {
 		for _, v := range variants {
-			if v != "" && len(v) <= len(s)-pos && strings.HasPrefix(s[pos:], v) {
-				hits = append(hits, redactSpan{start: pos, end: pos + len(v)})
+			if matchesVariantAt(s, pos, v) {
+				hits = append(hits, redactSpan{start: pos, end: pos + len(v.value)})
 				break
 			}
 		}
 	}
 	return applyMergedSpans(s, hits, marker)
+}
+
+func matchesVariantAt(s string, pos int, v redactorVariant) bool {
+	if v.value == "" || len(v.value) > len(s)-pos {
+		return false
+	}
+	if !v.percentHexInsens {
+		return strings.HasPrefix(s[pos:], v.value)
+	}
+	//Why: RFC 3986 percent-encoding hex digits are case-insensitive; matching
+	// only the two hex digits after '%' case-insensitively covers mixed-case
+	// encodings (e.g. %2f...%2B) while keeping literal secret characters exact.
+	sub := s[pos : pos+len(v.value)]
+	for i := 0; i < len(v.value); i++ {
+		if v.value[i] == '%' && i+2 < len(v.value) && isHexDigit(v.value[i+1]) && isHexDigit(v.value[i+2]) {
+			if sub[i] != '%' || !eqHexFold(sub[i+1], v.value[i+1]) || !eqHexFold(sub[i+2], v.value[i+2]) {
+				return false
+			}
+			i += 2
+			continue
+		}
+		if sub[i] != v.value[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func eqHexFold(a, b byte) bool {
+	return lowerHexByte(a) == lowerHexByte(b)
+}
+
+func lowerHexByte(c byte) byte {
+	if c >= 'A' && c <= 'F' {
+		return c + ('a' - 'A')
+	}
+	return c
 }
 
 func applyMergedSpans(s string, hits []redactSpan, marker string) string {
@@ -219,35 +264,6 @@ func applyMergedSpans(s string, hits []redactSpan, marker string) string {
 	}
 	b.WriteString(s[cursor:])
 	return b.String()
-}
-
-// lowercasePercentHex converts only the two hex digits following '%' to lowercase
-// while preserving literal secret characters verbatim.
-// Why: RFC 3986 percent-encoding hex digits are case-insensitive; proxies may
-// echo %2f instead of Go's uppercase %2F.
-func lowercasePercentHex(s string) string {
-	if !strings.ContainsRune(s, '%') {
-		return s
-	}
-	b := []byte(s)
-	changed := false
-	for i := 0; i+2 < len(b); i++ {
-		if b[i] == '%' && isHexDigit(b[i+1]) && isHexDigit(b[i+2]) {
-			if b[i+1] >= 'A' && b[i+1] <= 'F' {
-				b[i+1] += 'a' - 'A'
-				changed = true
-			}
-			if b[i+2] >= 'A' && b[i+2] <= 'F' {
-				b[i+2] += 'a' - 'A'
-				changed = true
-			}
-			i += 2
-		}
-	}
-	if !changed {
-		return s
-	}
-	return string(b)
 }
 
 func isHexDigit(c byte) bool {
