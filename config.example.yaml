@@ -358,9 +358,17 @@ execution:
   # 当前已接入全部 6 类受管分支（design/、feature/、fix/、review/、doc/ 与 assets/）双动作文案（branch_create 同时返回初始化引导与持续规则，switch 返回持续规则）、arch/full 审查两档文案与 docs/design/*.md 发现；
   # 未匹配的分支前缀不输出 workflow_guidance
   # 环境变量覆盖: WORKSPACE_MCP_WORKFLOW_GUIDANCE_ENABLED,
+  #              WORKSPACE_MCP_WORKFLOW_GUIDANCE_CONFIRMATION_MODE,
   #              WORKSPACE_MCP_WORKFLOW_GUIDANCE_REVIEW_LESSON_REMINDER_INTERVAL
   workflow_guidance:
     enabled: false
+    # 分支创建阶段确认模式（仅作用于 branch_create 的确认策略提示，不可降级硬门禁始终保留）:
+    #   - "owner_check"（默认）: 在 design/、feature/、fix/、doc/、assets/ 创建分支时提示先与 Owner 确认范围/约束/复现上下文并等待回复再动手
+    #   - "auto_run": 在 feature/、fix/、doc/、assets/ 创建分支时仅在工单或冻结设计契约存在矛盾或缺失关键信息时才暂停询问，否则按冻结契约自主推进；
+    #                 design/ 始终锁定为 owner_check；合并前/发版前/review/ 拆工单前/添加豁免型 Why: 注释前必须经 Owner 明确批准的硬门禁永不降级
+    # 未知值将在启动校验时 fail-closed 报错
+    # 环境变量覆盖: WORKSPACE_MCP_WORKFLOW_GUIDANCE_CONFIRMATION_MODE
+    confirmation_mode: "owner_check"
     # 同一分支累计 diff/full 审查达到该间隔倍数时输出根因归类与经验总结软提醒（默认 4，0 表示关闭）
     review_lesson_reminder_interval: 4
   # 控制面 DirectExecutor（run_python 及直跑模式下的 run_bash / start_bg）Linux Landlock LSM 沙箱配置（默认启用）

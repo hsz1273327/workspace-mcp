@@ -2,6 +2,8 @@ package config
 
 import (
 	"time"
+
+	"github.com/hsz1273327/workspace-mcp/internal/workflow"
 )
 
 // Default returns a secure-by-default baseline configuration with built-in self-hosted
@@ -90,6 +92,7 @@ func Default() *Config {
 			},
 			WorkflowGuidance: WorkflowGuidanceConfig{
 				Enabled:                      false,
+				ConfirmationMode:             string(workflow.ConfirmationModeOwnerCheck),
 				ReviewLessonReminderInterval: 4,
 			},
 			Sandbox: SandboxConfig{

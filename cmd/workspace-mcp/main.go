@@ -21,6 +21,7 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/security"
 	"github.com/hsz1273327/workspace-mcp/internal/subagent"
 	"github.com/hsz1273327/workspace-mcp/internal/task"
+	"github.com/hsz1273327/workspace-mcp/internal/workflow"
 	"github.com/hsz1273327/workspace-mcp/internal/workspace"
 )
 
@@ -232,8 +233,9 @@ func newTaskManager(cfg *config.Config, guard *security.PathGuard, router *runti
 				TemplateDir:             cfg.Execution.ControlCLI.ForgeWorkflow.TemplateDir,
 			},
 		},
-		WorkflowGuidanceEnabled:      cfg.Execution.WorkflowGuidance.Enabled,
-		ReviewLessonReminderInterval: cfg.Execution.WorkflowGuidance.ReviewLessonReminderInterval,
+		WorkflowGuidanceEnabled:          cfg.Execution.WorkflowGuidance.Enabled,
+		WorkflowGuidanceConfirmationMode: workflow.NormalizeConfirmationMode(cfg.Execution.WorkflowGuidance.ConfirmationMode),
+		ReviewLessonReminderInterval:     cfg.Execution.WorkflowGuidance.ReviewLessonReminderInterval,
 		Sandbox: security.SandboxConfig{
 			Mode:            sandboxMode,
 			ExtraROPaths:    cfg.Execution.Sandbox.ExtraROPaths,

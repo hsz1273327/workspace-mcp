@@ -11,6 +11,9 @@ func TestExecutionWorkflowGuidanceConfigDefaultYAMLAndEnv(t *testing.T) {
 	if cfg.Execution.WorkflowGuidance.Enabled {
 		t.Fatalf("expected execution.workflow_guidance.enabled default=false, got true")
 	}
+	if cfg.Execution.WorkflowGuidance.ConfirmationMode != "owner_check" {
+		t.Fatalf("expected execution.workflow_guidance.confirmation_mode default=owner_check, got %q", cfg.Execution.WorkflowGuidance.ConfirmationMode)
+	}
 	if cfg.Execution.WorkflowGuidance.ReviewLessonReminderInterval != 4 {
 		t.Fatalf("expected execution.workflow_guidance.review_lesson_reminder_interval default=4, got %d", cfg.Execution.WorkflowGuidance.ReviewLessonReminderInterval)
 	}
@@ -39,6 +42,9 @@ execution:
 	if !loaded.Execution().WorkflowGuidance.Enabled {
 		t.Fatalf("expected execution.workflow_guidance.enabled=true from YAML")
 	}
+	if loaded.Execution().WorkflowGuidance.ConfirmationMode != "owner_check" {
+		t.Fatalf("expected omitted confirmation_mode to preserve default=owner_check, got %q", loaded.Execution().WorkflowGuidance.ConfirmationMode)
+	}
 	if loaded.Execution().WorkflowGuidance.ReviewLessonReminderInterval != 4 {
 		t.Fatalf("expected omitted review_lesson_reminder_interval to preserve default=4, got %d", loaded.Execution().WorkflowGuidance.ReviewLessonReminderInterval)
 	}
@@ -56,8 +62,22 @@ execution:
 		t.Fatalf("expected explicit 0 interval to stay 0, got %d", loadedZero.Execution().WorkflowGuidance.ReviewLessonReminderInterval)
 	}
 
-	// Env overrides for both enabled and interval.
+	// Explicit YAML confirmation_mode=auto_run parses cleanly.
+	rawAutoRun := raw + "    confirmation_mode: \"auto_run\"\n"
+	if err := os.WriteFile(cfgPath, []byte(rawAutoRun), 0o600); err != nil {
+		t.Fatalf("write auto_run config: %v", err)
+	}
+	loadedAutoRun, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load(auto_run) failed: %v", err)
+	}
+	if loadedAutoRun.Execution().WorkflowGuidance.ConfirmationMode != "auto_run" {
+		t.Fatalf("expected YAML confirmation_mode=auto_run, got %q", loadedAutoRun.Execution().WorkflowGuidance.ConfirmationMode)
+	}
+
+	// Env overrides for enabled, confirmation_mode, and interval.
 	t.Setenv("WORKSPACE_MCP_WORKFLOW_GUIDANCE_ENABLED", "false")
+	t.Setenv("WORKSPACE_MCP_WORKFLOW_GUIDANCE_CONFIRMATION_MODE", "owner_check")
 	t.Setenv("WORKSPACE_MCP_WORKFLOW_GUIDANCE_REVIEW_LESSON_REMINDER_INTERVAL", "6")
 	overridden, err := Load(cfgPath)
 	if err != nil {
@@ -66,8 +86,38 @@ execution:
 	if overridden.Execution().WorkflowGuidance.Enabled {
 		t.Fatalf("expected WORKSPACE_MCP_WORKFLOW_GUIDANCE_ENABLED=false to override YAML")
 	}
+	if overridden.Execution().WorkflowGuidance.ConfirmationMode != "owner_check" {
+		t.Fatalf("expected WORKSPACE_MCP_WORKFLOW_GUIDANCE_CONFIRMATION_MODE=owner_check to override YAML, got %q", overridden.Execution().WorkflowGuidance.ConfirmationMode)
+	}
 	if overridden.Execution().WorkflowGuidance.ReviewLessonReminderInterval != 6 {
 		t.Fatalf("expected env override interval=6, got %d", overridden.Execution().WorkflowGuidance.ReviewLessonReminderInterval)
+	}
+
+	// Unknown confirmation_mode values (including removed model_check) must fail closed via env.
+	for _, badMode := range []string{"model_check", "invalid"} {
+		t.Setenv("WORKSPACE_MCP_WORKFLOW_GUIDANCE_CONFIRMATION_MODE", badMode)
+		if _, err := Load(cfgPath); err == nil {
+			t.Fatalf("expected invalid confirmation_mode %q to fail validation", badMode)
+		}
+	}
+	// Explicit whitespace-only YAML confirmation_mode must also fail closed.
+	t.Setenv("WORKSPACE_MCP_WORKFLOW_GUIDANCE_CONFIRMATION_MODE", "")
+	rawBlankMode := raw + "    confirmation_mode: \"   \"\n"
+	blankModePath := filepath.Join(dir, "config-blank-mode.yaml")
+	if err := os.WriteFile(blankModePath, []byte(rawBlankMode), 0o600); err != nil {
+		t.Fatalf("write blank confirmation_mode config: %v", err)
+	}
+	if _, err := Load(blankModePath); err == nil {
+		t.Fatalf("expected whitespace-only YAML confirmation_mode to fail validation")
+	}
+
+	t.Setenv("WORKSPACE_MCP_WORKFLOW_GUIDANCE_CONFIRMATION_MODE", "auto_run")
+	overriddenAuto, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load(env auto_run) failed: %v", err)
+	}
+	if overriddenAuto.Execution().WorkflowGuidance.ConfirmationMode != "auto_run" {
+		t.Fatalf("expected env confirmation_mode=auto_run, got %q", overriddenAuto.Execution().WorkflowGuidance.ConfirmationMode)
 	}
 
 	// Negative interval must fail closed at startup validation.

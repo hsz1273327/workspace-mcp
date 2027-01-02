@@ -17,6 +17,7 @@ import (
 	"github.com/hsz1273327/workspace-mcp/internal/procutil"
 	"github.com/hsz1273327/workspace-mcp/internal/runtime"
 	"github.com/hsz1273327/workspace-mcp/internal/security"
+	"github.com/hsz1273327/workspace-mcp/internal/workflow"
 )
 
 const (
@@ -36,20 +37,21 @@ var (
 
 // Limits bounds sync and background task execution, resource retention, and control-plane CLI policy.
 type Limits struct {
-	DefaultSyncTimeout      time.Duration
-	MaxSyncTimeout          time.Duration
-	MaxSyncTasks            int
-	MaxBGTasks              int
-	MaxRetainedBGTasks      int
-	BGTaskRetention         time.Duration
-	DefaultBGTimeout        time.Duration
-	MaxBGTimeout            time.Duration
-	DefaultBGWaitTimeout    time.Duration
-	MaxBGWaitTimeout        time.Duration
-	BGWaitProgressInterval  time.Duration
-	TaskLogRetention        time.Duration
-	ControlCLI              ControlCLIPolicy
-	WorkflowGuidanceEnabled bool
+	DefaultSyncTimeout               time.Duration
+	MaxSyncTimeout                   time.Duration
+	MaxSyncTasks                     int
+	MaxBGTasks                       int
+	MaxRetainedBGTasks               int
+	BGTaskRetention                  time.Duration
+	DefaultBGTimeout                 time.Duration
+	MaxBGTimeout                     time.Duration
+	DefaultBGWaitTimeout             time.Duration
+	MaxBGWaitTimeout                 time.Duration
+	BGWaitProgressInterval           time.Duration
+	TaskLogRetention                 time.Duration
+	ControlCLI                       ControlCLIPolicy
+	WorkflowGuidanceEnabled          bool
+	WorkflowGuidanceConfirmationMode workflow.ConfirmationMode
 	//Why: 0 explicitly disables the periodic diff/full review lesson reminder
 	// while config.Default() supplies the default interval (4).
 	ReviewLessonReminderInterval int
@@ -402,6 +404,15 @@ func (m *Manager) dispatchNotification(event notify.TaskCompletionEvent) {
 // responses and completion notifications are enabled on this manager.
 func (m *Manager) WorkflowGuidanceEnabled() bool {
 	return m != nil && m.limits.WorkflowGuidanceEnabled
+}
+
+// WorkflowGuidanceConfirmationMode returns the effective confirmation mode for
+// opt-in workflow_guidance, failing safe to owner_check when unset or invalid.
+func (m *Manager) WorkflowGuidanceConfirmationMode() workflow.ConfirmationMode {
+	if m == nil {
+		return workflow.ConfirmationModeOwnerCheck
+	}
+	return workflow.NormalizeConfirmationMode(string(m.limits.WorkflowGuidanceConfirmationMode))
 }
 
 // TouchActivity refreshes the idle timestamp of an already-tracked Dev Container when

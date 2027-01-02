@@ -18,6 +18,10 @@ import (
 )
 
 func newTestManagerWithGuidance(t *testing.T, enabled bool) (*Manager, string) {
+	return newTestManagerWithGuidanceMode(t, enabled, "")
+}
+
+func newTestManagerWithGuidanceMode(t *testing.T, enabled bool, mode workflow.ConfirmationMode) (*Manager, string) {
 	t.Helper()
 	root := t.TempDir()
 	projDir := filepath.Join(root, "github.com", "org", "demo")
@@ -31,14 +35,15 @@ func newTestManagerWithGuidance(t *testing.T, enabled bool) (*Manager, string) {
 	router := runtime.NewRouter(runtime.ModeDirect, nil, "")
 	output := security.NewOutputProcessor(t.TempDir(), 4096, []string{"SECRET", "TOKEN"})
 	mgr := NewManager(guard, router, output, Limits{
-		DefaultSyncTimeout:      5 * time.Second,
-		MaxSyncTimeout:          10 * time.Second,
-		MaxBGTasks:              4,
-		MaxRetainedBGTasks:      2,
-		DefaultBGTimeout:        30 * time.Second,
-		MaxBGTimeout:            time.Minute,
-		TaskLogRetention:        time.Hour,
-		WorkflowGuidanceEnabled: enabled,
+		DefaultSyncTimeout:               5 * time.Second,
+		MaxSyncTimeout:                   10 * time.Second,
+		MaxBGTasks:                       4,
+		MaxRetainedBGTasks:               2,
+		DefaultBGTimeout:                 30 * time.Second,
+		MaxBGTimeout:                     time.Minute,
+		TaskLogRetention:                 time.Hour,
+		WorkflowGuidanceEnabled:          enabled,
+		WorkflowGuidanceConfirmationMode: mode,
 	})
 	return mgr, "github.com/org/demo"
 }
@@ -139,7 +144,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create (enabled): %v", err)
 	}
-	wantDesignCreate := workflow.DesignBranchCreateGuidance + " " + workflow.DesignBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	wantDesignCreate := workflow.DesignBranchCreateGuidance + " " + workflow.DesignConfirmationPolicy + " " + workflow.DesignBranchSwitchGuidance + " Design docs: v0.6.0.md."
 	if res.ExitCode != 0 || res.WorkflowGuidance != wantDesignCreate {
 		t.Fatalf("expected design create+switch guidance + single doc hint, got exit=%d guidance=%q want=%q", res.ExitCode, res.WorkflowGuidance, wantDesignCreate)
 	}
@@ -154,7 +159,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create feature/on-check: %v", err)
 	}
-	wantFeatureCreate := workflow.FeatureBranchCreateGuidance + " " + workflow.FeatureBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	wantFeatureCreate := workflow.FeatureBranchCreateGuidance + " " + workflow.ConfirmationPolicyOwnerCheck + " " + workflow.FeatureBranchSwitchGuidance + " Design docs: v0.6.0.md."
 	if res.ExitCode != 0 || res.WorkflowGuidance != wantFeatureCreate {
 		t.Fatalf("expected feature create+switch guidance + single doc hint, got exit=%d guidance=%q want=%q", res.ExitCode, res.WorkflowGuidance, wantFeatureCreate)
 	}
@@ -201,7 +206,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create fix/on-check: %v", err)
 	}
-	wantFixCreate := workflow.FixBranchCreateGuidance + " " + workflow.FixBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	wantFixCreate := workflow.FixBranchCreateGuidance + " " + workflow.ConfirmationPolicyOwnerCheck + " " + workflow.FixBranchSwitchGuidance + " Design docs: v0.6.0.md."
 	if res.ExitCode != 0 || res.WorkflowGuidance != wantFixCreate {
 		t.Fatalf("expected fix create+switch guidance + single doc hint, got exit=%d guidance=%q want=%q", res.ExitCode, res.WorkflowGuidance, wantFixCreate)
 	}
@@ -262,7 +267,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create assets/: %v", err)
 	}
-	wantAssetsCreate := workflow.AssetsBranchCreateGuidance + " " + workflow.AssetsBranchSwitchGuidance
+	wantAssetsCreate := workflow.AssetsBranchCreateGuidance + " " + workflow.ConfirmationPolicyOwnerCheck + " " + workflow.AssetsBranchSwitchGuidance
 	if res.ExitCode != 0 || res.WorkflowGuidance != wantAssetsCreate {
 		t.Fatalf("expected exact assets create+switch guidance, got exit=%d guidance=%q want=%q", res.ExitCode, res.WorkflowGuidance, wantAssetsCreate)
 	}
@@ -289,7 +294,7 @@ func TestGitWorkflowGuidanceOptInAndGating(t *testing.T) {
 	if err != nil {
 		t.Fatalf("branch_create doc/: %v", err)
 	}
-	wantDocCreate := workflow.DocBranchCreateGuidance + " " + workflow.DocBranchSwitchGuidance
+	wantDocCreate := workflow.DocBranchCreateGuidance + " " + workflow.ConfirmationPolicyOwnerCheck + " " + workflow.DocBranchSwitchGuidance
 	if res.ExitCode != 0 || res.WorkflowGuidance != wantDocCreate {
 		t.Fatalf("expected exact doc create+switch guidance, got exit=%d guidance=%q want=%q", res.ExitCode, res.WorkflowGuidance, wantDocCreate)
 	}
@@ -386,5 +391,64 @@ func TestManagerWorkflowGuidanceEnabledAndNotificationRedaction(t *testing.T) {
 		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for dispatched notification")
+	}
+}
+
+func TestGitWorkflowGuidanceConfirmationModes(t *testing.T) {
+	ctx := context.Background()
+
+	// Default/unset mode falls back to owner_check.
+	defaultMgr, _ := newTestManagerWithGuidanceMode(t, true, "")
+	defer defaultMgr.Shutdown()
+	if got := defaultMgr.WorkflowGuidanceConfirmationMode(); got != workflow.ConfirmationModeOwnerCheck {
+		t.Fatalf("default WorkflowGuidanceConfirmationMode() = %q, want %q", got, workflow.ConfirmationModeOwnerCheck)
+	}
+
+	// auto_run manager emits auto_run policy on feature/ branch_create,
+	// keeps design/ locked to owner_check, and omits confirmation policy on switch.
+	autoMgr, proj := newTestManagerWithGuidanceMode(t, true, workflow.ConfirmationModeAutoRun)
+	defer autoMgr.Shutdown()
+	if got := autoMgr.WorkflowGuidanceConfirmationMode(); got != workflow.ConfirmationModeAutoRun {
+		t.Fatalf("auto_run WorkflowGuidanceConfirmationMode() = %q, want %q", got, workflow.ConfirmationModeAutoRun)
+	}
+	repoDir := filepath.Join(autoMgr.guard.Root(), filepath.FromSlash(proj))
+	initGitRepoForGuidanceTest(t, repoDir)
+
+	res, err := autoMgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+		Action:  "branch_create",
+		Project: proj,
+		WorkDir: proj,
+		Branch:  "feature/auto-demo",
+	})
+	if err != nil {
+		t.Fatalf("branch_create feature/auto-demo: %v", err)
+	}
+	wantFeatureAuto := workflow.FeatureBranchCreateGuidance + " " + workflow.ConfirmationPolicyAutoRun + " " + workflow.FeatureBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	if res.ExitCode != 0 || res.WorkflowGuidance != wantFeatureAuto {
+		t.Fatalf("feature/ auto_run branch_create mismatch:\ngot:  %q\nwant: %q", res.WorkflowGuidance, wantFeatureAuto)
+	}
+
+	res, err = autoMgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+		Action:  "branch_create",
+		Project: proj,
+		WorkDir: proj,
+		Branch:  "design/auto-lock",
+	})
+	if err != nil {
+		t.Fatalf("branch_create design/auto-lock: %v", err)
+	}
+	wantDesignLocked := workflow.DesignBranchCreateGuidance + " " + workflow.DesignConfirmationPolicy + " " + workflow.DesignBranchSwitchGuidance + " Design docs: v0.6.0.md."
+	if res.ExitCode != 0 || res.WorkflowGuidance != wantDesignLocked {
+		t.Fatalf("design/ auto_run branch_create must stay locked to owner_check:\ngot:  %q\nwant: %q", res.WorkflowGuidance, wantDesignLocked)
+	}
+
+	res, err = autoMgr.RunGitWorkflow(ctx, GitWorkflowRequest{
+		Action:  "switch",
+		Project: proj,
+		WorkDir: proj,
+		Branch:  "feature/auto-demo",
+	})
+	if err != nil || res.ExitCode != 0 || strings.Contains(res.WorkflowGuidance, "Confirmation policy") {
+		t.Fatalf("switch under auto_run should omit confirmation policy, err=%v exit=%d guidance=%q", err, res.ExitCode, res.WorkflowGuidance)
 	}
 }
