@@ -22,16 +22,12 @@ var (
 	pidfdOpenFn       = unix.PidfdOpen
 	pidfdSendSignalFn = unix.PidfdSendSignal
 	waitidPidfdFn     = func(fd int) error {
-		for {
-			err := unix.Waitid(unix.P_PIDFD, fd, &unix.Siginfo{}, unix.WEXITED|unix.WNOHANG, nil)
-			if !errors.Is(err, unix.EINTR) {
-				return err
-			}
-		}
+		return unix.Waitid(unix.P_PIDFD, fd, &unix.Siginfo{}, unix.WEXITED|unix.WNOHANG, nil)
 	}
-	procSelfHasPidfdForPIDFn = procSelfHasPidfdForPID
-	linuxClonePidfdUsableFn  = probeLinuxClonePidfdUsable
-	resolveTrueBinaryFn      = resolveTrueBinary
+	procSelfHasPidfdForPIDFn   = procSelfHasPidfdForPID
+	probeProcessKernelHandleFn = probeProcessKernelHandle
+	linuxClonePidfdUsableFn    = probeLinuxClonePidfdUsable
+	resolveTrueBinaryFn        = resolveTrueBinary
 )
 
 type pidfdProbeState int32
@@ -122,8 +118,11 @@ func probeLinuxClonePidfdUsable() pidfdProbeState {
 		}
 		return pidfdStateUnknown
 	}
-	hasHandle := processHasKernelHandleFn(cmd)
+	hasHandle, inspectErr := probeProcessKernelHandleFn(cmd)
 	_ = cmd.Wait()
+	if inspectErr != nil {
+		return pidfdStateUnknown
+	}
 	if hasHandle {
 		return pidfdStateSupported
 	}
@@ -154,6 +153,13 @@ func linuxPidfdUsable() bool {
 	}
 }
 
+func probeProcessKernelHandle(cmd *exec.Cmd) (bool, error) {
+	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 || cmd.ProcessState != nil {
+		return false, nil
+	}
+	return procSelfHasPidfdForPIDFn(cmd.Process.Pid)
+}
+
 // processHasKernelHandle verifies that Go's os.Process actually holds an open
 // Linux pidfd handle for cmd.Process.Pid (meaning Go's full checkPidfd probe —
 // pidfd_open, waitid(P_PIDFD), pidfd_send_signal, and clone(CLONE_PIDFD) —
@@ -161,35 +167,43 @@ func linuxPidfdUsable() bool {
 // and BEFORE PinProcessGroup(cmd) or cmd.Wait() so no local ProcessGroupPin fd
 // aliases Go's internal pidfd.
 func processHasKernelHandle(cmd *exec.Cmd) bool {
-	if cmd == nil || cmd.Process == nil || cmd.Process.Pid <= 0 || cmd.ProcessState != nil {
-		return false
-	}
-	return procSelfHasPidfdForPIDFn(cmd.Process.Pid)
+	hasHandle, err := probeProcessKernelHandle(cmd)
+	return err == nil && hasHandle
 }
 
-func procSelfHasPidfdForPID(pid int) bool {
+func procSelfHasPidfdForPID(pid int) (bool, error) {
 	entries, err := os.ReadDir("/proc/self/fd")
 	if err != nil {
-		return false
+		return false, err
 	}
 	wantLine := "Pid:\t" + strconv.Itoa(pid)
+	var inspectErr error
 	for _, entry := range entries {
 		name := entry.Name()
 		target, err := os.Readlink("/proc/self/fd/" + name)
-		if err != nil || target != "anon_inode:[pidfd]" {
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) && inspectErr == nil {
+				inspectErr = err
+			}
+			continue
+		}
+		if target != "anon_inode:[pidfd]" {
 			continue
 		}
 		info, err := os.ReadFile("/proc/self/fdinfo/" + name)
 		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) && inspectErr == nil {
+				inspectErr = err
+			}
 			continue
 		}
 		for _, line := range strings.Split(string(info), "\n") {
 			if strings.TrimSpace(line) == wantLine {
-				return true
+				return true, nil
 			}
 		}
 	}
-	return false
+	return false, inspectErr
 }
 
 // ProcessGroupPin holds a Linux pidfd referencing a started command leader for

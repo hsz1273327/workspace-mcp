@@ -207,11 +207,13 @@ func TestProbeLinuxPidfdUsableRequiresClonePidfdHandle(t *testing.T) {
 	origSend := pidfdSendSignalFn
 	origWait := waitidPidfdFn
 	origHandle := processHasKernelHandleFn
+	origProbeHandle := probeProcessKernelHandleFn
 	origUsable := linuxPidfdUsableFn
 	defer func() {
 		pidfdSendSignalFn = origSend
 		waitidPidfdFn = origWait
 		processHasKernelHandleFn = origHandle
+		probeProcessKernelHandleFn = origProbeHandle
 		linuxPidfdUsableFn = origUsable
 	}()
 
@@ -221,6 +223,7 @@ func TestProbeLinuxPidfdUsableRequiresClonePidfdHandle(t *testing.T) {
 	pidfdSendSignalFn = func(int, unix.Signal, *unix.Siginfo, int) error { return nil }
 	waitidPidfdFn = func(int) error { return unix.ECHILD }
 	processHasKernelHandleFn = func(_ *exec.Cmd) bool { return false }
+	probeProcessKernelHandleFn = func(_ *exec.Cmd) (bool, error) { return false, nil }
 	linuxPidfdUsableFn = probeLinuxPidfdUsable
 
 	if probeLinuxPidfdUsable() {
@@ -235,6 +238,8 @@ func TestLinuxPidfdUsableRetriesEINTRAndAvoidsPermanentTransientNegativeCache(t 
 	origOpen := pidfdOpenFn
 	origSend := pidfdSendSignalFn
 	origWait := waitidPidfdFn
+	origProcSelf := procSelfHasPidfdForPIDFn
+	origProbeHandle := probeProcessKernelHandleFn
 	origClone := linuxClonePidfdUsableFn
 	origResolve := resolveTrueBinaryFn
 	origState := linuxPidfdProbeState.Load()
@@ -242,13 +247,20 @@ func TestLinuxPidfdUsableRetriesEINTRAndAvoidsPermanentTransientNegativeCache(t 
 		pidfdOpenFn = origOpen
 		pidfdSendSignalFn = origSend
 		waitidPidfdFn = origWait
+		procSelfHasPidfdForPIDFn = origProcSelf
+		probeProcessKernelHandleFn = origProbeHandle
 		linuxClonePidfdUsableFn = origClone
 		resolveTrueBinaryFn = origResolve
 		linuxPidfdProbeState.Store(origState)
 	}()
 
+	openStubFD := func(int, int) (int, error) {
+		return unix.Open("/dev/null", unix.O_RDONLY|unix.O_CLOEXEC, 0)
+	}
+
 	// 1. waitidPidfdFn returning EINTR transiently must be retried and succeed.
 	waitCalls := 0
+	pidfdOpenFn = openStubFD
 	pidfdSendSignalFn = func(int, unix.Signal, *unix.Siginfo, int) error { return nil }
 	waitidPidfdFn = func(int) error {
 		waitCalls++
@@ -287,18 +299,29 @@ func TestLinuxPidfdUsableRetriesEINTRAndAvoidsPermanentTransientNegativeCache(t 
 		{
 			name: "clone_probe_missing_true_binary",
 			setup: func() {
-				pidfdOpenFn = origOpen
+				pidfdOpenFn = openStubFD
 				resolveTrueBinaryFn = func() (string, error) { return "", exec.ErrNotFound }
+				linuxClonePidfdUsableFn = probeLinuxClonePidfdUsable
+			},
+		},
+		{
+			name: "clone_probe_proc_inspect_EMFILE",
+			setup: func() {
+				pidfdOpenFn = openStubFD
+				procSelfHasPidfdForPIDFn = func(int) (bool, error) { return false, unix.EMFILE }
+				probeProcessKernelHandleFn = probeProcessKernelHandle
 				linuxClonePidfdUsableFn = probeLinuxClonePidfdUsable
 			},
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			linuxPidfdProbeState.Store(int32(pidfdStateUnknown))
-			pidfdOpenFn = origOpen
+			pidfdOpenFn = openStubFD
 			pidfdSendSignalFn = func(int, unix.Signal, *unix.Siginfo, int) error { return nil }
 			waitidPidfdFn = func(int) error { return unix.ECHILD }
 			resolveTrueBinaryFn = origResolve
+			procSelfHasPidfdForPIDFn = origProcSelf
+			probeProcessKernelHandleFn = origProbeHandle
 			linuxClonePidfdUsableFn = func() pidfdProbeState { return pidfdStateSupported }
 			tc.setup()
 
@@ -306,8 +329,10 @@ func TestLinuxPidfdUsableRetriesEINTRAndAvoidsPermanentTransientNegativeCache(t 
 				t.Fatalf("%s: expected false during transient failure", tc.name)
 			}
 			// Restore healthy hooks; subsequent call must recover to true.
-			pidfdOpenFn = origOpen
+			pidfdOpenFn = openStubFD
 			resolveTrueBinaryFn = origResolve
+			procSelfHasPidfdForPIDFn = origProcSelf
+			probeProcessKernelHandleFn = origProbeHandle
 			linuxClonePidfdUsableFn = func() pidfdProbeState { return pidfdStateSupported }
 			if !linuxPidfdUsable() {
 				t.Fatalf("%s: transient failure was permanently negative-cached", tc.name)
