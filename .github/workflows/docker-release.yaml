@@ -5,8 +5,9 @@ on:
     # Why: GitHub emits published on initial publish (including prereleases) and
     # released on both initial stable publish and prerelease-to-stable promotion.
     # Build and attest :TAG only on published; promote-latest verifies the signed
-    # GitHub build provenance attestation against refs/tags/$TAG^{commit} before
-    # updating :latest, and skips on released when a sibling published run is active.
+    # GitHub build provenance attestation against refs/tags/$TAG^{commit} (waiting
+    # up to a bounded timeout on released if the published build is still running)
+    # before idempotently updating :latest.
     types: [published, released]
 
 permissions:
@@ -136,10 +137,10 @@ jobs:
     needs: docker
     # Why: Run after docker succeeds on published, and when docker is skipped on
     # released (prerelease promoted to stable or sibling stable-publish event).
-    # Every path independently verifies HEAD == refs/tags/$TAG^{commit} and binds
-    # the promoted digest to that commit OID via signed GitHub build provenance
-    # attestation (plus sibling-run deduplication on released) before updating
-    # :latest.
+    # Every path independently verifies HEAD == refs/tags/$TAG^{commit}, waits up
+    # to a bounded timeout on released for the attested :TAG manifest, verifies
+    # signed build provenance against the commit OID, and idempotently promotes
+    # :latest so neither stable publish nor mid-build prerelease promotion drops it.
     if: >-
       ${{
         !cancelled() &&
@@ -154,7 +155,6 @@ jobs:
       contents: read
       packages: write
       attestations: read
-      actions: read
     # Why: Serialize :latest tag updates and verify against the GitHub Releases API
     # that this tag is still the newest stable release before promoting :latest,
     # preventing out-of-order concurrent builds from regressing :latest.
@@ -243,41 +243,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REPO: ${{ github.repository }}
           ACTION: ${{ github.event.action }}
-          CURRENT_RUN_ID: ${{ github.run_id }}
           TAG: ${{ github.event.release.tag_name }}
           EXPECTED_DIGEST: ${{ needs.docker.outputs.digest }}
           EXPECTED_COMMIT_OID: ${{ steps.verify_tag.outputs.commit_oid }}
           GHCR_REPO: ${{ steps.latest_check.outputs.ghcr_repo }}
           HAS_DOCKERHUB: ${{ steps.latest_check.outputs.has_dockerhub }}
           DOCKERHUB_REPO: ${{ steps.latest_check.outputs.dockerhub_repo }}
+          WAIT_TIMEOUT_SEC: "1200"
+          WAIT_INTERVAL_SEC: "15"
         run: |
           set -euo pipefail
-          has_active_sibling_release_run() {
-            local count
-            count="$(gh api "repos/${REPO}/actions/workflows/docker-release.yaml/runs?event=release&head_sha=${EXPECTED_COMMIT_OID}&per_page=20" \
-              --jq "[.workflow_runs[] | select((.id | tostring) != \"${CURRENT_RUN_ID}\" and .status != \"completed\")] | length")"
-            [ "${count:-0}" -gt 0 ]
-          }
-
-          if [ "$ACTION" = "published" ]; then
-            if [[ ! "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
-              echo "Missing or invalid immutable digest from docker job: ${EXPECTED_DIGEST}" >&2
-              exit 1
-            fi
-          elif [ "$ACTION" = "released" ]; then
-            if has_active_sibling_release_run; then
-              echo "Sibling published release run is active for ${EXPECTED_COMMIT_OID}; skipping duplicate :latest promotion"
-              exit 0
-            fi
-            if ! docker buildx imagetools inspect "${GHCR_REPO}:${TAG}" --format '{{.Manifest.Digest}}' >/dev/null 2>&1; then
-              sleep 10
-              if has_active_sibling_release_run; then
-                echo "Sibling published release run started for ${EXPECTED_COMMIT_OID}; skipping duplicate :latest promotion"
-                exit 0
-              fi
-            fi
-          fi
-
           resolve_tag_digest() {
             local repo="$1"
             local tag="$2"
@@ -294,18 +269,42 @@ jobs:
             local repo="$1"
             local digest="$2"
             local expected_oid="$3"
-            local attest_json
-            attest_json="$(gh attestation verify "oci://${repo}@${digest}" \
+            gh attestation verify "oci://${repo}@${digest}" \
               --repo "${REPO}" \
               --signer-workflow "${REPO}/.github/workflows/docker-release.yaml" \
               --source-ref "refs/tags/${TAG}" \
-              --format json)"
-            if ! printf '%s\n' "$attest_json" | jq -e --arg oid "$expected_oid" \
-              'length > 0 and any(.[]; .verificationResult.signature.certificate.sourceRepositoryDigest == $oid)' >/dev/null; then
-              echo "Signed build provenance for ${repo}@${digest} does not match verified commit ${expected_oid}" >&2
-              exit 1
-            fi
+              --source-digest "${expected_oid}" \
+              --deny-self-hosted-runners >/dev/null
             echo "Verified signed build provenance for ${repo}@${digest} (commit ${expected_oid})"
+          }
+
+          wait_for_attested_tag() {
+            local timeout="${WAIT_TIMEOUT_SEC:-1200}"
+            local interval="${WAIT_INTERVAL_SEC:-15}"
+            local deadline=$(( $(date +%s) + timeout ))
+            local attempt=0
+            while true; do
+              attempt=$(( attempt + 1 ))
+              local ghcr_digest=""
+              if ghcr_digest="$(resolve_tag_digest "${GHCR_REPO}" "${TAG}" 2>/dev/null)" && \
+                 verify_attestation_commit "${GHCR_REPO}" "${ghcr_digest}" "${EXPECTED_COMMIT_OID}" >/dev/null 2>&1; then
+                if [ "$HAS_DOCKERHUB" != "true" ]; then
+                  return 0
+                fi
+                local dh_digest=""
+                if dh_digest="$(resolve_tag_digest "${DOCKERHUB_REPO}" "${TAG}" 2>/dev/null)" && \
+                   [ "$ghcr_digest" = "$dh_digest" ]; then
+                  return 0
+                fi
+              fi
+              if [ "$(date +%s)" -ge "$deadline" ]; then
+                echo "Timed out after ${timeout}s (${attempt} attempts) waiting for attested ${TAG} manifest matching ${EXPECTED_COMMIT_OID}" >&2
+                return 1
+              fi
+              if [ "$interval" -gt 0 ]; then
+                sleep "$interval"
+              fi
+            done
           }
 
           manifest_fingerprint() {
@@ -348,6 +347,15 @@ jobs:
             fi
             echo "Verified ${repo}:latest matches target manifests and revision ${expected_oid}"
           }
+
+          if [ "$ACTION" = "published" ]; then
+            if [[ ! "$EXPECTED_DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "Missing or invalid immutable digest from docker job: ${EXPECTED_DIGEST}" >&2
+              exit 1
+            fi
+          elif [ "$ACTION" = "released" ]; then
+            wait_for_attested_tag
+          fi
 
           GHCR_DIGEST="$(resolve_tag_digest "${GHCR_REPO}" "${TAG}")"
           if [ "$ACTION" = "published" ] && [ "$GHCR_DIGEST" != "$EXPECTED_DIGEST" ]; then
