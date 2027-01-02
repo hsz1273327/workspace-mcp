@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os/exec"
 	"strings"
 
 	"github.com/hsz1273327/workspace-mcp/internal/errcode"
@@ -23,7 +22,7 @@ func wrapErrCode(code errcode.Code, summary string, err error) error {
 	if errors.Is(err, context.DeadlineExceeded) {
 		return fmt.Errorf("%w: %w", errcode.New(errcode.ExecTimeout, "operation timed out"), err)
 	}
-	if errors.Is(err, exec.ErrNotFound) {
+	if isExecNotFound(err) {
 		return err
 	}
 	return fmt.Errorf("%w: %w", errcode.New(code, summary), err)

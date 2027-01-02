@@ -490,3 +490,9 @@ func (m *Manager) prepareDevContainerCommand(
 	}
 	return executor.PrepareCommand(ctx, spec)
 }
+
+// isExecNotFound reports whether err wraps os/exec.ErrNotFound so non-subprocess
+// helper files can preserve missing-CLI sentinels without importing os/exec.
+func isExecNotFound(err error) bool {
+	return errors.Is(err, exec.ErrNotFound)
+}
