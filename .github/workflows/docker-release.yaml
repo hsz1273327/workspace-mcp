@@ -269,12 +269,14 @@ jobs:
             local repo="$1"
             local digest="$2"
             local expected_oid="$3"
-            gh attestation verify "oci://${repo}@${digest}" \
+            if ! gh attestation verify "oci://${repo}@${digest}" \
               --repo "${REPO}" \
               --signer-workflow "${REPO}/.github/workflows/docker-release.yaml" \
               --source-ref "refs/tags/${TAG}" \
               --source-digest "${expected_oid}" \
-              --deny-self-hosted-runners >/dev/null
+              --deny-self-hosted-runners >/dev/null; then
+              return 1
+            fi
             echo "Verified signed build provenance for ${repo}@${digest} (commit ${expected_oid})"
           }
 
@@ -318,6 +320,12 @@ jobs:
             fi
           }
 
+          manifest_revision() {
+            local ref="$1"
+            docker buildx imagetools inspect --raw "$ref" 2>/dev/null \
+              | jq -r '.annotations["org.opencontainers.image.revision"] // ""'
+          }
+
           promote_if_changed() {
             local repo="$1"
             local digest="$2"
@@ -329,7 +337,7 @@ jobs:
               exit 1
             fi
             current_fp="$(manifest_fingerprint "${repo}:latest" || true)"
-            current_rev="$(docker buildx imagetools inspect "${repo}:latest" --format '{{index .Manifest.Annotations "org.opencontainers.image.revision"}}' 2>/dev/null || true)"
+            current_rev="$(manifest_revision "${repo}:latest" || true)"
             if [ "$current_fp" = "$target_fp" ] && [ "$current_rev" = "$expected_oid" ]; then
               echo "${repo}:latest already matches verified manifests and revision ${expected_oid}; skipping redundant retag"
               return 0
@@ -340,7 +348,7 @@ jobs:
               -t "${repo}:latest" \
               "${repo}@${digest}"
             promoted_fp="$(manifest_fingerprint "${repo}:latest")"
-            promoted_rev="$(docker buildx imagetools inspect "${repo}:latest" --format '{{index .Manifest.Annotations "org.opencontainers.image.revision"}}')"
+            promoted_rev="$(manifest_revision "${repo}:latest")"
             if [ "$promoted_fp" != "$target_fp" ] || [ "$promoted_rev" != "$expected_oid" ]; then
               echo "Post-promotion verification failed for ${repo}:latest (fp=${promoted_fp} want=${target_fp}, rev=${promoted_rev} want=${expected_oid})" >&2
               exit 1

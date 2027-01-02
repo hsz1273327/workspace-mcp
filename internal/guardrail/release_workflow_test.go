@@ -233,9 +233,7 @@ if [ "$1" = "buildx" ] && [ "$2" = "imagetools" ] && [ "$3" = "inspect" ]; then
     fi
     if [ -z "$fp" ]; then exit 1; fi
     if [ "$raw" -eq 1 ]; then
-      printf '{"manifests":[{"digest":"%s"}]}\n' "$fp"
-    elif [[ "$fmt" == *"Annotations"* ]]; then
-      printf '%s\n' "$rev"
+      printf '{"manifests":[{"digest":"%s"}],"annotations":{"org.opencontainers.image.revision":"%s"}}\n' "$fp" "$rev"
     else
       printf '%s\n' "$fp"
     fi
@@ -287,6 +285,15 @@ exit 1
 set -euo pipefail
 printf 'gh %s\n' "$*" >> "${STUB_STATE}/calls.log"
 if [ "$1" = "attestation" ] && [ "$2" = "verify" ]; then
+  attest_count_file="${STUB_STATE}/attest_count"
+  acnt=0
+  if [ -f "$attest_count_file" ]; then acnt="$(cat "$attest_count_file")"; fi
+  acnt=$((acnt + 1))
+  printf '%s' "$acnt" > "$attest_count_file"
+  if [ "$acnt" -le "${STUB_ATTEST_FAIL_ATTEMPTS:-0}" ]; then
+    echo "attestation not yet published (attempt ${acnt})" >&2
+    exit 1
+  fi
   if [ "${STUB_ATTEST_OK:-true}" != "true" ]; then
     echo "attestation verification failed" >&2
     exit 1
@@ -354,6 +361,15 @@ func TestPromoteLatestGateAllowAndDeny(t *testing.T) {
 			wantCreateCall: true,
 		},
 		{
+			name: "allow_released_waits_for_attestation_then_promotes",
+			extraEnv: []string{
+				"ACTION=released", "EXPECTED_DIGEST=", "STUB_GHCR_DIGEST=" + validDigest,
+				"STUB_ATTEST_FAIL_ATTEMPTS=2", "WAIT_TIMEOUT_SEC=2", "WAIT_INTERVAL_SEC=0",
+			},
+			wantAllow:      true,
+			wantCreateCall: true,
+		},
+		{
 			name: "allow_dual_registry_matching_digests",
 			extraEnv: []string{
 				"ACTION=published", "EXPECTED_DIGEST=" + validDigest,
@@ -390,6 +406,15 @@ func TestPromoteLatestGateAllowAndDeny(t *testing.T) {
 			wantCreateCall: false,
 		},
 		{
+			name: "deny_released_timeout_when_attestation_never_succeeds",
+			extraEnv: []string{
+				"ACTION=released", "EXPECTED_DIGEST=", "STUB_GHCR_DIGEST=" + validDigest,
+				"STUB_ATTEST_OK=false", "WAIT_TIMEOUT_SEC=0", "WAIT_INTERVAL_SEC=0",
+			},
+			wantAllow:      false,
+			wantCreateCall: false,
+		},
+		{
 			name: "deny_dual_registry_digest_mismatch",
 			extraEnv: []string{
 				"ACTION=published", "EXPECTED_DIGEST=" + validDigest,
@@ -403,6 +428,15 @@ func TestPromoteLatestGateAllowAndDeny(t *testing.T) {
 			extraEnv: []string{
 				"ACTION=published", "EXPECTED_DIGEST=" + validDigest, "STUB_GHCR_DIGEST=" + validDigest,
 				"STUB_POST_PROMOTE_REV=deadbeef",
+			},
+			wantAllow:      false,
+			wantCreateCall: true,
+		},
+		{
+			name: "deny_post_promotion_manifest_fingerprint_mismatch",
+			extraEnv: []string{
+				"ACTION=published", "EXPECTED_DIGEST=" + validDigest, "STUB_GHCR_DIGEST=" + validDigest,
+				"STUB_POST_PROMOTE_CHILDREN=" + otherDigest,
 			},
 			wantAllow:      false,
 			wantCreateCall: true,
